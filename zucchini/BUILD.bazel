@@ -6,6 +6,17 @@ load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
 
 package(default_visibility = ["//visibility:public"])
 
+ZUCCHINI_COPTS = select({
+    "@bazel_tools//src/conditions:windows": [
+        "/std:c++20",
+        "/O2",
+    ],
+    "//conditions:default": [
+        "-std=c++20",
+        "-O2",
+    ],
+})
+
 cc_library(
     name = "zucchini_base_headers",
     hdrs = glob([
@@ -86,10 +97,7 @@ cc_library(
         "zucchini_api.h",
         "zucchini_split.h",
     ],
-    copts = [
-        "-std=c++20",
-        "-O2",
-    ],
+    copts = ZUCCHINI_COPTS,
     alwayslink = True,
     deps = [
         ":zucchini_headers",
@@ -151,10 +159,7 @@ cc_binary(
     srcs = [
         "zucchini_cli.cc",
     ],
-    copts = [
-        "-std=c++20",
-        "-O2",
-    ],
+    copts = ZUCCHINI_COPTS,
     deps = [
         ":zucchini_lib",
     ],
@@ -166,10 +171,7 @@ cc_test(
     srcs = [
         "zucchini_split_unittest.cc",
     ],
-    copts = [
-        "-std=c++20",
-        "-O2",
-    ],
+    copts = ZUCCHINI_COPTS,
     data = [
         "//:sdk_samples",
     ],
@@ -184,10 +186,7 @@ cc_test(
     srcs = [
         "zucchini_api_edge_cases_test.cc",
     ],
-    copts = [
-        "-std=c++20",
-        "-O2",
-    ],
+    copts = ZUCCHINI_COPTS,
     deps = [
         ":zucchini_lib",
     ],
@@ -199,10 +198,7 @@ cc_test(
     srcs = [
         "disassembler_macho_unittest.cc",
     ],
-    copts = [
-        "-std=c++20",
-        "-O2",
-    ],
+    copts = ZUCCHINI_COPTS,
     data = [
         "//:sdk_samples",
     ],
@@ -217,10 +213,7 @@ cc_test(
     srcs = [
         "disassembler_pdb_unittest.cc",
     ],
-    copts = [
-        "-std=c++20",
-        "-O2",
-    ],
+    copts = ZUCCHINI_COPTS,
     data = [
         "//:sdk_samples",
     ],
@@ -235,10 +228,7 @@ cc_test(
     srcs = [
         "disassembler_dwarf_unittest.cc",
     ],
-    copts = [
-        "-std=c++20",
-        "-O2",
-    ],
+    copts = ZUCCHINI_COPTS,
     data = [
         "//:sdk_samples",
     ],

@@ -8,9 +8,136 @@
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
+#include <limits>
 #include "base/numerics/safe_conversions.h"
 
 namespace base {
+
+namespace internal {
+
+template <typename T>
+constexpr bool IsNegative(T val) {
+  if constexpr (std::is_signed_v<T>) {
+    return val < 0;
+  } else {
+    return false;
+  }
+}
+
+template <typename T>
+constexpr uint64_t AbsToU64(T val) {
+  if constexpr (std::is_signed_v<T>) {
+    if (val < 0) {
+      return static_cast<uint64_t>(0) - static_cast<uint64_t>(val);
+    }
+  }
+  return static_cast<uint64_t>(val);
+}
+
+template <typename R>
+constexpr bool StoreAndCheckOverflow(bool neg,
+                                     uint64_t mag,
+                                     bool carry,
+                                     R* res) {
+  uint64_t raw = neg ? (static_cast<uint64_t>(0) - mag) : mag;
+  *res = static_cast<R>(raw);
+  if (carry) {
+    return true;
+  }
+  if (neg && mag != 0) {
+    if constexpr (!std::is_signed_v<R>) {
+      return true;
+    } else {
+      constexpr uint64_t kMaxNegMag =
+          static_cast<uint64_t>(0) -
+          static_cast<uint64_t>(std::numeric_limits<R>::min());
+      return mag > kMaxNegMag;
+    }
+  }
+  constexpr uint64_t kMaxPosMag =
+      static_cast<uint64_t>(std::numeric_limits<R>::max());
+  return mag > kMaxPosMag;
+}
+
+template <typename T, typename U, typename R>
+constexpr bool CheckedAddImpl(T a, U b, R* res) {
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_add_overflow)
+  return __builtin_add_overflow(a, b, res);
+#endif
+#endif
+  bool neg_a = IsNegative(a);
+  bool neg_b = IsNegative(b);
+  uint64_t mag_a = AbsToU64(a);
+  uint64_t mag_b = AbsToU64(b);
+  bool neg_r = false;
+  uint64_t mag_r = 0;
+  bool carry = false;
+  if (neg_a == neg_b) {
+    mag_r = mag_a + mag_b;
+    carry = (mag_r < mag_a);
+    neg_r = (mag_r != 0) && neg_a;
+  } else if (mag_a >= mag_b) {
+    mag_r = mag_a - mag_b;
+    neg_r = (mag_r != 0) && neg_a;
+  } else {
+    mag_r = mag_b - mag_a;
+    neg_r = neg_b;
+  }
+  return StoreAndCheckOverflow(neg_r, mag_r, carry, res);
+}
+
+template <typename T, typename U, typename R>
+constexpr bool CheckedSubImpl(T a, U b, R* res) {
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_sub_overflow)
+  return __builtin_sub_overflow(a, b, res);
+#endif
+#endif
+  bool neg_a = IsNegative(a);
+  bool neg_b = !IsNegative(b);
+  uint64_t mag_a = AbsToU64(a);
+  uint64_t mag_b = AbsToU64(b);
+  if (mag_b == 0) {
+    neg_b = false;
+  }
+  bool neg_r = false;
+  uint64_t mag_r = 0;
+  bool carry = false;
+  if (neg_a == neg_b) {
+    mag_r = mag_a + mag_b;
+    carry = (mag_r < mag_a);
+    neg_r = (mag_r != 0) && neg_a;
+  } else if (mag_a >= mag_b) {
+    mag_r = mag_a - mag_b;
+    neg_r = (mag_r != 0) && neg_a;
+  } else {
+    mag_r = mag_b - mag_a;
+    neg_r = neg_b;
+  }
+  return StoreAndCheckOverflow(neg_r, mag_r, carry, res);
+}
+
+template <typename T, typename U, typename R>
+constexpr bool CheckedMulImpl(T a, U b, R* res) {
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_mul_overflow)
+  return __builtin_mul_overflow(a, b, res);
+#endif
+#endif
+  uint64_t mag_a = AbsToU64(a);
+  uint64_t mag_b = AbsToU64(b);
+  if (mag_a == 0 || mag_b == 0) {
+    *res = static_cast<R>(0);
+    return false;
+  }
+  bool neg_r = (IsNegative(a) != IsNegative(b));
+  uint64_t mag_r = mag_a * mag_b;
+  bool carry = (mag_r / mag_a != mag_b);
+  return StoreAndCheckOverflow(neg_r, mag_r, carry, res);
+}
+
+}  // namespace internal
 
 template <typename T>
 class CheckedNumeric {
@@ -26,7 +153,7 @@ class CheckedNumeric {
   template <typename U>
   CheckedNumeric& operator+=(U rhs) {
     T res;
-    bool ovf = __builtin_add_overflow(val_, rhs, &res);
+    bool ovf = internal::CheckedAddImpl(val_, rhs, &res);
     val_ = res;
     valid_ = valid_ && !ovf;
     return *this;
@@ -35,7 +162,7 @@ class CheckedNumeric {
   template <typename U>
   CheckedNumeric& operator-=(U rhs) {
     T res;
-    bool ovf = __builtin_sub_overflow(val_, rhs, &res);
+    bool ovf = internal::CheckedSubImpl(val_, rhs, &res);
     val_ = res;
     valid_ = valid_ && !ovf;
     return *this;
@@ -44,7 +171,7 @@ class CheckedNumeric {
   template <typename U>
   CheckedNumeric& operator*=(U rhs) {
     T res;
-    bool ovf = __builtin_mul_overflow(val_, rhs, &res);
+    bool ovf = internal::CheckedMulImpl(val_, rhs, &res);
     val_ = res;
     valid_ = valid_ && !ovf;
     return *this;
@@ -74,21 +201,21 @@ class CheckedNumeric {
 template <typename T>
 CheckedNumeric<T> CheckAdd(T a, T b) {
   T res;
-  bool ovf = __builtin_add_overflow(a, b, &res);
+  bool ovf = internal::CheckedAddImpl(a, b, &res);
   return CheckedNumeric<T>(res, !ovf);
 }
 
 template <typename T>
 CheckedNumeric<T> CheckSub(T a, T b) {
   T res;
-  bool ovf = __builtin_sub_overflow(a, b, &res);
+  bool ovf = internal::CheckedSubImpl(a, b, &res);
   return CheckedNumeric<T>(res, !ovf);
 }
 
 template <typename T>
 CheckedNumeric<T> CheckMul(T a, T b) {
   T res;
-  bool ovf = __builtin_mul_overflow(a, b, &res);
+  bool ovf = internal::CheckedMulImpl(a, b, &res);
   return CheckedNumeric<T>(res, !ovf);
 }
 
