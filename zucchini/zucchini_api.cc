@@ -12,6 +12,7 @@
 
 #include "components/zucchini/buffer_sink.h"
 #include "components/zucchini/buffer_view.h"
+#include "components/zucchini/image_utils.h"
 #include "components/zucchini/patch_reader.h"
 #include "components/zucchini/patch_writer.h"
 #include "components/zucchini/zucchini.h"
@@ -33,8 +34,8 @@ int zucchini_gen(const uint8_t* old_data,
   }
   *patch_out = nullptr;
   *patch_size = 0;
-  if (old_size > std::numeric_limits<uint32_t>::max() ||
-      new_size > std::numeric_limits<uint32_t>::max() ||
+  if (old_size >= zucchini::kOffsetBound ||
+      new_size >= zucchini::kOffsetBound ||
       (!old_data && old_size > 0) || (!new_data && new_size > 0)) {
     return static_cast<int>(zucchini::status::kStatusInvalidParam);
   }
@@ -77,8 +78,8 @@ int zucchini_apply(const uint8_t* old_data,
   }
   *new_out = nullptr;
   *new_size = 0;
-  if (old_size > std::numeric_limits<uint32_t>::max() ||
-      patch_size > std::numeric_limits<uint32_t>::max() ||
+  if (old_size >= zucchini::kOffsetBound ||
+      patch_size >= zucchini::kOffsetBound ||
       (!old_data && old_size > 0) || (!patch_data && patch_size > 0)) {
     return static_cast<int>(zucchini::status::kStatusInvalidParam);
   }
@@ -124,7 +125,7 @@ int zucchini_split(const uint8_t* input_data,
   *skeleton_size = 0;
   *refs_out = nullptr;
   *refs_size = 0;
-  if (input_size > std::numeric_limits<uint32_t>::max() ||
+  if (input_size >= zucchini::kOffsetBound ||
       (!input_data && input_size > 0)) {
     return static_cast<int>(zucchini::status::kStatusInvalidParam);
   }
@@ -175,8 +176,8 @@ int zucchini_merge(const uint8_t* skeleton_data,
   }
   *output_out = nullptr;
   *output_size = 0;
-  if (skeleton_size > std::numeric_limits<uint32_t>::max() ||
-      refs_size > std::numeric_limits<uint32_t>::max() ||
+  if (skeleton_size >= zucchini::kOffsetBound ||
+      refs_size >= zucchini::kOffsetBound ||
       (!skeleton_data && skeleton_size > 0) || (!refs_data && refs_size > 0)) {
     return static_cast<int>(zucchini::status::kStatusInvalidParam);
   }
@@ -208,12 +209,12 @@ int zucchini_split_in_place(uint8_t* data,
                             size_t size,
                             uint8_t** refs_out,
                             size_t* refs_size) {
-  if (!data || !refs_out || !refs_size) {
+  if (!refs_out || !refs_size) {
     return static_cast<int>(zucchini::status::kStatusInvalidParam);
   }
   *refs_out = nullptr;
   *refs_size = 0;
-  if (size > std::numeric_limits<uint32_t>::max()) {
+  if (!data || size >= zucchini::kOffsetBound) {
     return static_cast<int>(zucchini::status::kStatusInvalidParam);
   }
 
@@ -244,8 +245,8 @@ int zucchini_merge_in_place(uint8_t* skeleton_data,
                             const uint8_t* refs_data,
                             size_t refs_size) {
   if (!skeleton_data || (!refs_data && refs_size > 0) ||
-      skeleton_size > std::numeric_limits<uint32_t>::max() ||
-      refs_size > std::numeric_limits<uint32_t>::max()) {
+      skeleton_size >= zucchini::kOffsetBound ||
+      refs_size >= zucchini::kOffsetBound) {
     return static_cast<int>(zucchini::status::kStatusInvalidParam);
   }
   zucchini::MutableBufferView skeleton(skeleton_data, skeleton_size);

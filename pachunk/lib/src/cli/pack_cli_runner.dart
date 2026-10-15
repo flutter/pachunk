@@ -470,42 +470,16 @@ class _BuildPipelineConfig {
   }
 }
 
-Future<bool> _shouldRunPrecache({
+bool _shouldRunPrecache({
   required ArgResults? argResults,
   required _BuildPipelineConfig config,
-  required Directory sdkDir,
-  required ProgressViewModel progress,
-}) async {
+}) {
   if (config.profile.id != 'flutter') return false;
   final explicitPrecache = argResults?['precache'] as bool? ?? false;
   final forcePrecache = argResults?['force-precache'] as bool? ?? false;
   final checkoutRef = argResults?['checkout'] as String?;
   final hasCheckout = checkoutRef != null && checkoutRef.isNotEmpty;
-
-  if (config.ingestStrategy == IngestStrategy.sealed) {
-    return explicitPrecache || forcePrecache || hasCheckout;
-  }
-  if (explicitPrecache || forcePrecache) return true;
-  if (!hasCheckout) return false;
-
-  try {
-    final engineChanged = await FlutterPrecacher.didEngineChangeInCommit(
-      gitDir: sdkDir,
-      commitSha: checkoutRef,
-    );
-    if (engineChanged) {
-      progress.log(
-        '🔄 Engine change detected in $checkoutRef (Pattern B). Running engine precache...',
-      );
-      return true;
-    }
-    progress.log(
-      '⚡ No engine changes in $checkoutRef. Skipping engine precache for HEAD strategy.',
-    );
-    return false;
-  } catch (_) {
-    return false;
-  }
+  return explicitPrecache || forcePrecache || hasCheckout;
 }
 
 Future<void> _maybePrecache({
@@ -514,12 +488,7 @@ Future<void> _maybePrecache({
   required Directory sdkDir,
   required ProgressViewModel progress,
 }) async {
-  final shouldRun = await _shouldRunPrecache(
-    argResults: argResults,
-    config: config,
-    sdkDir: sdkDir,
-    progress: progress,
-  );
+  final shouldRun = _shouldRunPrecache(argResults: argResults, config: config);
   if (!shouldRun) return;
   await FlutterPrecacher.prepareAndPrecache(
     sdkDir: sdkDir,

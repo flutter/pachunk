@@ -1929,15 +1929,27 @@ class _LocalDonorIndexer {
         : const <ManifestArtifact>[];
     final targetArt = targetIndex.topLevelByPath[artifact.path];
 
-    if (!_isSourceArtifactClean(artifact, existing, targetArt)) {
+    final bool? archiveClean = artifact.route == RoutingType.archive
+        ? (preservedPaths?.contains(artifact.path) == true ||
+              ZeroCasEngine.isLocalArchiveCleanForPassthrough(
+                existing: existing,
+                sourceArt: artifact,
+                fastCache: fastCache,
+              ))
+        : null;
+
+    if (!(archiveClean ??
+        _isSourceArtifactClean(artifact, existing, targetArt))) {
       final warnMsg =
           '⚠️ Local file ${existing.path} modified; fetching clean chunk delta from CDN';
       if (!warnings.contains(warnMsg)) {
         warnings.add(warnMsg);
         progress?.log(warnMsg);
       }
-      progress?.incrementItems(1, 0, artifact.path);
-      return;
+      if (artifact.route != RoutingType.archive) {
+        progress?.incrementItems(1, 0, artifact.path);
+        return;
+      }
     }
 
     if (!_sourceArtifactHasNeededChunk(artifact, childArtifacts, targetArt)) {
@@ -1951,7 +1963,12 @@ class _LocalDonorIndexer {
       case RoutingType.normalizedCdc:
         _indexNormalizedSourceArtifact(artifact, existing, targetArt);
       case RoutingType.archive:
-        _indexArchiveSourceArtifact(artifact, existing, childArtifacts);
+        _indexArchiveSourceArtifact(
+          artifact,
+          existing,
+          childArtifacts,
+          archiveClean: archiveClean!,
+        );
       case RoutingType.blob || RoutingType.dir || RoutingType.symlink:
         progress?.incrementItems(1, 0, artifact.path);
     }
@@ -1963,25 +1980,7 @@ class _LocalDonorIndexer {
     ManifestArtifact? targetArt,
   ) {
     final isPreserved = preservedPaths?.contains(artifact.path) == true;
-    if (isPreserved) return true;
-    if (artifact.route == RoutingType.archive) {
-      final archiveClean = ZeroCasEngine.isLocalArchiveCleanForPassthrough(
-        existing: existing,
-        sourceArt: artifact,
-        fastCache: fastCache,
-      );
-      if (!archiveClean) {
-        final warnMsg =
-            '⚠️ Local file ${existing.path} modified; fetching clean chunk delta from CDN';
-        if (!warnings.contains(warnMsg)) {
-          warnings.add(warnMsg);
-          progress?.log(warnMsg);
-        }
-      }
-      // Return true for archives so _indexArchiveSourceArtifact can still
-      // salvage any unmodified inner entries when childArtifacts is non-empty.
-      return true;
-    }
+    if (isPreserved || artifact.route == RoutingType.archive) return true;
     final isSameAsTarget =
         targetArt != null &&
         targetArt.finalSize == artifact.finalSize &&
@@ -2220,28 +2219,9 @@ class _LocalDonorIndexer {
   void _indexArchiveSourceArtifact(
     ManifestArtifact artifact,
     File existing,
-    List<ManifestArtifact> childArtifacts,
-  ) {
-    // _isSourceArtifactClean intentionally returns true for RoutingType.archive
-    // so that a modified local .zip/.jar does not abort donor indexing before we
-    // attempt to salvage any unmodified inner entries. Check container integrity
-    // here first so we still emit the tamper warning when the outer archive was
-    // modified, and pass archiveClean down to _selectArchiveChildrenForJob
-    // without recomputing it.
-    final archiveClean = ZeroCasEngine.isLocalArchiveCleanForPassthrough(
-      existing: existing,
-      sourceArt: artifact,
-      fastCache: fastCache,
-    );
-    if (!archiveClean && preservedPaths?.contains(artifact.path) != true) {
-      final warnMsg =
-          '⚠️ Local file ${existing.path} modified; fetching clean chunk delta from CDN';
-      if (!warnings.contains(warnMsg)) {
-        warnings.add(warnMsg);
-        progress?.log(warnMsg);
-      }
-    }
-
+    List<ManifestArtifact> childArtifacts, {
+    required bool archiveClean,
+  }) {
     final cached = fastCache?.getEntry(artifact.path);
     _preloadCachedArchiveMembers(existing, cached);
 

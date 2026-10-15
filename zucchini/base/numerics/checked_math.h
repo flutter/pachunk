@@ -193,7 +193,10 @@ class CheckedNumeric {
         valid_(other.IsValid() &&
                IsValueInRangeForNumericType<T>(other.ValueOrDefault(0))) {}
 
-  template <typename U, typename = std::enable_if_t<std::is_integral_v<U>>>
+  template <typename U,
+            typename = std::enable_if_t<
+                std::is_integral_v<U> &&
+                !std::is_same_v<std::remove_cv_t<U>, bool>>>
   CheckedNumeric& operator+=(U rhs) {
     T res;
     bool ovf = internal::CheckedAddImpl(val_, rhs, &res);
@@ -211,7 +214,10 @@ class CheckedNumeric {
     return *this;
   }
 
-  template <typename U, typename = std::enable_if_t<std::is_integral_v<U>>>
+  template <typename U,
+            typename = std::enable_if_t<
+                std::is_integral_v<U> &&
+                !std::is_same_v<std::remove_cv_t<U>, bool>>>
   CheckedNumeric& operator-=(U rhs) {
     T res;
     bool ovf = internal::CheckedSubImpl(val_, rhs, &res);
@@ -229,7 +235,10 @@ class CheckedNumeric {
     return *this;
   }
 
-  template <typename U, typename = std::enable_if_t<std::is_integral_v<U>>>
+  template <typename U,
+            typename = std::enable_if_t<
+                std::is_integral_v<U> &&
+                !std::is_same_v<std::remove_cv_t<U>, bool>>>
   CheckedNumeric& operator*=(U rhs) {
     T res;
     bool ovf = internal::CheckedMulImpl(val_, rhs, &res);

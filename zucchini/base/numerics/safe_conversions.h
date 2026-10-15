@@ -62,12 +62,12 @@ constexpr Dst strict_cast(Src value) {
 template <typename Dst, typename Src>
 constexpr Dst saturated_cast(Src value) {
   static_assert(std::is_integral_v<Dst> && std::is_integral_v<Src>);
+  using StdSrc = internal::StdIntType<Src>;
+  const auto v = static_cast<StdSrc>(value);
   if constexpr (std::is_same_v<std::remove_cv_t<Dst>, bool>) {
-    return value != 0;
+    return std::cmp_greater(v, StdSrc{0});
   } else {
-    using StdSrc = internal::StdIntType<Src>;
     using StdDst = internal::StdIntType<Dst>;
-    const auto v = static_cast<StdSrc>(value);
     if (std::cmp_less(
             v, static_cast<StdDst>(std::numeric_limits<Dst>::min()))) {
       return std::numeric_limits<Dst>::min();

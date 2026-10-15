@@ -17,12 +17,15 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:args/args.dart';
+import 'package:crypto/crypto.dart';
 import 'package:pachunk/src/cli/pack_cli_runner.dart';
 import 'package:path/path.dart' as p;
 
 final RegExp _positiveIntPattern = RegExp(r'^[1-9][0-9]*$');
-final RegExp _vPrefixedVersionPattern = RegExp(r'^v[0-9]');
-final RegExp _numericVersionPattern = RegExp(r'^[0-9]');
+final RegExp _vPrefixedVersionPattern = RegExp(r'^v[0-9]+\.[0-9]+');
+final RegExp _vPrefixedDigitPattern = RegExp(r'^v[0-9]');
+final RegExp _numericVersionPattern = RegExp(r'^[0-9]+\.[0-9]+');
+final RegExp _safeAliasNamePattern = RegExp(r'^[a-zA-Z0-9._+-]+$');
 final RegExp _engineChangePathPattern = RegExp(
   r'^(DEPS|engine/.*|bin/internal/release-candidate-branch\.version)$',
 );
@@ -52,6 +55,7 @@ ArgParser _buildArgParser() {
       'strategy',
       abbr: 's',
       valueHelp: 'S',
+      allowed: const ['sealed', 'head'],
       defaultsTo: 'sealed',
       help: 'Ingestion strategy: sealed, head.',
     )
@@ -59,6 +63,7 @@ ArgParser _buildArgParser() {
       'compression',
       abbr: 'c',
       valueHelp: 'C',
+      allowed: const ['fast', 'balanced', 'ultra'],
       defaultsTo: 'fast',
       help: 'Compression profile: fast, balanced, ultra.',
     )
@@ -159,7 +164,7 @@ String? resolveGitRef(String sdkDir, String ref) {
   if (direct != null) return direct;
 
   // 2. If ref starts with 'v' + digit (e.g. v3.44.8), try without 'v'.
-  if (_vPrefixedVersionPattern.hasMatch(ref)) {
+  if (_vPrefixedDigitPattern.hasMatch(ref)) {
     final withoutV = ref.substring(1);
     for (final prefix in refPrefixes) {
       final sha = tryRevParse('$prefix$withoutV');
@@ -209,6 +214,11 @@ bool didEngineChange(String sdkDir, String commit) {
 }
 
 /// Extracts the Flutter engine content SHA from [sdkDir] (or [commit]).
+///
+/// Checks the content-aware hash first (both on `master` and on release
+/// branches), falling back to `bin/cache/engine_stamp.json`,
+/// `bin/internal/engine.version`, `bin/cache/engine.stamp`, and
+/// `bin/cache/engine.version`.
 String? extractEngineContentSha(String sdkDir, {String? commit}) {
   String? readTrimmedNonEmpty(String relPath) {
     final file = File(p.join(sdkDir, relPath));
@@ -217,13 +227,96 @@ String? extractEngineContentSha(String sdkDir, {String? commit}) {
     return text.isNotEmpty ? text : null;
   }
 
-  // 1. Checked-in git pin: bin/internal/engine.version.
-  final internalVer = readTrimmedNonEmpty(
-    p.join('bin', 'internal', 'engine.version'),
-  );
-  if (internalVer != null) return internalVer;
+  final headSha = resolveGitRef(sdkDir, 'HEAD');
+  final commitSha = (commit != null && commit.isNotEmpty)
+      ? (resolveGitRef(sdkDir, commit) ?? commit)
+      : null;
+  final isCommitAtHead = commitSha == null || commitSha == headSha;
 
-  // 2. Fallback to `git show <commit>:bin/internal/engine.version`.
+  String? computeGitTreeContentHash(String targetRef) {
+    final lsTreeRes = Process.runSync('git', [
+      '-C',
+      sdkDir,
+      'ls-tree',
+      targetRef,
+      '--',
+      'DEPS',
+      'engine',
+      'bin/internal/release-candidate-branch.version',
+    ]);
+    if (lsTreeRes.exitCode != 0) return null;
+    final treeText = lsTreeRes.stdout.toString().replaceAll('\r\n', '\n');
+    if (treeText.trim().isEmpty) return null;
+    final payload = utf8.encode(treeText);
+    final header = utf8.encode('blob ${payload.length}\x00');
+    return sha1.convert(<int>[...header, ...payload]).toString();
+  }
+
+  // 1. Content-aware hash script (or git ls-tree hash when querying a
+  // non-HEAD commit such as during --dry-run).
+  if (!isCommitAtHead) {
+    final treeHash = computeGitTreeContentHash(commitSha);
+    if (treeHash != null) return treeHash;
+  } else {
+    final hashScript = File(
+      p.join(
+        sdkDir,
+        'bin',
+        'internal',
+        Platform.isWindows ? 'content_aware_hash.ps1' : 'content_aware_hash.sh',
+      ),
+    );
+    if (hashScript.existsSync()) {
+      final res = Process.runSync(
+        Platform.isWindows ? 'powershell' : 'bash',
+        Platform.isWindows
+            ? ['-ExecutionPolicy', 'Bypass', '-File', hashScript.path]
+            : [hashScript.path],
+        workingDirectory: sdkDir,
+        environment: {
+          ...Platform.environment,
+          'LUCI_CONTEXT': Platform.environment['LUCI_CONTEXT'] ?? '1',
+        },
+      );
+      if (res.exitCode == 0) {
+        final sha = res.stdout.toString().replaceAll(RegExp(r'\s+'), '');
+        if (sha.isNotEmpty) return sha;
+      }
+    }
+    if (commitSha != null) {
+      final treeHash = computeGitTreeContentHash(commitSha);
+      if (treeHash != null) return treeHash;
+    }
+  }
+
+  // 2. bin/cache/engine_stamp.json (`content_hash` or `git_revision`).
+  if (isCommitAtHead) {
+    final stampJsonFile = File(
+      p.join(sdkDir, 'bin', 'cache', 'engine_stamp.json'),
+    );
+    if (stampJsonFile.existsSync()) {
+      try {
+        final decoded = jsonDecode(stampJsonFile.readAsStringSync());
+        if (decoded is Map<String, Object?>) {
+          final contentHash = (decoded['content_hash'] as String?)?.replaceAll(
+            RegExp(r'\s+'),
+            '',
+          );
+          if (contentHash != null && contentHash.isNotEmpty) return contentHash;
+          final gitRev = (decoded['git_revision'] as String?)?.replaceAll(
+            RegExp(r'\s+'),
+            '',
+          );
+          if (gitRev != null && gitRev.isNotEmpty) return gitRev;
+        }
+      } on FormatException {
+        // Ignore malformed JSON and fall through to stamp files.
+      }
+    }
+  }
+
+  // 3. Release-branch checked-in git pin: `git show <commit>:bin/internal/engine.version`
+  // or `bin/internal/engine.version` on disk.
   if (commit != null && commit.isNotEmpty) {
     final res = Process.runSync('git', [
       '-C',
@@ -236,61 +329,29 @@ String? extractEngineContentSha(String sdkDir, {String? commit}) {
       if (sha.isNotEmpty) return sha;
     }
   }
-
-  // 3. Content-aware hash script if present.
-  final hashScript = File(
-    p.join(sdkDir, 'bin', 'internal', 'content_aware_hash.sh'),
-  );
-  if (!Platform.isWindows && hashScript.existsSync()) {
-    final res = Process.runSync('bash', [
-      hashScript.path,
-    ], workingDirectory: sdkDir);
-    if (res.exitCode == 0) {
-      final sha = res.stdout.toString().replaceAll(RegExp(r'\s+'), '');
-      if (sha.isNotEmpty) return sha;
-    }
+  if (isCommitAtHead) {
+    final internalVer = readTrimmedNonEmpty(
+      p.join('bin', 'internal', 'engine.version'),
+    );
+    if (internalVer != null) return internalVer;
   }
 
-  // 4. bin/cache/engine_stamp.json (`content_hash` or `git_revision`).
-  final stampJsonFile = File(
-    p.join(sdkDir, 'bin', 'cache', 'engine_stamp.json'),
-  );
-  if (stampJsonFile.existsSync()) {
-    try {
-      final decoded = jsonDecode(stampJsonFile.readAsStringSync());
-      if (decoded is Map<String, Object?>) {
-        final contentHash = (decoded['content_hash'] as String?)?.replaceAll(
-          RegExp(r'\s+'),
-          '',
-        );
-        if (contentHash != null && contentHash.isNotEmpty) return contentHash;
-        final gitRev = (decoded['git_revision'] as String?)?.replaceAll(
-          RegExp(r'\s+'),
-          '',
-        );
-        if (gitRev != null && gitRev.isNotEmpty) return gitRev;
-      }
-    } on FormatException {
-      // Ignore malformed JSON and fall through to stamp files.
-    }
+  // 4. bin/cache/engine.stamp.
+  if (isCommitAtHead) {
+    final cacheStamp = readTrimmedNonEmpty(
+      p.join('bin', 'cache', 'engine.stamp'),
+    );
+    if (cacheStamp != null) return cacheStamp;
+
+    // 5. bin/cache/engine.version.
+    return readTrimmedNonEmpty(p.join('bin', 'cache', 'engine.version'));
   }
-
-  // 5. bin/cache/engine.stamp.
-  final cacheStamp = readTrimmedNonEmpty(
-    p.join('bin', 'cache', 'engine.stamp'),
-  );
-  if (cacheStamp != null) return cacheStamp;
-
-  // 6. bin/cache/engine.version.
-  return readTrimmedNonEmpty(p.join('bin', 'cache', 'engine.version'));
+  return null;
 }
 
-bool _checkGitCleanliness({
+({bool ok, bool hasUntrackedFiles}) _checkGitCleanliness({
   required String sdkDir,
   required bool force,
-  required bool clean,
-  required bool dryRun,
-  required StringSink out,
   required StringSink err,
 }) {
   final statusRes = Process.runSync('git', [
@@ -299,6 +360,12 @@ bool _checkGitCleanliness({
     'status',
     '--porcelain',
   ]);
+  if (statusRes.exitCode != 0) {
+    err.writeln(
+      'Error: git status failed in $sdkDir: ${statusRes.stderr.toString().trim()}',
+    );
+    return (ok: false, hasUntrackedFiles: false);
+  }
   var hasTrackedChanges = false;
   var hasUntrackedFiles = false;
 
@@ -322,10 +389,20 @@ bool _checkGitCleanliness({
     } else {
       err.writeln('Error: Staged or modified changes detected in $sdkDir.');
       err.writeln('Please commit, stash, or pass --force to proceed.');
-      return false;
+      return (ok: false, hasUntrackedFiles: hasUntrackedFiles);
     }
   }
+  return (ok: true, hasUntrackedFiles: hasUntrackedFiles);
+}
 
+bool _cleanOrWarnUntracked({
+  required String sdkDir,
+  required bool clean,
+  required bool hasUntrackedFiles,
+  required bool dryRun,
+  required StringSink out,
+  required StringSink err,
+}) {
   if (clean) {
     out.writeln(
       '🧹 Cleaning untracked and ignored files in $sdkDir (--clean specified)...',
@@ -333,7 +410,13 @@ bool _checkGitCleanliness({
     if (dryRun) {
       out.writeln('[DRY-RUN] git -C "$sdkDir" clean -fxxd');
     } else {
-      Process.runSync('git', ['-C', sdkDir, 'clean', '-fxxd']);
+      final cleanRes = Process.runSync('git', ['-C', sdkDir, 'clean', '-fxxd']);
+      if (cleanRes.exitCode != 0) {
+        err.writeln(
+          'Error: git clean failed in $sdkDir: ${cleanRes.stderr.toString().trim()}',
+        );
+        return false;
+      }
     }
   } else if (hasUntrackedFiles) {
     err.writeln('⚠️  Warning: Untracked files detected in $sdkDir.');
@@ -343,6 +426,40 @@ bool _checkGitCleanliness({
     );
   }
   return true;
+}
+
+String? _normalizeAliasName(String rawRef) {
+  var name = rawRef.trim();
+  for (final prefix in const [
+    'refs/tags/',
+    'refs/heads/',
+    'refs/remotes/origin/',
+    'origin/',
+  ]) {
+    if (name.startsWith(prefix)) {
+      name = name.substring(prefix.length);
+      break;
+    }
+  }
+  if (name.isEmpty ||
+      name == 'HEAD' ||
+      name == '.' ||
+      name == '..' ||
+      !_safeAliasNamePattern.hasMatch(name)) {
+    return null;
+  }
+  return name;
+}
+
+void _addAliasWithVersionCounterpart(Set<String> aliases, String rawCandidate) {
+  final normalized = _normalizeAliasName(rawCandidate);
+  if (normalized == null) return;
+  aliases.add(normalized);
+  if (_vPrefixedVersionPattern.hasMatch(normalized)) {
+    aliases.add(normalized.substring(1));
+  } else if (_numericVersionPattern.hasMatch(normalized)) {
+    aliases.add('v$normalized');
+  }
 }
 
 void _createOrReplaceLinkOrCopy({
@@ -355,16 +472,25 @@ void _createOrReplaceLinkOrCopy({
 
   final aliasPath = p.join(dirPath, aliasFileName);
   final existingType = FileSystemEntity.typeSync(aliasPath, followLinks: false);
+  if (existingType == FileSystemEntityType.directory) return;
   if (existingType != FileSystemEntityType.notFound) {
-    FileSystemEntity.isLinkSync(aliasPath)
-        ? Link(aliasPath).deleteSync()
-        : File(aliasPath).deleteSync();
+    try {
+      existingType == FileSystemEntityType.link
+          ? Link(aliasPath).deleteSync()
+          : File(aliasPath).deleteSync();
+    } on FileSystemException {
+      return;
+    }
   }
 
   try {
     Link(aliasPath).createSync(targetFileName);
   } on FileSystemException {
-    targetFile.copySync(aliasPath);
+    try {
+      targetFile.copySync(aliasPath);
+    } on FileSystemException {
+      // Ignore fallback copy failure.
+    }
   }
 }
 
@@ -379,7 +505,6 @@ Future<int> runIngestFlutterSdk(
   final stderrSink = err ?? stderr;
   final parser = _buildArgParser();
 
-  // Check for empty-string positional arguments before ArgParser processes them.
   final ArgResults parsed;
   try {
     parsed = parser.parse(args);
@@ -443,18 +568,17 @@ Future<int> runIngestFlutterSdk(
     return 1;
   }
 
-  if (!_checkGitCleanliness(
+  final cleanliness = _checkGitCleanliness(
     sdkDir: sdkDir,
     force: force,
-    clean: clean,
-    dryRun: dryRun,
-    out: stdoutSink,
     err: stderrSink,
-  )) {
+  );
+  if (!cleanliness.ok) {
     return 1;
   }
 
   final hashes = <String>[];
+  final explicitRefsByCommit = <String, List<String>>{};
   if (explicitRefs.isEmpty) {
     final revList = Process.runSync('git', [
       '-C',
@@ -465,6 +589,12 @@ Future<int> runIngestFlutterSdk(
       '$count',
       'HEAD',
     ]);
+    if (revList.exitCode != 0) {
+      stderrSink.writeln(
+        'Error: git rev-list failed in $sdkDir: ${revList.stderr.toString().trim()}',
+      );
+      return 1;
+    }
     for (final line in const LineSplitter().convert(
       revList.stdout.toString(),
     )) {
@@ -477,6 +607,7 @@ Future<int> runIngestFlutterSdk(
       stderrSink.writeln("Error: Could not resolve git ref '$ref' in $sdkDir.");
       return 1;
     }
+    (explicitRefsByCommit[resolved] ??= <String>[]).add(ref);
     if (countSpecified) {
       final revList = Process.runSync('git', [
         '-C',
@@ -487,6 +618,12 @@ Future<int> runIngestFlutterSdk(
         '$count',
         resolved,
       ]);
+      if (revList.exitCode != 0) {
+        stderrSink.writeln(
+          'Error: git rev-list failed in $sdkDir: ${revList.stderr.toString().trim()}',
+        );
+        return 1;
+      }
       for (final line in const LineSplitter().convert(
         revList.stdout.toString(),
       )) {
@@ -504,8 +641,20 @@ Future<int> runIngestFlutterSdk(
         );
         return 1;
       }
+      (explicitRefsByCommit[resolved] ??= <String>[]).add(ref);
       hashes.add(resolved);
     }
+  }
+
+  if (!_cleanOrWarnUntracked(
+    sdkDir: sdkDir,
+    clean: clean,
+    hasUntrackedFiles: cleanliness.hasUntrackedFiles,
+    dryRun: dryRun,
+    out: stdoutSink,
+    err: stderrSink,
+  )) {
+    return 1;
   }
 
   if (hashes.isEmpty) {
@@ -525,6 +674,7 @@ Future<int> runIngestFlutterSdk(
     stdoutSink.writeln('  - $h');
   }
 
+  final targetHashSet = hashes.toSet();
   final executePack = packRunner ?? (packArgs) => runPackCli(packArgs);
 
   for (final v in hashes) {
@@ -561,42 +711,35 @@ Future<int> runIngestFlutterSdk(
     final tagRes = Process.runSync('git', [
       '-C',
       sdkDir,
-      'describe',
-      '--tags',
-      '--exact-match',
+      'tag',
+      '--points-at',
       v,
     ]);
     if (tagRes.exitCode == 0) {
-      final tagName = tagRes.stdout.toString().trim();
-      if (tagName.isNotEmpty) {
-        aliases.add(tagName);
-        if (_vPrefixedVersionPattern.hasMatch(tagName)) {
-          aliases.add(tagName.substring(1));
-        } else if (_numericVersionPattern.hasMatch(tagName)) {
-          aliases.add('v$tagName');
+      for (final rawTag in const LineSplitter().convert(
+        tagRes.stdout.toString(),
+      )) {
+        final tagName = rawTag.trim();
+        if (tagName.isNotEmpty) {
+          _addAliasWithVersionCounterpart(aliases, tagName);
         }
       }
     }
 
-    for (final r in explicitRefs) {
+    for (final r in explicitRefsByCommit[v] ?? const <String>[]) {
       if (r.isNotEmpty && r != v) {
-        final rSha = resolveGitRef(sdkDir, r);
-        if (rSha == v) {
-          aliases.add(r);
-          if (_vPrefixedVersionPattern.hasMatch(r)) {
-            aliases.add(r.substring(1));
-          } else if (_numericVersionPattern.hasMatch(r)) {
-            aliases.add('v$r');
-          }
-        }
+        _addAliasWithVersionCounterpart(aliases, r);
       }
     }
 
     final engineSha = extractEngineContentSha(sdkDir, commit: v);
     if (engineSha != null && engineSha.isNotEmpty && engineSha != v) {
-      aliases.add(engineSha);
+      final normalizedSha = _normalizeAliasName(engineSha);
+      if (normalizedSha != null) {
+        aliases.add(normalizedSha);
+      }
     }
-    aliases.remove(v);
+    aliases.removeAll(targetHashSet);
 
     for (final alias in aliases) {
       if (dryRun) {

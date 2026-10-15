@@ -327,6 +327,9 @@ int main() {
     assert(!base::IsValueInRangeForNumericType<bool>(2));
     assert(base::IsValueInRangeForNumericType<bool>(1));
     assert(base::saturated_cast<char>(10000) == std::numeric_limits<char>::max());
+    assert(!base::saturated_cast<bool>(-3));
+    assert(!base::saturated_cast<bool>(0));
+    assert(base::saturated_cast<bool>(3));
 
     // safe_conversions
     assert(!base::IsValueInRangeForNumericType<uint32_t>(int64_t{-1}));
@@ -337,14 +340,19 @@ int main() {
     assert(base::saturated_cast<int8_t>(200) == 127);
     assert(base::saturated_cast<int8_t>(-200) == -128);
 
-    // Oversized (> 4 GiB) inputs return error code instead of aborting on 64-bit
-    if constexpr (sizeof(size_t) > 4) {
-      const uint8_t dummy = 0;
-      uint8_t* out_p = nullptr;
-      size_t out_s = 0;
-      const size_t kTooBig = static_cast<size_t>(UINT32_MAX) + 1;
-      assert(zucchini_gen(&dummy, kTooBig, &dummy, 1, &out_p, &out_s) != 0);
-      assert(zucchini_apply(&dummy, kTooBig, &dummy, 1, &out_p, &out_s) != 0);
+    // Oversized (>= kOffsetBound) inputs return error code instead of aborting
+    {
+      uint8_t dummy = 0;
+      uint8_t* out_p = reinterpret_cast<uint8_t*>(0x1);
+      size_t out_s = 99;
+      const size_t kAtOffsetBound = 0x7FFFFFFFu;
+      assert(zucchini_gen(&dummy, kAtOffsetBound, &dummy, 1, &out_p, &out_s) != 0);
+      assert(out_p == nullptr && out_s == 0);
+      assert(zucchini_apply(&dummy, kAtOffsetBound, &dummy, 1, &out_p, &out_s) != 0);
+      out_p = reinterpret_cast<uint8_t*>(0x1);
+      out_s = 99;
+      assert(zucchini_split_in_place(nullptr, 10, &out_p, &out_s) != 0);
+      assert(out_p == nullptr && out_s == 0);
     }
   }
 

@@ -315,6 +315,10 @@ class FlutterPrecacher {
           ? ['-ExecutionPolicy', 'Bypass', '-File', resolvedScript]
           : [resolvedScript],
       workingDirectory: sdkDir.path,
+      environment: {
+        ...Platform.environment,
+        'LUCI_CONTEXT': Platform.environment['LUCI_CONTEXT'] ?? '1',
+      },
       runInShell: false,
     );
     if (res.exitCode != 0) return null;
@@ -371,9 +375,9 @@ class FlutterPrecacher {
 
   /// Extracts the Flutter Engine Content SHA or version hash from [sdkDir].
   /// Checks in priority order:
-  /// 1. `bin/internal/engine.version` (canonical pinned revision)
-  /// 2. `bin/internal/content_aware_hash.sh` (or `.ps1`) when [allowScriptExecution] is true
-  /// 3. `bin/cache/engine_stamp.json` (`content_hash` or `git_revision`)
+  /// 1. `bin/internal/content_aware_hash.sh` (or `.ps1`) when [allowScriptExecution] is true
+  /// 2. `bin/cache/engine_stamp.json` (`content_hash` or `git_revision`)
+  /// 3. `bin/internal/engine.version` (canonical pinned revision on release branches)
   /// 4. `bin/cache/engine.stamp`
   /// 5. `bin/cache/engine.version`
   /// 6. Native Dart fallback: compute SHA-256 over Pattern B files
@@ -382,13 +386,13 @@ class FlutterPrecacher {
     bool allowScriptExecution = true,
   }) {
     return _probeStampSources([
-      () => _readTrimmedFile(
-        p.join(sdkDir.path, 'bin', 'internal', 'engine.version'),
-      ),
       if (allowScriptExecution) () => _runContentAwareHashScript(sdkDir),
       () => _readStampJsonFile(
         p.join(sdkDir.path, 'bin', 'cache', 'engine_stamp.json'),
         keyPriority: const ['content_hash', 'git_revision'],
+      ),
+      () => _readTrimmedFile(
+        p.join(sdkDir.path, 'bin', 'internal', 'engine.version'),
       ),
       () =>
           _readTrimmedFile(p.join(sdkDir.path, 'bin', 'cache', 'engine.stamp')),

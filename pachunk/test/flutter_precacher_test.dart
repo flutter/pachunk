@@ -1146,7 +1146,17 @@ void main() {
         equals('stamp_hash'),
       );
 
-      // 4. cache/engine_stamp.json (git_revision)
+      // 4. internal/engine.version (release branch engine commit pin)
+      final internalVerFile = File(
+        p.join(gitDir.path, 'bin', 'internal', 'engine.version'),
+      )..parent.createSync(recursive: true);
+      internalVerFile.writeAsStringSync('internal_ver_hash');
+      expect(
+        FlutterPrecacher.readEngineContentSha(gitDir),
+        equals('internal_ver_hash'),
+      );
+
+      // 5. cache/engine_stamp.json (git_revision)
       final stampJsonFile = File(
         p.join(gitDir.path, 'bin', 'cache', 'engine_stamp.json'),
       )..parent.createSync(recursive: true);
@@ -1156,7 +1166,7 @@ void main() {
         equals('git_rev_from_json'),
       );
 
-      // 5. cache/engine_stamp.json (content_hash)
+      // 6. cache/engine_stamp.json (content_hash)
       stampJsonFile.writeAsStringSync(
         '{"content_hash": "content_aware_from_json"}',
       );
@@ -1165,13 +1175,15 @@ void main() {
         equals('content_aware_from_json'),
       );
 
-      // 6. content_aware_hash script
+      // 7. content_aware_hash script (highest priority on master and release)
       final scriptPath = Platform.isWindows
           ? p.join(gitDir.path, 'bin', 'internal', 'content_aware_hash.ps1')
           : p.join(gitDir.path, 'bin', 'internal', 'content_aware_hash.sh');
       final scriptFile = File(scriptPath)..parent.createSync(recursive: true);
       scriptFile.writeAsStringSync(
-        '#!/bin/sh\necho "script_engine_content_sha"\n',
+        Platform.isWindows
+            ? 'Write-Output "script_engine_content_sha"\n'
+            : '#!/bin/sh\necho "script_engine_content_sha"\n',
       );
       if (!Platform.isWindows) {
         Process.runSync('chmod', ['+x', scriptPath]);
@@ -1179,16 +1191,6 @@ void main() {
       expect(
         FlutterPrecacher.readEngineContentSha(gitDir),
         equals('script_engine_content_sha'),
-      );
-
-      // 7. internal/engine.version (highest priority checked-in pin)
-      final internalVerFile = File(
-        p.join(gitDir.path, 'bin', 'internal', 'engine.version'),
-      )..parent.createSync(recursive: true);
-      internalVerFile.writeAsStringSync('internal_ver_hash');
-      expect(
-        FlutterPrecacher.readEngineContentSha(gitDir),
-        equals('internal_ver_hash'),
       );
     });
 

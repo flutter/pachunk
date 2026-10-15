@@ -568,66 +568,90 @@ void main() {
       expect(didEngineChange(engineTestRepo.path, commit4), isTrue);
     });
 
-    test(
-      '29. extractEngineContentSha extracts content hash in priority order',
-      () {
-        final shaTestRepo = Directory(p.join(tempDir.path, 'sha_test_sdk'))
-          ..createSync();
-        Process.runSync('git', [
-          'init',
-          '-b',
-          'master',
-        ], workingDirectory: shaTestRepo.path);
-        Process.runSync('git', [
-          'config',
-          'user.email',
-          'test@flutter.dev',
-        ], workingDirectory: shaTestRepo.path);
-        Process.runSync('git', [
-          'config',
-          'user.name',
-          'Flutter Test',
-        ], workingDirectory: shaTestRepo.path);
+    test('29. extractEngineContentSha extracts content hash in priority order', () {
+      final shaTestRepo = Directory(p.join(tempDir.path, 'sha_test_sdk'))
+        ..createSync();
+      Process.runSync('git', [
+        'init',
+        '-b',
+        'master',
+      ], workingDirectory: shaTestRepo.path);
+      Process.runSync('git', [
+        'config',
+        'user.email',
+        'test@flutter.dev',
+      ], workingDirectory: shaTestRepo.path);
+      Process.runSync('git', [
+        'config',
+        'user.name',
+        'Flutter Test',
+      ], workingDirectory: shaTestRepo.path);
 
-        // 1. bin/cache/engine.version (lowest)
-        File(p.join(shaTestRepo.path, 'bin', 'cache', 'engine.version'))
-          ..parent.createSync(recursive: true)
-          ..writeAsStringSync('cache_eng_ver_456\n');
-        expect(
-          extractEngineContentSha(shaTestRepo.path),
-          equals('cache_eng_ver_456'),
-        );
+      // 1. bin/cache/engine.version (lowest)
+      File(p.join(shaTestRepo.path, 'bin', 'cache', 'engine.version'))
+        ..parent.createSync(recursive: true)
+        ..writeAsStringSync('cache_eng_ver_456\n');
+      expect(
+        extractEngineContentSha(shaTestRepo.path),
+        equals('cache_eng_ver_456'),
+      );
 
-        // 2. bin/cache/engine.stamp takes precedence over bin/cache/engine.version
-        File(p.join(shaTestRepo.path, 'bin', 'cache', 'engine.stamp'))
-          ..parent.createSync(recursive: true)
-          ..writeAsStringSync('engine_stamp_hash_888\n');
-        expect(
-          extractEngineContentSha(shaTestRepo.path),
-          equals('engine_stamp_hash_888'),
-        );
+      // 2. bin/cache/engine.stamp takes precedence over bin/cache/engine.version
+      File(p.join(shaTestRepo.path, 'bin', 'cache', 'engine.stamp'))
+        ..parent.createSync(recursive: true)
+        ..writeAsStringSync('engine_stamp_hash_888\n');
+      expect(
+        extractEngineContentSha(shaTestRepo.path),
+        equals('engine_stamp_hash_888'),
+      );
 
-        // 3. bin/cache/engine_stamp.json takes precedence over engine.stamp
-        File(p.join(shaTestRepo.path, 'bin', 'cache', 'engine_stamp.json'))
-          ..parent.createSync(recursive: true)
-          ..writeAsStringSync(
-            '{"content_hash": "eng_stamp_content_hash_999"}\n',
-          );
-        expect(
-          extractEngineContentSha(shaTestRepo.path),
-          equals('eng_stamp_content_hash_999'),
-        );
+      // 3. bin/internal/engine.version takes precedence over engine.stamp
+      File(p.join(shaTestRepo.path, 'bin', 'internal', 'engine.version'))
+        ..parent.createSync(recursive: true)
+        ..writeAsStringSync('eng_ver_12345\n');
+      expect(
+        extractEngineContentSha(shaTestRepo.path),
+        equals('eng_ver_12345'),
+      );
 
-        // 4. bin/internal/engine.version takes top precedence
-        File(p.join(shaTestRepo.path, 'bin', 'internal', 'engine.version'))
-          ..parent.createSync(recursive: true)
-          ..writeAsStringSync('eng_ver_12345\n');
-        expect(
-          extractEngineContentSha(shaTestRepo.path),
-          equals('eng_ver_12345'),
+      // 4. bin/cache/engine_stamp.json takes precedence over engine.version
+      File(p.join(shaTestRepo.path, 'bin', 'cache', 'engine_stamp.json'))
+        ..parent.createSync(recursive: true)
+        ..writeAsStringSync('{"content_hash": "eng_stamp_content_hash_999"}\n');
+      expect(
+        extractEngineContentSha(shaTestRepo.path),
+        equals('eng_stamp_content_hash_999'),
+      );
+
+      // 5. content_aware_hash script takes top precedence on master and release
+      final scriptPath = Platform.isWindows
+          ? p.join(
+              shaTestRepo.path,
+              'bin',
+              'internal',
+              'content_aware_hash.ps1',
+            )
+          : p.join(
+              shaTestRepo.path,
+              'bin',
+              'internal',
+              'content_aware_hash.sh',
+            );
+      File(scriptPath)
+        ..parent.createSync(recursive: true)
+        ..writeAsStringSync(
+          Platform.isWindows
+              ? 'Write-Output "content_aware_sha_top"\n'
+              : '#!/bin/sh\necho "content_aware_sha_top"\n',
         );
-      },
-    );
+      if (!Platform.isWindows) {
+        Process.runSync('chmod', ['+x', scriptPath]);
+      }
+      expect(
+        extractEngineContentSha(shaTestRepo.path),
+        equals('content_aware_sha_top'),
+      );
+    });
 
     test(
       '30. Ingestion creates dual-keying alias links for engine content SHA',
@@ -674,5 +698,89 @@ void main() {
         );
       },
     );
+
+    test('31. Non-dry-run creates real manifest/pack alias links, normalizes slash refs, and extracts per-commit engine hashes', () async {
+      final multiRepo = Directory(p.join(tempDir.path, 'multi_commit_sdk'))
+        ..createSync();
+      Process.runSync('git', [
+        'init',
+        '-b',
+        'master',
+      ], workingDirectory: multiRepo.path);
+      Process.runSync('git', [
+        'config',
+        'user.email',
+        'test@flutter.dev',
+      ], workingDirectory: multiRepo.path);
+      Process.runSync('git', [
+        'config',
+        'user.name',
+        'Flutter Test',
+      ], workingDirectory: multiRepo.path);
+
+      // Commit 1 with DEPS v1
+      File(p.join(multiRepo.path, 'DEPS')).writeAsStringSync('deps_v1\n');
+      Process.runSync('git', ['add', '.'], workingDirectory: multiRepo.path);
+      Process.runSync('git', [
+        'commit',
+        '-m',
+        'c1',
+      ], workingDirectory: multiRepo.path);
+      final c1 = Process.runSync('git', [
+        'rev-parse',
+        'HEAD',
+      ], workingDirectory: multiRepo.path).stdout.toString().trim();
+      Process.runSync('git', [
+        'tag',
+        '3.44.8',
+      ], workingDirectory: multiRepo.path);
+
+      // Commit 2 with DEPS v2
+      File(p.join(multiRepo.path, 'DEPS')).writeAsStringSync('deps_v2\n');
+      Process.runSync('git', ['add', '.'], workingDirectory: multiRepo.path);
+      Process.runSync('git', [
+        'commit',
+        '-m',
+        'c2',
+      ], workingDirectory: multiRepo.path);
+      final c2 = Process.runSync('git', [
+        'rev-parse',
+        'HEAD',
+      ], workingDirectory: multiRepo.path).stdout.toString().trim();
+
+      final sha1ForC1 = extractEngineContentSha(multiRepo.path, commit: c1);
+      final sha1ForC2 = extractEngineContentSha(multiRepo.path, commit: c2);
+      expect(sha1ForC1, isNotNull);
+      expect(sha1ForC2, isNotNull);
+      expect(sha1ForC1, isNot(equals(sha1ForC2)));
+
+      final realOutDir = Directory(p.join(tempDir.path, 'real_out'))
+        ..createSync();
+      final res = await runExample(
+        ['-o', realOutDir.path, 'refs/tags/3.44.8', c2],
+        sdkDirOverride: multiRepo.path,
+        includeDryRun: false,
+        packRunner: (packArgs) async {
+          final vIdx = packArgs.indexOf('-v');
+          final v = packArgs[vIdx + 1];
+          File(p.join(realOutDir.path, 'manifests', 'manifest_$v.fb.zst'))
+              .writeAsStringSync('manifest-$v');
+          File(p.join(realOutDir.path, 'packs', '$v.pack'))
+              .writeAsStringSync('pack-$v');
+        },
+      );
+      expect(res.exitCode, equals(0), reason: 'stderr: ${res.stderr}');
+
+      for (final alias in ['3.44.8', 'v3.44.8', sha1ForC1!]) {
+        final mFile = File(
+          p.join(realOutDir.path, 'manifests', 'manifest_$alias.fb.zst'),
+        );
+        final pFile = File(p.join(realOutDir.path, 'packs', '$alias.pack'));
+        expect(mFile.existsSync(), isTrue, reason: 'Missing $alias manifest');
+        expect(pFile.existsSync(), isTrue, reason: 'Missing $alias pack');
+        expect(mFile.readAsStringSync(), equals('manifest-$c1'));
+        expect(pFile.readAsStringSync(), equals('pack-$c1'));
+      }
+    });
   });
 }
