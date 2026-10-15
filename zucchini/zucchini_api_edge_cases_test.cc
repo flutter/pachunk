@@ -285,9 +285,31 @@ int main() {
                                               uint64_t{0x10000ULL}, &u32_res));
 
     // Narrowing constructors & operator- validity propagation
-    assert(!base::CheckedNumeric<uint32_t>(size_t{1ULL << 32}).IsValid());
+    assert(!base::CheckedNumeric<uint32_t>(uint64_t{1ULL << 32}).IsValid());
     assert(!base::CheckedNumeric<int8_t>(ptrdiff_t{151}).IsValid());
     assert(!(10u - base::CheckedNumeric<uint32_t>(0, false)).IsValid());
+
+    // Wide LHS in operator-(T, CheckedNumeric<U>) succeeds when difference fits
+    auto wide_sub =
+        uint64_t{5000000000ULL} - base::CheckedNumeric<uint32_t>(2000000000u);
+    assert(wide_sub.IsValid() && wide_sub.ValueOrDie() == 3000000000u);
+    auto signed_wide_sub =
+        uint32_t{3000000000u} - base::CheckedNumeric<int32_t>(2000000000);
+    assert(signed_wide_sub.IsValid() &&
+           signed_wide_sub.ValueOrDie() == 1000000000);
+
+    // CheckedNumeric + / - / * CheckedNumeric and compound assignment
+    base::CheckedNumeric<uint32_t> cn_a(100u);
+    base::CheckedNumeric<uint32_t> cn_b(25u);
+    assert((cn_a + cn_b).IsValid() && (cn_a + cn_b).ValueOrDie() == 125u);
+    assert((cn_a - cn_b).IsValid() && (cn_a - cn_b).ValueOrDie() == 75u);
+    assert((cn_a * cn_b).IsValid() && (cn_a * cn_b).ValueOrDie() == 2500u);
+    cn_a += cn_b;
+    cn_a -= base::CheckedNumeric<uint32_t>(5u);
+    cn_a *= base::CheckedNumeric<uint32_t>(2u);
+    assert(cn_a.IsValid() && cn_a.ValueOrDie() == 240u);
+    cn_a += base::CheckedNumeric<uint32_t>(0u, false);
+    assert(!cn_a.IsValid());
 
     base::CheckedNumeric<uint64_t> wide_val(uint64_t{1ULL << 32});
     base::CheckedNumeric<uint32_t> narrowed_from_checked(wide_val);
@@ -298,6 +320,14 @@ int main() {
     assert(base::CheckedNumeric<uint32_t>(100u).AssignIfValid<int8_t>(&i8_res) &&
            i8_res == 100);
 
+    // char / bool support in CheckedNumeric & safe_conversions
+    assert(base::CheckedNumeric<uint32_t>(true).ValueOrDie() == 1u);
+    assert(base::CheckedNumeric<char>('A').ValueOrDie() == 'A');
+    assert(base::IsValueInRangeForNumericType<char>(65));
+    assert(!base::IsValueInRangeForNumericType<bool>(2));
+    assert(base::IsValueInRangeForNumericType<bool>(1));
+    assert(base::saturated_cast<char>(10000) == std::numeric_limits<char>::max());
+
     // safe_conversions
     assert(!base::IsValueInRangeForNumericType<uint32_t>(int64_t{-1}));
     assert(!base::IsValueInRangeForNumericType<uint32_t>(uint64_t{1ULL << 32}));
@@ -306,6 +336,16 @@ int main() {
     assert(base::saturated_cast<uint8_t>(300) == 255);
     assert(base::saturated_cast<int8_t>(200) == 127);
     assert(base::saturated_cast<int8_t>(-200) == -128);
+
+    // Oversized (> 4 GiB) inputs return error code instead of aborting on 64-bit
+    if constexpr (sizeof(size_t) > 4) {
+      const uint8_t dummy = 0;
+      uint8_t* out_p = nullptr;
+      size_t out_s = 0;
+      const size_t kTooBig = static_cast<size_t>(UINT32_MAX) + 1;
+      assert(zucchini_gen(&dummy, kTooBig, &dummy, 1, &out_p, &out_s) != 0);
+      assert(zucchini_apply(&dummy, kTooBig, &dummy, 1, &out_p, &out_s) != 0);
+    }
   }
 
   printf("All edge case tests PASSED successfully!\n");

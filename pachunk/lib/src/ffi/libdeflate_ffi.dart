@@ -268,12 +268,16 @@ class LibdeflateFfi {
           );
 
       // Verify that the loaded library can allocate and free a native
-      // compressor context.
+      // compressor context (rejecting both nullptr and legacy shim sentinels).
       final probeCtx = _allocCompressor(6);
-      if (probeCtx == nullptr) {
+      if (probeCtx == nullptr || probeCtx.address <= 0x1000) {
         return false;
       }
+      final bound = _deflateCompressBound(probeCtx, 1);
       _freeCompressor(probeCtx);
+      if (bound <= 0) {
+        return false;
+      }
     } catch (_) {
       return false;
     }

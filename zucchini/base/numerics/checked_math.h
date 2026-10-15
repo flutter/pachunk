@@ -182,16 +182,18 @@ class CheckedNumeric {
 
   template <typename U, typename = std::enable_if_t<std::is_integral_v<U>>>
   constexpr CheckedNumeric(U val)
-      : val_(static_cast<T>(val)), valid_(std::in_range<T>(val)) {}
+      : val_(static_cast<T>(val)),
+        valid_(IsValueInRangeForNumericType<T>(val)) {}
 
   constexpr CheckedNumeric(T val, bool valid) : val_(val), valid_(valid) {}
 
   template <typename U>
   constexpr CheckedNumeric(const CheckedNumeric<U>& other)
       : val_(static_cast<T>(other.ValueOrDefault(0))),
-        valid_(other.IsValid() && std::in_range<T>(other.ValueOrDefault(0))) {}
+        valid_(other.IsValid() &&
+               IsValueInRangeForNumericType<T>(other.ValueOrDefault(0))) {}
 
-  template <typename U>
+  template <typename U, typename = std::enable_if_t<std::is_integral_v<U>>>
   CheckedNumeric& operator+=(U rhs) {
     T res;
     bool ovf = internal::CheckedAddImpl(val_, rhs, &res);
@@ -201,6 +203,15 @@ class CheckedNumeric {
   }
 
   template <typename U>
+  CheckedNumeric& operator+=(const CheckedNumeric<U>& rhs) {
+    T res;
+    bool ovf = internal::CheckedAddImpl(val_, rhs.ValueOrDefault(0), &res);
+    val_ = res;
+    valid_ = valid_ && rhs.IsValid() && !ovf;
+    return *this;
+  }
+
+  template <typename U, typename = std::enable_if_t<std::is_integral_v<U>>>
   CheckedNumeric& operator-=(U rhs) {
     T res;
     bool ovf = internal::CheckedSubImpl(val_, rhs, &res);
@@ -210,6 +221,15 @@ class CheckedNumeric {
   }
 
   template <typename U>
+  CheckedNumeric& operator-=(const CheckedNumeric<U>& rhs) {
+    T res;
+    bool ovf = internal::CheckedSubImpl(val_, rhs.ValueOrDefault(0), &res);
+    val_ = res;
+    valid_ = valid_ && rhs.IsValid() && !ovf;
+    return *this;
+  }
+
+  template <typename U, typename = std::enable_if_t<std::is_integral_v<U>>>
   CheckedNumeric& operator*=(U rhs) {
     T res;
     bool ovf = internal::CheckedMulImpl(val_, rhs, &res);
@@ -218,11 +238,20 @@ class CheckedNumeric {
     return *this;
   }
 
+  template <typename U>
+  CheckedNumeric& operator*=(const CheckedNumeric<U>& rhs) {
+    T res;
+    bool ovf = internal::CheckedMulImpl(val_, rhs.ValueOrDefault(0), &res);
+    val_ = res;
+    valid_ = valid_ && rhs.IsValid() && !ovf;
+    return *this;
+  }
+
   constexpr bool IsValid() const { return valid_; }
 
   template <typename Dst = T>
   constexpr Dst ValueOrDie() const {
-    if (!valid_ || !std::in_range<Dst>(val_)) {
+    if (!valid_ || !IsValueInRangeForNumericType<Dst>(val_)) {
       std::abort();
     }
     return static_cast<Dst>(val_);
@@ -230,7 +259,7 @@ class CheckedNumeric {
 
   template <typename Dst = T>
   constexpr bool AssignIfValid(Dst* result) const {
-    if (!valid_ || !std::in_range<Dst>(val_)) return false;
+    if (!valid_ || !IsValueInRangeForNumericType<Dst>(val_)) return false;
     *result = static_cast<Dst>(val_);
     return true;
   }
@@ -265,45 +294,84 @@ CheckedNumeric<T> CheckMul(T a, T b) {
   return CheckedNumeric<T>(res, !ovf);
 }
 
-template <typename T, typename U>
+template <typename T,
+          typename U,
+          typename = std::enable_if_t<std::is_integral_v<U>>>
 CheckedNumeric<T> operator+(CheckedNumeric<T> a, U b) {
   CheckedNumeric<T> res = a;
   res += b;
   return res;
 }
 
-template <typename T, typename U>
+template <typename T,
+          typename U,
+          typename = std::enable_if_t<std::is_integral_v<T>>>
 CheckedNumeric<U> operator+(T a, CheckedNumeric<U> b) {
   return b + a;
 }
 
 template <typename T, typename U>
+CheckedNumeric<std::common_type_t<T, U>> operator+(CheckedNumeric<T> a,
+                                                   CheckedNumeric<U> b) {
+  using R = std::common_type_t<T, U>;
+  R res = 0;
+  bool ovf =
+      internal::CheckedAddImpl(a.ValueOrDefault(0), b.ValueOrDefault(0), &res);
+  return CheckedNumeric<R>(res, a.IsValid() && b.IsValid() && !ovf);
+}
+
+template <typename T,
+          typename U,
+          typename = std::enable_if_t<std::is_integral_v<U>>>
 CheckedNumeric<T> operator-(CheckedNumeric<T> a, U b) {
   CheckedNumeric<T> res = a;
   res -= b;
   return res;
 }
 
-template <typename T, typename U>
+template <typename T,
+          typename U,
+          typename = std::enable_if_t<std::is_integral_v<T>>>
 CheckedNumeric<U> operator-(T a, CheckedNumeric<U> b) {
-  if (!b.IsValid()) {
-    return CheckedNumeric<U>(0, false);
-  }
-  CheckedNumeric<U> res(a);
-  res -= b.ValueOrDefault(0);
-  return res;
+  U res = 0;
+  bool ovf = internal::CheckedSubImpl(a, b.ValueOrDefault(0), &res);
+  return CheckedNumeric<U>(res, b.IsValid() && !ovf);
 }
 
 template <typename T, typename U>
+CheckedNumeric<std::common_type_t<T, U>> operator-(CheckedNumeric<T> a,
+                                                   CheckedNumeric<U> b) {
+  using R = std::common_type_t<T, U>;
+  R res = 0;
+  bool ovf =
+      internal::CheckedSubImpl(a.ValueOrDefault(0), b.ValueOrDefault(0), &res);
+  return CheckedNumeric<R>(res, a.IsValid() && b.IsValid() && !ovf);
+}
+
+template <typename T,
+          typename U,
+          typename = std::enable_if_t<std::is_integral_v<U>>>
 CheckedNumeric<T> operator*(CheckedNumeric<T> a, U b) {
   CheckedNumeric<T> res = a;
   res *= b;
   return res;
 }
 
-template <typename T, typename U>
+template <typename T,
+          typename U,
+          typename = std::enable_if_t<std::is_integral_v<T>>>
 CheckedNumeric<U> operator*(T a, CheckedNumeric<U> b) {
   return b * a;
+}
+
+template <typename T, typename U>
+CheckedNumeric<std::common_type_t<T, U>> operator*(CheckedNumeric<T> a,
+                                                   CheckedNumeric<U> b) {
+  using R = std::common_type_t<T, U>;
+  R res = 0;
+  bool ovf =
+      internal::CheckedMulImpl(a.ValueOrDefault(0), b.ValueOrDefault(0), &res);
+  return CheckedNumeric<R>(res, a.IsValid() && b.IsValid() && !ovf);
 }
 
 }  // namespace base

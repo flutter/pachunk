@@ -14,9 +14,36 @@
 
 namespace base {
 
+namespace internal {
+
+template <typename T>
+struct StdIntTypeImpl {
+  using type = std::conditional_t<std::is_signed_v<T>,
+                                  std::make_signed_t<T>,
+                                  std::make_unsigned_t<T>>;
+};
+
+template <>
+struct StdIntTypeImpl<bool> {
+  using type = unsigned int;
+};
+
+template <typename T>
+using StdIntType = typename StdIntTypeImpl<std::remove_cv_t<T>>::type;
+
+}  // namespace internal
+
 template <typename Dst, typename Src>
 constexpr bool IsValueInRangeForNumericType(Src value) {
-  return std::in_range<Dst>(value);
+  static_assert(std::is_integral_v<Dst> && std::is_integral_v<Src>);
+  using StdSrc = internal::StdIntType<Src>;
+  using StdDst = internal::StdIntType<Dst>;
+  const auto v = static_cast<StdSrc>(value);
+  if constexpr (std::is_same_v<std::remove_cv_t<Dst>, bool>) {
+    return v == 0 || v == 1;
+  } else {
+    return std::in_range<StdDst>(v);
+  }
 }
 
 template <typename Dst, typename Src>
@@ -34,13 +61,23 @@ constexpr Dst strict_cast(Src value) {
 
 template <typename Dst, typename Src>
 constexpr Dst saturated_cast(Src value) {
-  if (std::cmp_less(value, std::numeric_limits<Dst>::min())) {
-    return std::numeric_limits<Dst>::min();
+  static_assert(std::is_integral_v<Dst> && std::is_integral_v<Src>);
+  if constexpr (std::is_same_v<std::remove_cv_t<Dst>, bool>) {
+    return value != 0;
+  } else {
+    using StdSrc = internal::StdIntType<Src>;
+    using StdDst = internal::StdIntType<Dst>;
+    const auto v = static_cast<StdSrc>(value);
+    if (std::cmp_less(
+            v, static_cast<StdDst>(std::numeric_limits<Dst>::min()))) {
+      return std::numeric_limits<Dst>::min();
+    }
+    if (std::cmp_greater(
+            v, static_cast<StdDst>(std::numeric_limits<Dst>::max()))) {
+      return std::numeric_limits<Dst>::max();
+    }
+    return static_cast<Dst>(v);
   }
-  if (std::cmp_greater(value, std::numeric_limits<Dst>::max())) {
-    return std::numeric_limits<Dst>::max();
-  }
-  return static_cast<Dst>(value);
 }
 
 template <typename T>

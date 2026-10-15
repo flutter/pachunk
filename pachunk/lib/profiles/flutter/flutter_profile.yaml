@@ -457,7 +457,7 @@ trim_mutations:
         $engStampPath = Join-Path $env:PACHUNK_SOURCE_DIR "bin\cache\engine.stamp"
         $engStampJsonPath = Join-Path $env:PACHUNK_SOURCE_DIR "bin\cache\engine_stamp.json"
         if (Test-Path $engStampPath) {
-          $engineRev = (Get-Content $engStampPath -Raw).Trim()
+          $engineRev = ([string](Get-Content $engStampPath -Raw)).Trim()
         } elseif (Test-Path $engStampJsonPath) {
           try {
             $ej = Get-Content $engStampJsonPath -Raw | ConvertFrom-Json
@@ -467,20 +467,20 @@ trim_mutations:
         }
         $engVerPath = Join-Path $env:PACHUNK_SOURCE_DIR "bin\internal\engine.version"
         if ((-not $engineRev) -and (Test-Path $engVerPath)) {
-          $engineRev = (Get-Content $engVerPath -Raw).Trim()
+          $engineRev = ([string](Get-Content $engVerPath -Raw)).Trim()
         }
         $dartVer = ""
         foreach ($rel in @("bin\cache\dart-sdk\version", "bin\internal\dart-sdk.version")) {
           $p = Join-Path $env:PACHUNK_SOURCE_DIR $rel
-          if ((!$dartVer) -and (Test-Path $p)) { $dartVer = (Get-Content $p -Raw).Trim() }
+          if ((!$dartVer) -and (Test-Path $p)) { $dartVer = ([string](Get-Content $p -Raw)).Trim() }
         }
         $devToolsVer = ""
         $dtVerPath = Join-Path $env:PACHUNK_SOURCE_DIR "bin\internal\devtools.version"
         $dtJsonPath = Join-Path $env:PACHUNK_SOURCE_DIR "bin\cache\dart-sdk\bin\resources\devtools\version.json"
         if (Test-Path $dtVerPath) {
-          $devToolsVer = (Get-Content $dtVerPath -Raw).Trim()
+          $devToolsVer = ([string](Get-Content $dtVerPath -Raw)).Trim()
         } elseif (Test-Path $dtJsonPath) {
-          try { $devToolsVer = ((Get-Content $dtJsonPath -Raw | ConvertFrom-Json).version).Trim() } catch {}
+          try { $devToolsVer = ([string]((Get-Content $dtJsonPath -Raw | ConvertFrom-Json).version)).Trim() } catch {}
         }
         if (-not $devToolsVer) { $devToolsVer = "unknown" }
         @{
@@ -552,9 +552,11 @@ trim_mutations:
             $cand = Join-Path $env:PACHUNK_SOURCE_DIR $rel
             if (Test-Path $cand) { $pkgArg = @("--packages=$cand"); break }
           }
-          $env:FLUTTER_ROOT = $env:PACHUNK_SOURCE_DIR
-          & $dartExe compile kernel @pkgArg $toolsDart -o $out 2>$null
-          if ((Test-Path $out) -and ((Get-Item $out).Length -gt 0)) { $compiled = $true }
+          if ($dartExe) {
+            $env:FLUTTER_ROOT = $env:PACHUNK_SOURCE_DIR
+            & $dartExe compile kernel @pkgArg $toolsDart -o $out 2>$null
+            if ((Test-Path $out) -and ((Get-Item $out).Length -gt 0)) { $compiled = $true }
+          }
         }
         if (-not $compiled) {
           if ($env:PACHUNK_ALLOW_FAUX_DILL -eq "true") {

@@ -13,7 +13,10 @@ cc_library(
         "lib/compress/*.c",
         "lib/decompress/*.c",
         "lib/dictBuilder/*.c",
-    ]),
+    ]) + select({
+        "@bazel_tools//src/conditions:windows": [],
+        "//conditions:default": glob(["lib/decompress/*.S"]),
+    }),
     hdrs = glob([
         "lib/*.h",
         "lib/common/*.h",
@@ -40,9 +43,7 @@ cc_library(
             "ZSTD_DLL_EXPORT=1",
             "ZSTD_DISABLE_ASM=1",
         ],
-        "//conditions:default": [
-            "ZSTD_DISABLE_ASM=1",
-        ],
+        "//conditions:default": [],
     }),
     alwayslink = True,
 )

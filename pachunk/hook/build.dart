@@ -30,10 +30,12 @@ File _resolveBazelAsset({
   }
 
   // If precompiled binary is not present yet, build it with Bazel.
-  final result = Process.runSync('bazel', [
-    'build',
-    bazelTarget,
-  ], workingDirectory: workspaceRoot.path);
+  final result = Process.runSync(
+    'bazel',
+    ['build', bazelTarget],
+    workingDirectory: workspaceRoot.path,
+    runInShell: Platform.isWindows,
+  );
   if (result.exitCode != 0) {
     throw StateError(
       'Failed to build $bazelTarget with Bazel (exit code ${result.exitCode}):\n'
@@ -170,6 +172,7 @@ void main(List<String> args) async {
         candidates: _selectCandidateFiles(targetOS, spec),
         bazelTarget: _selectBazelTarget(targetOS, spec),
       );
+      output.dependencies.add(found.absolute.uri);
       File assetFile = found;
       if (Platform.isWindows) {
         // Bazel marks all build outputs in bazel-bin/ as read-only (+R).
@@ -182,8 +185,15 @@ void main(List<String> args) async {
         // file is read-only. Writing a fresh writable copy in
         // outputDirectoryShared ensures .dart_tool/lib/<name>.dll stays
         // writable across runs.
+        final baseName = p.basename(found.path);
+        final dotDartLibCopy = File(
+          p.join(pkgDir.path, '.dart_tool', 'lib', baseName),
+        );
+        if (dotDartLibCopy.existsSync()) {
+          Process.runSync('attrib', ['-R', dotDartLibCopy.path]);
+        }
         final staged = File.fromUri(
-          input.outputDirectoryShared.resolve(p.basename(found.path)),
+          input.outputDirectoryShared.resolve(baseName),
         );
         if (staged.existsSync()) {
           Process.runSync('attrib', ['-R', staged.path]);

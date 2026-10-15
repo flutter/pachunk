@@ -1963,7 +1963,25 @@ class _LocalDonorIndexer {
     ManifestArtifact? targetArt,
   ) {
     final isPreserved = preservedPaths?.contains(artifact.path) == true;
-    if (isPreserved || artifact.route == RoutingType.archive) return true;
+    if (isPreserved) return true;
+    if (artifact.route == RoutingType.archive) {
+      final archiveClean = ZeroCasEngine.isLocalArchiveCleanForPassthrough(
+        existing: existing,
+        sourceArt: artifact,
+        fastCache: fastCache,
+      );
+      if (!archiveClean) {
+        final warnMsg =
+            '⚠️ Local file ${existing.path} modified; fetching clean chunk delta from CDN';
+        if (!warnings.contains(warnMsg)) {
+          warnings.add(warnMsg);
+          progress?.log(warnMsg);
+        }
+      }
+      // Return true for archives so _indexArchiveSourceArtifact can still
+      // salvage any unmodified inner entries when childArtifacts is non-empty.
+      return true;
+    }
     final isSameAsTarget =
         targetArt != null &&
         targetArt.finalSize == artifact.finalSize &&
