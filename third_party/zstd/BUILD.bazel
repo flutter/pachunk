@@ -6,13 +6,12 @@ load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
 
 package(default_visibility = ["//visibility:public"])
 
+exports_files(["zstd_archive.BUILD"])
+
 cc_library(
     name = "zstd_lib",
-    srcs = ["zstd.c"],
-    hdrs = ["zstd.h"],
-    copts = ["-O3", "-fPIC"],
-    includes = ["."],
     alwayslink = True,
+    deps = ["@zstd//:zstd_core"],
 )
 
 cc_binary(
@@ -30,7 +29,6 @@ cc_binary(
 cc_binary(
     name = "zstd.dll",
     linkshared = True,
-    local_defines = ["ZSTD_DLL_EXPORT=1"],
     deps = [":zstd_lib"],
 )
 

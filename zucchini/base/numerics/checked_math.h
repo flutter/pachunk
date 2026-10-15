@@ -60,12 +60,9 @@ constexpr bool StoreAndCheckOverflow(bool neg,
 }
 
 template <typename T, typename U, typename R>
-constexpr bool CheckedAddImpl(T a, U b, R* res) {
-#if defined(__has_builtin)
-#if __has_builtin(__builtin_add_overflow)
-  return __builtin_add_overflow(a, b, res);
-#endif
-#endif
+constexpr bool CheckedAddFallback(T a, U b, R* res) {
+  static_assert(std::is_integral_v<T> && std::is_integral_v<U> &&
+                std::is_integral_v<R>);
   bool neg_a = IsNegative(a);
   bool neg_b = IsNegative(b);
   uint64_t mag_a = AbsToU64(a);
@@ -88,12 +85,9 @@ constexpr bool CheckedAddImpl(T a, U b, R* res) {
 }
 
 template <typename T, typename U, typename R>
-constexpr bool CheckedSubImpl(T a, U b, R* res) {
-#if defined(__has_builtin)
-#if __has_builtin(__builtin_sub_overflow)
-  return __builtin_sub_overflow(a, b, res);
-#endif
-#endif
+constexpr bool CheckedSubFallback(T a, U b, R* res) {
+  static_assert(std::is_integral_v<T> && std::is_integral_v<U> &&
+                std::is_integral_v<R>);
   bool neg_a = IsNegative(a);
   bool neg_b = !IsNegative(b);
   uint64_t mag_a = AbsToU64(a);
@@ -119,12 +113,9 @@ constexpr bool CheckedSubImpl(T a, U b, R* res) {
 }
 
 template <typename T, typename U, typename R>
-constexpr bool CheckedMulImpl(T a, U b, R* res) {
-#if defined(__has_builtin)
-#if __has_builtin(__builtin_mul_overflow)
-  return __builtin_mul_overflow(a, b, res);
-#endif
-#endif
+constexpr bool CheckedMulFallback(T a, U b, R* res) {
+  static_assert(std::is_integral_v<T> && std::is_integral_v<U> &&
+                std::is_integral_v<R>);
   uint64_t mag_a = AbsToU64(a);
   uint64_t mag_b = AbsToU64(b);
   if (mag_a == 0 || mag_b == 0) {
@@ -137,18 +128,68 @@ constexpr bool CheckedMulImpl(T a, U b, R* res) {
   return StoreAndCheckOverflow(neg_r, mag_r, carry, res);
 }
 
+template <typename T, typename U, typename R>
+constexpr bool CheckedAddImpl(T a, U b, R* res) {
+  static_assert(std::is_integral_v<T> && std::is_integral_v<U> &&
+                std::is_integral_v<R>);
+#if defined(__has_builtin) && !defined(_MSC_VER)
+#if __has_builtin(__builtin_add_overflow)
+  return __builtin_add_overflow(a, b, res);
+#else
+  return CheckedAddFallback(a, b, res);
+#endif
+#else
+  return CheckedAddFallback(a, b, res);
+#endif
+}
+
+template <typename T, typename U, typename R>
+constexpr bool CheckedSubImpl(T a, U b, R* res) {
+  static_assert(std::is_integral_v<T> && std::is_integral_v<U> &&
+                std::is_integral_v<R>);
+#if defined(__has_builtin) && !defined(_MSC_VER)
+#if __has_builtin(__builtin_sub_overflow)
+  return __builtin_sub_overflow(a, b, res);
+#else
+  return CheckedSubFallback(a, b, res);
+#endif
+#else
+  return CheckedSubFallback(a, b, res);
+#endif
+}
+
+template <typename T, typename U, typename R>
+constexpr bool CheckedMulImpl(T a, U b, R* res) {
+  static_assert(std::is_integral_v<T> && std::is_integral_v<U> &&
+                std::is_integral_v<R>);
+#if defined(__has_builtin) && !defined(_MSC_VER)
+#if __has_builtin(__builtin_mul_overflow)
+  return __builtin_mul_overflow(a, b, res);
+#else
+  return CheckedMulFallback(a, b, res);
+#endif
+#else
+  return CheckedMulFallback(a, b, res);
+#endif
+}
+
 }  // namespace internal
 
 template <typename T>
 class CheckedNumeric {
  public:
   constexpr CheckedNumeric() : val_(0), valid_(true) {}
-  constexpr CheckedNumeric(T val) : val_(val), valid_(true) {}
+
+  template <typename U, typename = std::enable_if_t<std::is_integral_v<U>>>
+  constexpr CheckedNumeric(U val)
+      : val_(static_cast<T>(val)), valid_(std::in_range<T>(val)) {}
+
   constexpr CheckedNumeric(T val, bool valid) : val_(val), valid_(valid) {}
 
   template <typename U>
   constexpr CheckedNumeric(const CheckedNumeric<U>& other)
-      : val_(static_cast<T>(other.ValueOrDefault(0))), valid_(other.IsValid()) {}
+      : val_(static_cast<T>(other.ValueOrDefault(0))),
+        valid_(other.IsValid() && std::in_range<T>(other.ValueOrDefault(0))) {}
 
   template <typename U>
   CheckedNumeric& operator+=(U rhs) {
@@ -180,11 +221,16 @@ class CheckedNumeric {
   constexpr bool IsValid() const { return valid_; }
 
   template <typename Dst = T>
-  constexpr Dst ValueOrDie() const { return static_cast<Dst>(val_); }
+  constexpr Dst ValueOrDie() const {
+    if (!valid_ || !std::in_range<Dst>(val_)) {
+      std::abort();
+    }
+    return static_cast<Dst>(val_);
+  }
 
   template <typename Dst = T>
   constexpr bool AssignIfValid(Dst* result) const {
-    if (!valid_) return false;
+    if (!valid_ || !std::in_range<Dst>(val_)) return false;
     *result = static_cast<Dst>(val_);
     return true;
   }
@@ -240,6 +286,9 @@ CheckedNumeric<T> operator-(CheckedNumeric<T> a, U b) {
 
 template <typename T, typename U>
 CheckedNumeric<U> operator-(T a, CheckedNumeric<U> b) {
+  if (!b.IsValid()) {
+    return CheckedNumeric<U>(0, false);
+  }
   CheckedNumeric<U> res(a);
   res -= b.ValueOrDefault(0);
   return res;

@@ -6,13 +6,12 @@ load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
 
 package(default_visibility = ["//visibility:public"])
 
+exports_files(["libdeflate_archive.BUILD"])
+
 cc_library(
     name = "libdeflate_lib",
-    srcs = ["libdeflate.c"],
-    hdrs = ["libdeflate.h"],
-    copts = ["-O3", "-fPIC"],
-    includes = ["."],
     alwayslink = True,
+    deps = ["@libdeflate//:libdeflate_core"],
 )
 
 cc_binary(
@@ -30,7 +29,6 @@ cc_binary(
 cc_binary(
     name = "libdeflate.dll",
     linkshared = True,
-    local_defines = ["LIBDEFLATE_DLL_EXPORT=1"],
     deps = [":libdeflate_lib"],
 )
 

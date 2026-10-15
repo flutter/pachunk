@@ -315,6 +315,7 @@ class ZstdFfi {
     'libzstd.dylib',
     'libzstd.so',
     'zstd.dll',
+    'libzstd.dll',
   ];
 
   /// Absolute system locations (and loader-resolved sonames on Linux, where
@@ -402,6 +403,11 @@ class ZstdFfi {
   static bool _tryBind(DynamicLibrary lib) {
     try {
       _bindRequired(lib);
+      final probeCtx = _createCCtx();
+      if (probeCtx == nullptr) {
+        return false;
+      }
+      _freeCCtx(probeCtx);
     } catch (_) {
       return false;
     }
@@ -1131,6 +1137,16 @@ class ZstdFfi {
     int maxDictSize,
   ) {
     final bb = BytesBuilder(copy: false);
+    // ASCII 'ZDICTRAW' (8 bytes). Ensures a raw-content fallback dictionary
+    // never begins at offset 0 with an executable 'MZ' header copied from the
+    // first sample chunk (which causes Windows antivirus minifilters to
+    // quarantine the dictionary .tmp file in %TEMP%), while also staying
+    // distinct from ZDICT_MAGICNUMBER (0xEC30A437) so libzstd treats it as a
+    // raw-content dictionary.
+    const prefix = <int>[0x5A, 0x44, 0x49, 0x43, 0x54, 0x52, 0x41, 0x57];
+    if (maxDictSize >= prefix.length) {
+      bb.add(prefix);
+    }
     for (final s in samples) {
       final rem = maxDictSize - bb.length;
       if (s.length > rem) {

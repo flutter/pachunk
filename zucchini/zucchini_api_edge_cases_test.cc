@@ -1,11 +1,14 @@
 #undef NDEBUG
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
 
+#include "base/numerics/checked_math.h"
+#include "base/numerics/safe_conversions.h"
 #include "zucchini_api.h"
 
 int main() {
@@ -225,6 +228,84 @@ int main() {
         zucchini_merge_in_place(buf.data(), buf.size(), refs_out, refs_size);
     if (merge_res != 0 || buf != elf) std::abort();
     free(refs_out);
+  }
+
+  // 9. CheckedNumeric, Checked*Fallback, and safe_conversions edge cases
+  {
+    int64_t i64_res = 0;
+    uint64_t u64_res = 0;
+    uint32_t u32_res = 0;
+    int8_t i8_res = 0;
+
+    // CheckedAddFallback
+    assert(base::internal::CheckedAddFallback(INT64_MIN, int64_t{-1}, &i64_res));
+    assert(!base::internal::CheckedAddFallback(INT64_MIN, int64_t{0}, &i64_res) &&
+           i64_res == INT64_MIN);
+    assert(!base::internal::CheckedAddFallback(INT64_MIN, int64_t{1}, &i64_res) &&
+           i64_res == INT64_MIN + 1);
+    assert(base::internal::CheckedAddFallback(UINT64_MAX, uint64_t{1}, &u64_res));
+    assert(!base::internal::CheckedAddFallback(UINT64_MAX, uint64_t{0}, &u64_res) &&
+           u64_res == UINT64_MAX);
+    assert(!base::internal::CheckedAddFallback(UINT64_MAX, int64_t{-1}, &u64_res) &&
+           u64_res == UINT64_MAX - 1);
+    assert(base::internal::CheckedAddFallback(int64_t{-1}, uint64_t{0}, &u32_res));
+    assert(base::internal::CheckedAddFallback(int64_t{127}, int64_t{1}, &i8_res));
+    assert(base::internal::CheckedAddFallback(int64_t{-128}, int64_t{-1}, &i8_res));
+    assert(base::internal::CheckedAddFallback(uint64_t{0xFFFFFFFFULL}, uint64_t{1},
+                                              &u32_res));
+
+    // CheckedSubFallback
+    assert(base::internal::CheckedSubFallback(INT64_MIN, int64_t{1}, &i64_res));
+    assert(!base::internal::CheckedSubFallback(INT64_MIN, int64_t{0}, &i64_res) &&
+           i64_res == INT64_MIN);
+    assert(!base::internal::CheckedSubFallback(INT64_MIN, int64_t{-1}, &i64_res) &&
+           i64_res == INT64_MIN + 1);
+    assert(base::internal::CheckedSubFallback(int64_t{0}, INT64_MIN, &i64_res));
+    assert(!base::internal::CheckedSubFallback(int64_t{0}, INT64_MIN, &u64_res) &&
+           u64_res == (1ULL << 63));
+    assert(base::internal::CheckedSubFallback(uint64_t{0}, uint64_t{1}, &u64_res));
+    assert(!base::internal::CheckedSubFallback(uint64_t{0}, int64_t{-1}, &u32_res) &&
+           u32_res == 1);
+    assert(base::internal::CheckedSubFallback(int64_t{-128}, int64_t{1}, &i8_res));
+    assert(base::internal::CheckedSubFallback(uint64_t{1ULL << 32}, uint64_t{0},
+                                              &u32_res));
+
+    // CheckedMulFallback
+    assert(base::internal::CheckedMulFallback(INT64_MIN, int64_t{-1}, &i64_res));
+    assert(!base::internal::CheckedMulFallback(INT64_MIN, int64_t{1}, &i64_res) &&
+           i64_res == INT64_MIN);
+    assert(!base::internal::CheckedMulFallback(INT64_MIN, int64_t{0}, &i64_res) &&
+           i64_res == 0);
+    assert(base::internal::CheckedMulFallback(UINT64_MAX, uint64_t{2}, &u64_res));
+    assert(base::internal::CheckedMulFallback(UINT64_MAX, int64_t{-1}, &i64_res));
+    assert(base::internal::CheckedMulFallback(int64_t{16}, int64_t{8}, &i8_res));
+    assert(!base::internal::CheckedMulFallback(int64_t{-16}, int64_t{8}, &i8_res) &&
+           i8_res == -128);
+    assert(base::internal::CheckedMulFallback(uint64_t{0x10000ULL},
+                                              uint64_t{0x10000ULL}, &u32_res));
+
+    // Narrowing constructors & operator- validity propagation
+    assert(!base::CheckedNumeric<uint32_t>(size_t{1ULL << 32}).IsValid());
+    assert(!base::CheckedNumeric<int8_t>(ptrdiff_t{151}).IsValid());
+    assert(!(10u - base::CheckedNumeric<uint32_t>(0, false)).IsValid());
+
+    base::CheckedNumeric<uint64_t> wide_val(uint64_t{1ULL << 32});
+    base::CheckedNumeric<uint32_t> narrowed_from_checked(wide_val);
+    assert(!narrowed_from_checked.IsValid());
+
+    base::CheckedNumeric<uint32_t> valid_u32(200u);
+    assert(!valid_u32.AssignIfValid<int8_t>(&i8_res));
+    assert(base::CheckedNumeric<uint32_t>(100u).AssignIfValid<int8_t>(&i8_res) &&
+           i8_res == 100);
+
+    // safe_conversions
+    assert(!base::IsValueInRangeForNumericType<uint32_t>(int64_t{-1}));
+    assert(!base::IsValueInRangeForNumericType<uint32_t>(uint64_t{1ULL << 32}));
+    assert(base::IsValueInRangeForNumericType<uint32_t>(uint64_t{0xFFFFFFFFULL}));
+    assert(base::saturated_cast<uint8_t>(-10) == 0);
+    assert(base::saturated_cast<uint8_t>(300) == 255);
+    assert(base::saturated_cast<int8_t>(200) == 127);
+    assert(base::saturated_cast<int8_t>(-200) == -128);
   }
 
   printf("All edge case tests PASSED successfully!\n");

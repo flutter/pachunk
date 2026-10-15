@@ -339,8 +339,12 @@ void main() {
       final dupZipFile = File(p.join(tempDir.path, 'dup.zip'))
         ..writeAsBytesSync(zipBytes);
 
-      final specialNameFile = File(p.join(tempDir.path, 'my file#1?.bin'))
-        ..writeAsBytesSync(Uint8List.fromList(List.filled(128, 0x42)));
+      final specialNameFile = File(
+        p.join(
+          tempDir.path,
+          Platform.isWindows ? 'my file#1.bin' : 'my file#1?.bin',
+        ),
+      )..writeAsBytesSync(Uint8List.fromList(List.filled(128, 0x42)));
 
       final pool = WorkerPool(concurrency: 2);
       final results = await pool.processFilesParallel([

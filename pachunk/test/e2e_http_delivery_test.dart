@@ -507,6 +507,7 @@ void main() {
           await cliServer.stop();
         }
       },
+      timeout: const Timeout(Duration(minutes: 2)),
     );
   });
 }

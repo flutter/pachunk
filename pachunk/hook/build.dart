@@ -170,12 +170,33 @@ void main(List<String> args) async {
         candidates: _selectCandidateFiles(targetOS, spec),
         bazelTarget: _selectBazelTarget(targetOS, spec),
       );
+      File assetFile = found;
+      if (Platform.isWindows) {
+        // Bazel marks all build outputs in bazel-bin/ as read-only (+R).
+        // Dart's native asset runner (hooks_runner) copies each CodeAsset file
+        // into .dart_tool/lib/<name>.dll using CopyFileW, which preserves the
+        // source file's read-only attribute on the destination file. On the
+        // next build/test invocation, hooks_runner attempts to overwrite
+        // .dart_tool/lib/<name>.dll via CopyFileW, which fails on Windows with
+        // ERROR_ACCESS_DENIED (PathAccessException, errno = 5) if the target
+        // file is read-only. Writing a fresh writable copy in
+        // outputDirectoryShared ensures .dart_tool/lib/<name>.dll stays
+        // writable across runs.
+        final staged = File.fromUri(
+          input.outputDirectoryShared.resolve(p.basename(found.path)),
+        );
+        if (staged.existsSync()) {
+          Process.runSync('attrib', ['-R', staged.path]);
+        }
+        staged.writeAsBytesSync(found.readAsBytesSync());
+        assetFile = staged;
+      }
       output.assets.code.add(
         CodeAsset(
           package: input.packageName,
           name: spec.assetName,
           linkMode: DynamicLoadingBundled(),
-          file: found.absolute.uri,
+          file: assetFile.absolute.uri,
         ),
       );
     }

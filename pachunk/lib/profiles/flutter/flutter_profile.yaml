@@ -454,9 +454,20 @@ trim_mutations:
           if ($b -and $b.Trim() -ne "HEAD") { $channel = $b.Trim() }
         }
         $engineRev = ""
-        foreach ($rel in @("bin\cache\engine.stamp", "bin\internal\engine.version")) {
-          $p = Join-Path $env:PACHUNK_SOURCE_DIR $rel
-          if ((!$engineRev) -and (Test-Path $p)) { $engineRev = (Get-Content $p -Raw).Trim() }
+        $engStampPath = Join-Path $env:PACHUNK_SOURCE_DIR "bin\cache\engine.stamp"
+        $engStampJsonPath = Join-Path $env:PACHUNK_SOURCE_DIR "bin\cache\engine_stamp.json"
+        if (Test-Path $engStampPath) {
+          $engineRev = (Get-Content $engStampPath -Raw).Trim()
+        } elseif (Test-Path $engStampJsonPath) {
+          try {
+            $ej = Get-Content $engStampJsonPath -Raw | ConvertFrom-Json
+            if ($ej.git_revision) { $engineRev = ([string]$ej.git_revision).Trim() }
+            elseif ($ej.content_hash) { $engineRev = ([string]$ej.content_hash).Trim() }
+          } catch {}
+        }
+        $engVerPath = Join-Path $env:PACHUNK_SOURCE_DIR "bin\internal\engine.version"
+        if ((-not $engineRev) -and (Test-Path $engVerPath)) {
+          $engineRev = (Get-Content $engVerPath -Raw).Trim()
         }
         $dartVer = ""
         foreach ($rel in @("bin\cache\dart-sdk\version", "bin\internal\dart-sdk.version")) {
@@ -532,7 +543,7 @@ trim_mutations:
         $compiled = $false
         if (Test-Path $toolsDart) {
           $dartExe = $env:PACHUNK_DART_EXECUTABLE
-          foreach ($rel in @("bin\cache\dart-sdk\bin\dart.exe", "bin\cache\dart-sdk\bin\dart", "bin\dart.bat", "bin\dart")) {
+          foreach ($rel in @("bin\cache\dart-sdk\bin\dart.exe", "bin\cache\dart-sdk\bin\dart.bat", "bin\dart.exe", "bin\dart.bat")) {
             $cand = Join-Path $env:PACHUNK_SOURCE_DIR $rel
             if (Test-Path $cand) { $dartExe = $cand; break }
           }
@@ -596,7 +607,7 @@ generated_artifacts:
       New-Item -ItemType File -Force -Path (Join-Path $env:PACHUNK_TARGET_DIR "bin\cache\lockfile") | Out-Null
       $dartExe = $env:PACHUNK_DART_EXE_OVERRIDE
       if (-not $dartExe) {
-        foreach ($rel in @("bin\cache\dart-sdk\bin\dart.exe", "bin\cache\dart-sdk\bin\dart", "bin\dart.bat", "bin\dart")) {
+        foreach ($rel in @("bin\cache\dart-sdk\bin\dart.exe", "bin\cache\dart-sdk\bin\dart.bat", "bin\dart.exe", "bin\dart.bat")) {
           $cand = Join-Path $env:PACHUNK_TARGET_DIR $rel
           if (Test-Path $cand) { $dartExe = $cand; break }
         }

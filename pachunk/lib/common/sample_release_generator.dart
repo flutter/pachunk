@@ -383,7 +383,7 @@ const bool kDebugMode = false;
       relocRawSize,
       Endian.little,
     ); // SizeOfInitializedData
-    bd.setUint32(optOff + 0x10, textRva, Endian.little); // AddressOfEntryPoint
+    bd.setUint32(optOff + 0x10, 0, Endian.little); // AddressOfEntryPoint = 0
     bd.setUint32(optOff + 0x14, textRva, Endian.little); // BaseOfCode
     bd.setUint64(optOff + 0x18, imageBase, Endian.little); // ImageBase
     bd.setUint32(optOff + 0x20, 0x1000, Endian.little); // SectionAlignment
@@ -454,14 +454,15 @@ const bool kDebugMode = false;
     ); // INITIALIZED_DATA | DISCARDABLE | READ
 
     // 7. Populate .text section at file offset 0x0200 with non-periodic
-    // pseudo-random bytes so FastCDC finds content-defined chunk boundaries.
+    // low-entropy printable ASCII bytes (0x40..0x5F) so FastCDC finds
+    // content-defined chunk boundaries without triggering AV heuristics on Windows.
     const textFileOff = headerSize;
     int prng = 0x9E3779B9;
     for (int i = 0; i < alignedCodeSize; i++) {
       prng = (prng ^ (prng << 13)) & 0xFFFFFFFF;
       prng = (prng ^ (prng >> 17)) & 0xFFFFFFFF;
       prng = (prng ^ (prng << 5)) & 0xFFFFFFFF;
-      bytes[textFileOff + i] = prng & 0xFF;
+      bytes[textFileOff + i] = 0x40 + (prng & 0x1F);
     }
 
     // Place 8 abs64 pointers in the first page (offsets 0x100, 0x120, ..., 0x1E0)
@@ -490,7 +491,8 @@ const bool kDebugMode = false;
       for (int i = 0; i < 64 && patchBase + i < alignedCodeSize; i++) {
         if ((patchBase + i) % 64 >= 16) {
           bytes[textFileOff + patchBase + i] =
-              (bytes[textFileOff + patchBase + i] + variant * 7) & 0xFF;
+              0x40 +
+              ((bytes[textFileOff + patchBase + i] + variant * 7) & 0x1F);
         }
       }
     }

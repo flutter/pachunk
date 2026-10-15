@@ -9,6 +9,7 @@ package(default_visibility = ["//visibility:public"])
 ZUCCHINI_COPTS = select({
     "@bazel_tools//src/conditions:windows": [
         "/std:c++20",
+        "/EHsc",
         "/O2",
     ],
     "//conditions:default": [

@@ -2204,6 +2204,26 @@ class _LocalDonorIndexer {
     File existing,
     List<ManifestArtifact> childArtifacts,
   ) {
+    // _isSourceArtifactClean intentionally returns true for RoutingType.archive
+    // so that a modified local .zip/.jar does not abort donor indexing before we
+    // attempt to salvage any unmodified inner entries. Check container integrity
+    // here first so we still emit the tamper warning when the outer archive was
+    // modified, and pass archiveClean down to _selectArchiveChildrenForJob
+    // without recomputing it.
+    final archiveClean = ZeroCasEngine.isLocalArchiveCleanForPassthrough(
+      existing: existing,
+      sourceArt: artifact,
+      fastCache: fastCache,
+    );
+    if (!archiveClean && preservedPaths?.contains(artifact.path) != true) {
+      final warnMsg =
+          '⚠️ Local file ${existing.path} modified; fetching clean chunk delta from CDN';
+      if (!warnings.contains(warnMsg)) {
+        warnings.add(warnMsg);
+        progress?.log(warnMsg);
+      }
+    }
+
     final cached = fastCache?.getEntry(artifact.path);
     _preloadCachedArchiveMembers(existing, cached);
 
@@ -2221,6 +2241,7 @@ class _LocalDonorIndexer {
       artifact,
       existing,
       childArtifacts,
+      archiveClean: archiveClean,
     );
     if (filterByNeededHashes && jobNeeded.isEmpty) {
       progress?.incrementItems(1, 0, artifact.path);
@@ -2315,26 +2336,23 @@ class _LocalDonorIndexer {
   _selectArchiveChildrenForJob(
     ManifestArtifact artifact,
     File existing,
-    List<ManifestArtifact> childArtifacts,
-  ) {
+    List<ManifestArtifact> childArtifacts, {
+    required bool archiveClean,
+  }) {
     final jobNeeded = <String>{};
     if (!filterByNeededHashes) {
       return (activeChildren: childArtifacts, jobNeeded: jobNeeded);
     }
     if (childArtifacts.isEmpty) {
       jobNeeded.addAll(neededHashes.where((h) => !_isHashSatisfied(h)));
-      if (existing.lengthSync() == artifact.finalSize) {
+      if (archiveClean && existing.lengthSync() == artifact.finalSize) {
         claimedHashes.addAll(jobNeeded);
       }
       return (activeChildren: childArtifacts, jobNeeded: jobNeeded);
     }
 
-    final archiveClean = ZeroCasEngine.isLocalArchiveCleanForPassthrough(
-      existing: existing,
-      sourceArt: artifact,
-      fastCache: fastCache,
-    );
-    final canClaim = existing.lengthSync() == artifact.finalSize;
+    final canClaim =
+        archiveClean && existing.lengthSync() == artifact.finalSize;
     final selectedChildren = <ManifestArtifact>[];
 
     _selectArchiveChildrenPass(

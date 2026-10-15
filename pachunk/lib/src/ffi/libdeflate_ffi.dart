@@ -266,6 +266,14 @@ class LibdeflateFfi {
           .lookupFunction<_deflate_decompress_c, _deflate_decompress_dart>(
             'libdeflate_deflate_decompress',
           );
+
+      // Verify that the loaded library can allocate and free a native
+      // compressor context.
+      final probeCtx = _allocCompressor(6);
+      if (probeCtx == nullptr) {
+        return false;
+      }
+      _freeCompressor(probeCtx);
     } catch (_) {
       return false;
     }

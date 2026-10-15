@@ -579,6 +579,15 @@ class TriPathDispatcher {
     int maxDictSize,
   ) {
     final bb = BytesBuilder(copy: false);
+    // ASCII 'ZDICTRAW' (8 bytes). Prevents a raw-content fallback dictionary
+    // from starting at byte 0 with a PE 'MZ' header from validSamples[0]
+    // (which triggers Windows antivirus quarantine on %TEMP% CAS files), while
+    // remaining distinct from ZDICT_MAGICNUMBER (0xEC30A437) so libzstd accepts
+    // it as a raw-content dictionary.
+    const prefix = <int>[0x5A, 0x44, 0x49, 0x43, 0x54, 0x52, 0x41, 0x57];
+    if (maxDictSize >= prefix.length) {
+      bb.add(prefix);
+    }
     for (final s in validSamples) {
       if (bb.length + s.length > maxDictSize) {
         final rem = maxDictSize - bb.length;
