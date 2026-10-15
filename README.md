@@ -8,10 +8,10 @@ Content-defined chunking, binary disassembly, and Zero-CAS delta patching engine
 ├── BUILD.bazel           # Root Bazel targets
 ├── MODULE.bazel          # Bazel module configuration ("pachunk")
 ├── pachunk/              # Dart package (CLI, compression engine, Zero-CAS client, FFI, tests)
+│   └── example/          # Example CI script (ingest_flutter_sdk.dart)
 ├── third_party/          # Vendored C libraries
 │   ├── libdeflate/       # libdeflate v1.23 (zero-copy deflate/inflate & CRC32/Adler32)
 │   └── zstd/             # Zstandard v1.5.7 (compression & FastCover dictionary training)
-├── tool/                 # CLI wrapper scripts & commit ingestion harness
 └── zucchini/             # C++20 binary disassembler & ZREFS\x02 Global SoA splitter
 ```
 

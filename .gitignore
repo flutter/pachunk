@@ -9,6 +9,7 @@ build/
 **/bazel-zucchini
 **/bazel-compressor
 **/bazel-pachunk
+**/bazel-prototype
 **/zucchini_cli
 end2end/
 samples/

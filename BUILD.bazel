@@ -2,8 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
-
 package(default_visibility = ["//visibility:public"])
 
 filegroup(
@@ -16,30 +14,5 @@ filegroup(
     ),
 )
 
-# Pachunk Patch CLI executable target (Consumer updater)
-sh_binary(
-    name = "pachunk_patch",
-    srcs = ["tool/pachunk_patch.sh"],
-    data = glob([
-        "pachunk/**",
-    ]) + [
-        "//third_party/libdeflate:libdeflate.so",
-        "//third_party/zstd:libzstd.so",
-        "//zucchini:libzucchini.so",
-    ],
-)
-
-# Pachunk Pack CLI executable target (Release ingestion & manifest generator)
-sh_binary(
-    name = "pachunk_pack",
-    srcs = ["tool/pachunk_pack.sh"],
-    data = glob([
-        "pachunk/**",
-    ]) + [
-        "//third_party/libdeflate:libdeflate.so",
-        "//third_party/zstd:libzstd.so",
-        "//zucchini:libzucchini.so",
-    ],
-)
 
 
