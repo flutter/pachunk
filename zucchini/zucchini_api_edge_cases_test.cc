@@ -1,0 +1,232 @@
+#undef NDEBUG
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include "zucchini_api.h"
+
+int main() {
+  printf("Running Zucchini C-API edge case tests...\n");
+
+  // 1. Null pointers
+  {
+    int res = zucchini_gen(nullptr, 0, nullptr, 0, nullptr, nullptr);
+    assert(res != 0);
+
+    size_t size = 0;
+    res = zucchini_gen(nullptr, 0, nullptr, 0, nullptr, &size);
+    assert(res != 0);
+
+    uint8_t* out = nullptr;
+    res = zucchini_gen(nullptr, 0, nullptr, 0, &out, nullptr);
+    assert(res != 0);
+
+    res = zucchini_apply(nullptr, 0, nullptr, 0, nullptr, nullptr);
+    assert(res != 0);
+  }
+
+  // 2. Both empty (0 bytes)
+  {
+    uint8_t* patch = nullptr;
+    size_t patch_size = 0;
+    int res = zucchini_gen(nullptr, 0, nullptr, 0, &patch, &patch_size);
+    assert(res == 0);
+    assert(patch != nullptr);
+    assert(patch_size > 0);
+
+    uint8_t* new_out = nullptr;
+    size_t new_size = 123;
+    int apply_res = zucchini_apply(nullptr, 0, patch, patch_size, &new_out, &new_size);
+    printf("apply_res for 0-byte = %d\n", apply_res);
+    assert(apply_res == 0);
+    assert(new_size == 0);
+    if (new_out) free(new_out);
+    free(patch);
+  }
+
+  // 3. Old empty, New non-empty
+  {
+    const uint8_t new_data[] = "Hello World! Testing new content.";
+    size_t new_len = sizeof(new_data);
+
+    uint8_t* patch = nullptr;
+    size_t patch_size = 0;
+    int res = zucchini_gen(nullptr, 0, new_data, new_len, &patch, &patch_size);
+    assert(res == 0);
+    assert(patch != nullptr);
+    assert(patch_size > 0);
+
+    uint8_t* new_out = nullptr;
+    size_t new_size = 0;
+    int apply_res = zucchini_apply(nullptr, 0, patch, patch_size, &new_out, &new_size);
+    assert(apply_res == 0);
+    assert(new_size == new_len);
+    assert(new_out != nullptr);
+    assert(std::memcmp(new_out, new_data, new_len) == 0);
+    free(new_out);
+    free(patch);
+  }
+
+  // 4. Old non-empty, New empty
+  {
+    const uint8_t old_data[] = "Old content that gets deleted in new.";
+    size_t old_len = sizeof(old_data);
+
+    uint8_t* patch = nullptr;
+    size_t patch_size = 0;
+    int res = zucchini_gen(old_data, old_len, nullptr, 0, &patch, &patch_size);
+    assert(res == 0);
+    assert(patch != nullptr);
+    assert(patch_size > 0);
+
+    uint8_t* new_out = nullptr;
+    size_t new_size = 999;
+    int apply_res = zucchini_apply(old_data, old_len, patch, patch_size, &new_out, &new_size);
+    assert(apply_res == 0);
+    assert(new_size == 0);
+    if (new_out) free(new_out);
+    free(patch);
+  }
+
+  // 5. Identical data
+  {
+    const uint8_t data[] = "Identical data between old and new.";
+    size_t len = sizeof(data);
+
+    uint8_t* patch = nullptr;
+    size_t patch_size = 0;
+    int res = zucchini_gen(data, len, data, len, &patch, &patch_size);
+    assert(res == 0);
+    assert(patch != nullptr);
+    assert(patch_size > 0);
+
+    uint8_t* new_out = nullptr;
+    size_t new_size = 0;
+    int apply_res = zucchini_apply(data, len, patch, patch_size, &new_out, &new_size);
+    assert(apply_res == 0);
+    assert(new_size == len);
+    assert(new_out != nullptr);
+    assert(std::memcmp(new_out, data, len) == 0);
+    free(new_out);
+    free(patch);
+  }
+
+  // 6. Corrupt / invalid patch data
+  {
+    const uint8_t old_data[] = "Some old data";
+    const uint8_t garbage_patch[] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55};
+
+    uint8_t* new_out = nullptr;
+    size_t new_size = 0;
+    int apply_res = zucchini_apply(old_data, sizeof(old_data), garbage_patch,
+                                   sizeof(garbage_patch), &new_out, &new_size);
+    assert(apply_res != 0);
+    assert(new_out == nullptr);
+    assert(new_size == 0);
+  }
+
+  // 7. Wrong old data provided to apply
+  {
+    const uint8_t old_data_1[] = "Original old data";
+    const uint8_t old_data_2[] = "Tampered old data";
+    const uint8_t new_data[] = "Target new data";
+
+    uint8_t* patch = nullptr;
+    size_t patch_size = 0;
+    int res = zucchini_gen(old_data_1, sizeof(old_data_1), new_data, sizeof(new_data), &patch, &patch_size);
+    assert(res == 0);
+
+    uint8_t* new_out = nullptr;
+    size_t new_size = 0;
+    int apply_res = zucchini_apply(old_data_2, sizeof(old_data_2), patch, patch_size, &new_out, &new_size);
+    assert(apply_res != 0);
+    assert(new_out == nullptr);
+    free(patch);
+  }
+
+  // 8. In-place split and merge round-trip
+  {
+    if (zucchini_split_in_place(nullptr, 0, nullptr, nullptr) == 0) std::abort();
+    if (zucchini_merge_in_place(nullptr, 0, nullptr, 0) == 0) std::abort();
+
+    std::vector<uint8_t> elf(1024, 0);
+    elf[0] = 0x7F;
+    elf[1] = 'E';
+    elf[2] = 'L';
+    elf[3] = 'F';
+    elf[4] = 2;  // ELFCLASS64
+    elf[5] = 1;  // ELFDATA2LSB
+    elf[6] = 1;  // EV_CURRENT
+    uint16_t e_type = 2;
+    uint16_t e_machine = 62;  // EM_X86_64
+    uint32_t e_version = 1;
+    uint64_t e_phoff = 64;
+    uint64_t e_shoff = 128;
+    uint16_t e_ehsize = 64;
+    uint16_t e_phentsize = 56;
+    uint16_t e_phnum = 1;
+    uint16_t e_shentsize = 64;
+    uint16_t e_shnum = 3;
+    uint16_t e_shstrndx = 2;
+    std::memcpy(&elf[16], &e_type, 2);
+    std::memcpy(&elf[18], &e_machine, 2);
+    std::memcpy(&elf[20], &e_version, 4);
+    std::memcpy(&elf[32], &e_phoff, 8);
+    std::memcpy(&elf[40], &e_shoff, 8);
+    std::memcpy(&elf[52], &e_ehsize, 2);
+    std::memcpy(&elf[54], &e_phentsize, 2);
+    std::memcpy(&elf[56], &e_phnum, 2);
+    std::memcpy(&elf[58], &e_shentsize, 2);
+    std::memcpy(&elf[60], &e_shnum, 2);
+    std::memcpy(&elf[62], &e_shstrndx, 2);
+
+    // Section 1: .symtab (SHT_SYMTAB = 2) at offset 512, size 48
+    uint32_t sh1_name = 1;
+    uint32_t sh1_type = 2;
+    uint64_t sh1_offset = 512;
+    uint64_t sh1_size = 48;
+    std::memcpy(&elf[128 + 64 + 0], &sh1_name, 4);
+    std::memcpy(&elf[128 + 64 + 4], &sh1_type, 4);
+    std::memcpy(&elf[128 + 64 + 24], &sh1_offset, 8);
+    std::memcpy(&elf[128 + 64 + 32], &sh1_size, 8);
+
+    // Section 2: .shstrtab (SHT_STRTAB = 3) at offset 600, size 16
+    uint32_t sh2_name = 9;
+    uint32_t sh2_type = 3;
+    uint64_t sh2_offset = 600;
+    uint64_t sh2_size = 32;
+    std::memcpy(&elf[128 + 128 + 0], &sh2_name, 4);
+    std::memcpy(&elf[128 + 128 + 4], &sh2_type, 4);
+    std::memcpy(&elf[128 + 128 + 24], &sh2_offset, 8);
+    std::memcpy(&elf[128 + 128 + 32], &sh2_size, 8);
+    std::memcpy(&elf[600], "\0.symtab\0.shstrtab\0", 19);
+
+    // Symbol entry 1 at 512 + 24: st_shndx = 1, st_value = 0x401234
+    uint16_t st_shndx = 1;
+    uint64_t st_value = 0x401234ULL;
+    std::memcpy(&elf[512 + 24 + 6], &st_shndx, 2);
+    std::memcpy(&elf[512 + 24 + 8], &st_value, 8);
+
+    std::vector<uint8_t> buf = elf;
+    uint8_t* refs_out = nullptr;
+    size_t refs_size = 0;
+    int split_res =
+        zucchini_split_in_place(buf.data(), buf.size(), &refs_out, &refs_size);
+    if (split_res != 0 || refs_out == nullptr || refs_size == 0) std::abort();
+    // Ensure in-place skeleton zeroed the symbol value
+    uint64_t skel_val = 0;
+    std::memcpy(&skel_val, &buf[512 + 24 + 8], 8);
+    if (skel_val != 0) std::abort();
+
+    int merge_res =
+        zucchini_merge_in_place(buf.data(), buf.size(), refs_out, refs_size);
+    if (merge_res != 0 || buf != elf) std::abort();
+    free(refs_out);
+  }
+
+  printf("All edge case tests PASSED successfully!\n");
+  return 0;
+}

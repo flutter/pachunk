@@ -1,0 +1,20 @@
+name: "libdeflate"
+description: "Fast, whole-buffer DEFLATE-based compression and decompression library"
+third_party {
+  url {
+    type: HOMEPAGE
+    value: "https://github.com/ebiggers/libdeflate"
+  }
+  url {
+    type: GIT
+    value: "https://github.com/ebiggers/libdeflate.git"
+  }
+  version: "v1.23"
+  last_upgrade_date {
+    year: 2026
+    month: 2
+    day: 27
+  }
+  license_type: NOTICE
+  license_file: "LICENSE"
+}

@@ -1,0 +1,60 @@
+# Copyright 2026 The Flutter Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "zstd_lib",
+    srcs = ["zstd.c"],
+    hdrs = ["zstd.h"],
+    copts = ["-O3", "-fPIC"],
+    includes = ["."],
+    alwayslink = True,
+)
+
+cc_binary(
+    name = "libzstd.so",
+    linkshared = True,
+    deps = [":zstd_lib"],
+)
+
+cc_binary(
+    name = "libzstd.dylib",
+    linkshared = True,
+    deps = [":zstd_lib"],
+)
+
+cc_binary(
+    name = "zstd.dll",
+    linkshared = True,
+    local_defines = ["ZSTD_DLL_EXPORT=1"],
+    deps = [":zstd_lib"],
+)
+
+alias(
+    name = "libzstd_linux_x64",
+    actual = ":libzstd.so",
+)
+
+alias(
+    name = "libzstd_linux_arm64",
+    actual = ":libzstd.so",
+)
+
+alias(
+    name = "libzstd_macos_x64",
+    actual = ":libzstd.dylib",
+)
+
+alias(
+    name = "libzstd_macos_arm64",
+    actual = ":libzstd.dylib",
+)
+
+alias(
+    name = "libzstd_windows_x64",
+    actual = ":zstd.dll",
+)

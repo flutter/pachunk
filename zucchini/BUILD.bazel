@@ -1,0 +1,249 @@
+# Copyright 2026 The Chromium Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "zucchini_base_headers",
+    hdrs = glob([
+        "base/**/*.h",
+        "build/**/*.h",
+        "third_party/**/*.h",
+    ]),
+    includes = [
+        ".",
+        "third_party/abseil-cpp",
+    ],
+)
+
+cc_library(
+    name = "zucchini_headers",
+    hdrs = glob([
+        "*.h",
+    ]),
+    include_prefix = "components/zucchini",
+    deps = [
+        ":zucchini_base_headers",
+    ],
+)
+
+cc_library(
+    name = "zucchini_local_headers",
+    hdrs = glob([
+        "*.h",
+    ]),
+    deps = [
+        ":zucchini_base_headers",
+    ],
+)
+
+cc_library(
+    name = "zucchini_lib",
+    srcs = [
+        "abs32_utils.cc",
+        "address_translator.cc",
+        "arm_utils.cc",
+        "binary_data_histogram.cc",
+        "buffer_sink.cc",
+        "buffer_source.cc",
+        "crc32.cc",
+        "disassembler.cc",
+        "disassembler_dex.cc",
+        "disassembler_dwarf.cc",
+        "disassembler_elf.cc",
+        "disassembler_macho.cc",
+        "disassembler_no_op.cc",
+        "disassembler_pdb.cc",
+        "disassembler_win32.cc",
+        "disassembler_ztf.cc",
+        "element_detection.cc",
+        "encoded_view.cc",
+        "ensemble_matcher.cc",
+        "equivalence_map.cc",
+        "heuristic_ensemble_matcher.cc",
+        "image_index.cc",
+        "imposed_ensemble_matcher.cc",
+        "io_utils.cc",
+        "patch_reader.cc",
+        "patch_writer.cc",
+        "reference_set.cc",
+        "rel32_finder.cc",
+        "rel32_utils.cc",
+        "reloc_elf.cc",
+        "reloc_macho.cc",
+        "reloc_win32.cc",
+        "target_pool.cc",
+        "targets_affinity.cc",
+        "zucchini_apply.cc",
+        "zucchini_gen.cc",
+        "zucchini_split.cc",
+        "zucchini_api.cc",
+    ],
+    hdrs = [
+        "zucchini_api.h",
+        "zucchini_split.h",
+    ],
+    copts = [
+        "-std=c++20",
+        "-O2",
+    ],
+    alwayslink = True,
+    deps = [
+        ":zucchini_headers",
+        ":zucchini_local_headers",
+    ],
+)
+
+cc_binary(
+    name = "libzucchini.so",
+    linkshared = True,
+    deps = [
+        ":zucchini_lib",
+    ],
+)
+
+cc_binary(
+    name = "libzucchini.dylib",
+    linkshared = True,
+    deps = [
+        ":zucchini_lib",
+    ],
+)
+
+cc_binary(
+    name = "zucchini.dll",
+    linkshared = True,
+    deps = [
+        ":zucchini_lib",
+    ],
+)
+
+alias(
+    name = "libzucchini_linux_x64",
+    actual = ":libzucchini.so",
+)
+
+alias(
+    name = "libzucchini_linux_arm64",
+    actual = ":libzucchini.so",
+)
+
+alias(
+    name = "libzucchini_macos_x64",
+    actual = ":libzucchini.dylib",
+)
+
+alias(
+    name = "libzucchini_macos_arm64",
+    actual = ":libzucchini.dylib",
+)
+
+alias(
+    name = "libzucchini_windows_x64",
+    actual = ":zucchini.dll",
+)
+
+cc_binary(
+    name = "zucchini_cli",
+    srcs = [
+        "zucchini_cli.cc",
+    ],
+    copts = [
+        "-std=c++20",
+        "-O2",
+    ],
+    deps = [
+        ":zucchini_lib",
+    ],
+)
+
+cc_test(
+    name = "zucchini_split_unittest",
+    size = "small",
+    srcs = [
+        "zucchini_split_unittest.cc",
+    ],
+    copts = [
+        "-std=c++20",
+        "-O2",
+    ],
+    data = [
+        "//:sdk_samples",
+    ],
+    deps = [
+        ":zucchini_lib",
+    ],
+)
+
+cc_test(
+    name = "zucchini_api_edge_cases_test",
+    size = "small",
+    srcs = [
+        "zucchini_api_edge_cases_test.cc",
+    ],
+    copts = [
+        "-std=c++20",
+        "-O2",
+    ],
+    deps = [
+        ":zucchini_lib",
+    ],
+)
+
+cc_test(
+    name = "disassembler_macho_unittest",
+    size = "small",
+    srcs = [
+        "disassembler_macho_unittest.cc",
+    ],
+    copts = [
+        "-std=c++20",
+        "-O2",
+    ],
+    data = [
+        "//:sdk_samples",
+    ],
+    deps = [
+        ":zucchini_lib",
+    ],
+)
+
+cc_test(
+    name = "disassembler_pdb_unittest",
+    size = "small",
+    srcs = [
+        "disassembler_pdb_unittest.cc",
+    ],
+    copts = [
+        "-std=c++20",
+        "-O2",
+    ],
+    data = [
+        "//:sdk_samples",
+    ],
+    deps = [
+        ":zucchini_lib",
+    ],
+)
+
+cc_test(
+    name = "disassembler_dwarf_unittest",
+    size = "small",
+    srcs = [
+        "disassembler_dwarf_unittest.cc",
+    ],
+    copts = [
+        "-std=c++20",
+        "-O2",
+    ],
+    data = [
+        "//:sdk_samples",
+    ],
+    deps = [
+        ":zucchini_lib",
+    ],
+)
+

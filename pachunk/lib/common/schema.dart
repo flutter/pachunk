@@ -1,0 +1,997 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:path/path.dart' as p;
+
+import '../fastcdc.dart';
+import '../src/ffi/libdeflate_ffi.dart';
+import '../src/ffi/zstd_ffi.dart';
+
+/// ASCII/Unicode Unit Separator (0x1F, \x1F, unicode ␟) used for Path Double-Encoding:
+/// `<parent_archive_path>\x1F<internal_file_path>`. Used in jar/zip archive unrolling.
+const String kPathSeparatorUnit = '\x1F';
+
+/// Checks if [path] is a double-encoded path representing an internal file within an archive.
+bool isArchivePath(String path) => path.contains(kPathSeparatorUnit);
+
+/// Sanitizes an archive entry or relative artifact path, normalizing separators to POSIX `/`
+/// and rejecting directory entries, empty names, drive letters, or `..` traversal segments.
+/// Returns `null` if [rawName] is a directory entry or unsafe.
+String? sanitizeArchiveEntryName(String rawName) {
+  if (rawName.isEmpty ||
+      rawName.contains('\x00') ||
+      rawName.contains(kPathSeparatorUnit)) {
+    return null;
+  }
+  final slashName = rawName.replaceAll('\\', '/');
+  if (slashName.endsWith('/') || RegExp(r'^[a-zA-Z]:').hasMatch(slashName)) {
+    return null;
+  }
+  if (slashName.split('/').contains('..')) return null;
+
+  final stripped = slashName.replaceFirst(RegExp(r'^/+'), '');
+  if (stripped.isEmpty) return null;
+
+  final normalized = p.posix.normalize(stripped);
+  if (_isUnsafeNormalizedArchivePath(normalized)) {
+    return null;
+  }
+  return normalized;
+}
+
+bool _isUnsafeNormalizedArchivePath(String normalized) =>
+    normalized.isEmpty ||
+    normalized == '.' ||
+    normalized == '..' ||
+    normalized.startsWith('../') ||
+    normalized.contains('/../') ||
+    normalized.endsWith('/..') ||
+    normalized.startsWith('/') ||
+    normalized.endsWith('/');
+
+/// Validates that [relativePath] (and optional [symlinkTarget]) stays strictly within [rootDir],
+/// rejecting `..` path traversal, absolute prefixes, null bytes, and symlink escapes.
+/// Returns the joined path inside [rootDir].
+String sanitizeRelativePath(
+  String rootDir,
+  String relativePath, {
+  String? symlinkTarget,
+}) {
+  final cleanRel = _normalizeRelativePath(rootDir, relativePath);
+  final absRoot = p.normalize(p.absolute(rootDir));
+  final resolvedRoot = Directory(absRoot).existsSync()
+      ? Directory(absRoot).resolveSymbolicLinksSync()
+      : absRoot;
+  final candidateAbs = p.normalize(p.join(resolvedRoot, cleanRel));
+  _ensureWithinRoot(resolvedRoot, candidateAbs, relativePath, 'relativePath');
+
+  final resolvedLinkOrFile = _resolveSegmentsInRoot(
+    absRoot: absRoot,
+    resolvedRoot: resolvedRoot,
+    startDir: resolvedRoot,
+    segments: cleanRel.split('/'),
+    followFinalSymlink: symlinkTarget == null,
+    originalInput: relativePath,
+    paramName: 'relativePath',
+  );
+
+  if (symlinkTarget != null) {
+    final slashTarget = _validateSymlinkTargetSyntax(symlinkTarget);
+    _resolveSegmentsInRoot(
+      absRoot: absRoot,
+      resolvedRoot: resolvedRoot,
+      startDir: p.dirname(resolvedLinkOrFile),
+      segments: slashTarget.split('/'),
+      followFinalSymlink: true,
+      originalInput: symlinkTarget,
+      paramName: 'symlinkTarget',
+    );
+  }
+
+  return p.join(rootDir, cleanRel);
+}
+
+String _normalizeRelativePath(String rootDir, String relativePath) {
+  if (relativePath.isEmpty ||
+      relativePath.contains('\x00') ||
+      relativePath.contains(kPathSeparatorUnit)) {
+    throw ArgumentError.value(
+      relativePath,
+      'relativePath',
+      'Relative path must not be empty or contain null bytes or the '
+          'archive path separator (\\x1F)',
+    );
+  }
+  final slashRel = relativePath.replaceAll('\\', '/');
+  if (slashRel.startsWith('/') || RegExp(r'^[a-zA-Z]:').hasMatch(slashRel)) {
+    throw ArgumentError.value(
+      relativePath,
+      'relativePath',
+      'Path "$relativePath" must be relative to "$rootDir"',
+    );
+  }
+  if (slashRel.split('/').contains('..')) {
+    throw ArgumentError.value(
+      relativePath,
+      'relativePath',
+      'Path traversal ("..") is not allowed in "$relativePath"',
+    );
+  }
+  final cleanRel = p.posix.normalize(slashRel);
+  if (_isInvalidCleanRelativePath(cleanRel)) {
+    throw ArgumentError.value(
+      relativePath,
+      'relativePath',
+      'Normalized path "$cleanRel" is invalid or escapes "$rootDir"',
+    );
+  }
+  return cleanRel;
+}
+
+bool _isInvalidCleanRelativePath(String cleanRel) =>
+    cleanRel.isEmpty ||
+    cleanRel == '.' ||
+    cleanRel == '..' ||
+    cleanRel.startsWith('../') ||
+    cleanRel.startsWith('/');
+
+String _validateSymlinkTargetSyntax(String symlinkTarget) {
+  if (symlinkTarget.isEmpty || symlinkTarget.contains('\x00')) {
+    throw ArgumentError.value(
+      symlinkTarget,
+      'symlinkTarget',
+      'Symlink target must not be empty or contain null bytes',
+    );
+  }
+  final slashTarget = symlinkTarget.replaceAll('\\', '/');
+  if (slashTarget.startsWith('/') ||
+      RegExp(r'^[a-zA-Z]:').hasMatch(slashTarget)) {
+    throw ArgumentError.value(
+      symlinkTarget,
+      'symlinkTarget',
+      'Absolute symlink target "$symlinkTarget" is not allowed',
+    );
+  }
+  return slashTarget;
+}
+
+void _ensureWithinRoot(
+  String resolvedRoot,
+  String candidate,
+  String originalInput,
+  String paramName,
+) {
+  if (candidate != resolvedRoot && !p.isWithin(resolvedRoot, candidate)) {
+    throw ArgumentError.value(
+      originalInput,
+      paramName,
+      'Resolved path "$candidate" escapes root directory "$resolvedRoot"',
+    );
+  }
+}
+
+String _stepParentInRoot(
+  String current,
+  String resolvedRoot,
+  String originalInput,
+  String paramName,
+) {
+  final parent = p.dirname(current);
+  if (parent == current) {
+    throw ArgumentError.value(
+      originalInput,
+      paramName,
+      'Path "$originalInput" escapes root directory "$resolvedRoot"',
+    );
+  }
+  _ensureWithinRoot(resolvedRoot, parent, originalInput, paramName);
+  return parent;
+}
+
+({String baseDir, List<String> segments}) _resolveSymlinkHop({
+  required String linkPath,
+  required String currentDir,
+  required String absRoot,
+  required String resolvedRoot,
+  required String originalInput,
+  required String paramName,
+}) {
+  final String rawTarget;
+  try {
+    rawTarget = Link(linkPath).targetSync();
+  } catch (_) {
+    throw ArgumentError.value(
+      originalInput,
+      paramName,
+      'Failed to read symlink target at "$linkPath"',
+    );
+  }
+  if (rawTarget.isEmpty || rawTarget.contains('\x00')) {
+    throw ArgumentError.value(
+      originalInput,
+      paramName,
+      'Invalid symlink target at "$linkPath"',
+    );
+  }
+  final slashTarget = rawTarget.replaceAll('\\', '/');
+  if (slashTarget.startsWith('/') ||
+      RegExp(r'^[a-zA-Z]:').hasMatch(slashTarget)) {
+    final relFromRoot = _relativeToRootOrNull(
+      p.normalize(rawTarget),
+      resolvedRoot: resolvedRoot,
+      absRoot: absRoot,
+    );
+    if (relFromRoot == null) {
+      throw ArgumentError.value(
+        originalInput,
+        paramName,
+        'Symlink "$linkPath" -> "$rawTarget" resolves outside root directory "$resolvedRoot"',
+      );
+    }
+    final segs = (relFromRoot.isEmpty || relFromRoot == '.')
+        ? const <String>[]
+        : relFromRoot.replaceAll('\\', '/').split('/');
+    return (baseDir: resolvedRoot, segments: segs);
+  }
+  return (baseDir: currentDir, segments: slashTarget.split('/'));
+}
+
+String? _relativeToRootOrNull(
+  String normTarget, {
+  required String resolvedRoot,
+  required String absRoot,
+}) {
+  if (normTarget == resolvedRoot || normTarget == absRoot) return '';
+  if (p.isWithin(resolvedRoot, normTarget)) {
+    return p.relative(normTarget, from: resolvedRoot);
+  }
+  if (p.isWithin(absRoot, normTarget)) {
+    return p.relative(normTarget, from: absRoot);
+  }
+  return null;
+}
+
+String _resolveSegmentsInRoot({
+  required String absRoot,
+  required String resolvedRoot,
+  required String startDir,
+  required List<String> segments,
+  required bool followFinalSymlink,
+  required String originalInput,
+  required String paramName,
+}) {
+  const int kMaxSymlinkHops = 40;
+  int symlinkHops = 0;
+  String current = startDir;
+  final queue = List<String>.of(segments);
+
+  while (queue.isNotEmpty) {
+    final seg = queue.removeAt(0);
+    if (seg.isEmpty || seg == '.') continue;
+    if (seg == '..') {
+      current = _stepParentInRoot(
+        current,
+        resolvedRoot,
+        originalInput,
+        paramName,
+      );
+      continue;
+    }
+
+    final nextPath = p.normalize(p.join(current, seg));
+    _ensureWithinRoot(resolvedRoot, nextPath, originalInput, paramName);
+
+    if (queue.isEmpty && !followFinalSymlink) {
+      current = nextPath;
+      break;
+    }
+
+    if (!FileSystemEntity.isLinkSync(nextPath)) {
+      current = nextPath;
+      continue;
+    }
+
+    if (++symlinkHops > kMaxSymlinkHops) {
+      throw ArgumentError.value(
+        originalInput,
+        paramName,
+        'Symlink loop (too many levels of symbolic links) while resolving "$originalInput"',
+      );
+    }
+    final hop = _resolveSymlinkHop(
+      linkPath: nextPath,
+      currentDir: current,
+      absRoot: absRoot,
+      resolvedRoot: resolvedRoot,
+      originalInput: originalInput,
+      paramName: paramName,
+    );
+    current = hop.baseDir;
+    queue.insertAll(0, hop.segments);
+  }
+
+  _ensureWithinRoot(resolvedRoot, current, originalInput, paramName);
+  return current;
+}
+
+bool _isDigestHashPrefix(String value) =>
+    value.startsWith('sha256:') ||
+    value.startsWith('xxh128:') ||
+    value.startsWith('xxh3:');
+
+/// Resolves the target of a symlink artifact or recipe, preferring
+/// `finalHash.substring(8)` when [finalHash] starts with `'symlink:'` and
+/// falling back to [blobHash] only when [finalHash] lacks `'symlink:'`.
+/// Throws [StateError] when the target is empty or a digest string.
+String resolveSymlinkTarget({
+  required String path,
+  required String finalHash,
+  String? blobHash,
+}) {
+  if (finalHash.startsWith('symlink:')) {
+    final target = finalHash.substring(8);
+    if (target.isNotEmpty) return target;
+  }
+  if (blobHash != null &&
+      blobHash.isNotEmpty &&
+      !_isDigestHashPrefix(blobHash)) {
+    final target = blobHash.startsWith('symlink:')
+        ? blobHash.substring(8)
+        : blobHash;
+    if (target.isNotEmpty) return target;
+  }
+  throw StateError(
+    'Invalid or empty symlink target for $path: ${blobHash ?? finalHash}',
+  );
+}
+
+/// Encodes an archive container path and an internal member path into a flat double-encoded path.
+String encodeArchivePath(String archivePath, String internalPath) {
+  final cleanArchive = sanitizeArchiveEntryName(archivePath);
+  final cleanInternal = sanitizeArchiveEntryName(internalPath);
+  if (cleanArchive == null) {
+    throw ArgumentError.value(
+      archivePath,
+      'archivePath',
+      'Invalid or escaping archive path "$archivePath"',
+    );
+  }
+  if (cleanInternal == null) {
+    throw ArgumentError.value(
+      internalPath,
+      'internalPath',
+      'Invalid or escaping internal archive path "$internalPath"',
+    );
+  }
+  return '$cleanArchive$kPathSeparatorUnit$cleanInternal';
+}
+
+/// Decodes a double-encoded path into its archive container path and internal member path.
+({String archivePath, String internalPath}) decodeArchivePath(String path) {
+  final idx = path.indexOf(kPathSeparatorUnit);
+  if (idx < 0) {
+    throw ArgumentError.value(
+      path,
+      'path',
+      'Path "$path" is not a double-encoded archive path',
+    );
+  }
+  return (
+    archivePath: path.substring(0, idx),
+    internalPath: path.substring(idx + 1),
+  );
+}
+
+/// Extracts the parent archive container path from a double-encoded archive path.
+String extractArchivePrefix(String path) => decodeArchivePath(path).archivePath;
+
+/// Slicing descriptor for a chunk present inside a local source file on disk.
+class LocalChunkSlice {
+  final String filePath;
+  final int offset;
+  final int size;
+  final String hash;
+
+  LocalChunkSlice({
+    required this.filePath,
+    required this.offset,
+    required this.size,
+    required this.hash,
+  });
+}
+
+@pragma('vm:prefer-inline')
+int _hexDigitValue(int c) {
+  if (c >= 0x30 && c <= 0x39) return c - 0x30;
+  if (c >= 0x41 && c <= 0x46) return c - 0x41 + 10;
+  if (c >= 0x61 && c <= 0x66) return c - 0x61 + 10;
+  return -1;
+}
+
+/// Converts a hexadecimal string to raw bytes.
+///
+/// Trims leading/trailing whitespace and throws [ArgumentError] on odd length
+/// or any non-hexadecimal character (`[^0-9a-fA-F]`).
+Uint8List hexToBytes(String hex) {
+  final clean = hex.trim();
+  final len = clean.length;
+  if (len.isOdd) {
+    throw ArgumentError.value(hex, 'hex', 'Hex string length must be even');
+  }
+  final result = Uint8List(len ~/ 2);
+  for (int i = 0; i < len; i += 2) {
+    final hi = _hexDigitValue(clean.codeUnitAt(i));
+    final lo = _hexDigitValue(clean.codeUnitAt(i + 1));
+    if (hi < 0 || lo < 0) {
+      throw ArgumentError.value(
+        hex,
+        'hex',
+        'Invalid hexadecimal character in "$hex"',
+      );
+    }
+    result[i >> 1] = (hi << 4) | lo;
+  }
+  return result;
+}
+
+/// Precomputed 256-entry lookup table for hex byte strings ('00' through 'ff').
+final List<String> _byteToHexTable = List<String>.generate(
+  256,
+  (i) => i.toRadixString(16).padLeft(2, '0'),
+);
+
+/// Converts raw bytes to a lower-case hexadecimal string.
+String bytesToHex(Uint8List bytes) {
+  final sb = StringBuffer();
+  for (int i = 0; i < bytes.length; i++) {
+    sb.write(_byteToHexTable[bytes[i]]);
+  }
+  return sb.toString();
+}
+
+/// Normalizes any canonical hash string ('xxh128:...', 'sha256:...', 'symlink:...', or raw hex) to a raw [Uint8List] BLOB.
+Uint8List hashStringToBlob(String hash) {
+  final raw = hash.trim();
+  if (raw.isEmpty) return Uint8List(0);
+  if (raw.startsWith('symlink:')) {
+    return Uint8List.fromList(utf8.encode(raw));
+  }
+  final lower = raw.toLowerCase();
+  String hexStr = raw;
+  if (lower.startsWith('xxh128:')) {
+    hexStr = raw.substring(7);
+  } else if (lower.startsWith('xxh3:')) {
+    hexStr = raw.substring(5);
+  } else if (lower.startsWith('sha256:')) {
+    hexStr = raw.substring(7);
+  }
+  try {
+    return hexToBytes(hexStr);
+  } catch (_) {
+    return Uint8List.fromList(utf8.encode(raw));
+  }
+}
+
+/// Formats a raw [Uint8List] BLOB back to its canonical prefixed hash string.
+String blobToHashString(Uint8List blob) {
+  if (blob.isEmpty) return '';
+  if (blob.length >= 8 &&
+      blob[0] == 0x73 && // 's'
+      blob[1] == 0x79 && // 'y'
+      blob[2] == 0x6D && // 'm'
+      blob[3] == 0x6C && // 'l'
+      blob[4] == 0x69 && // 'i'
+      blob[5] == 0x6E && // 'n'
+      blob[6] == 0x6B && // 'k'
+      blob[7] == 0x3A) {
+    // ':'
+    try {
+      return utf8.decode(blob);
+    } catch (_) {}
+  }
+  if (blob.length == 16) {
+    return 'xxh128:${bytesToHex(blob)}';
+  } else if (blob.length == 32) {
+    return 'sha256:${bytesToHex(blob)}';
+  }
+  return bytesToHex(blob);
+}
+
+/// Strips hash algorithm prefixes ('xxh128:', 'xxh3:', 'sha256:') using fast static string prefix matching.
+///
+/// Prefixes are matched case-insensitively (e.g. 'SHA256:'); the hex body is
+/// returned unchanged.
+String cleanHashPrefix(String hash) => switch (hash) {
+  String h when h.startsWith('xxh128:') => h.substring(7),
+  String h when h.startsWith('xxh3:') => h.substring(5),
+  String h when h.startsWith('sha256:') => h.substring(7),
+  _ => _stripHashPrefixIgnoringCase(hash),
+};
+
+/// Slow path of [cleanHashPrefix] for non-lowercase prefixes. Only inspects
+/// strings with a ':' at index 4 ('xxh3') or 6 ('xxh128' / 'sha256').
+String _stripHashPrefixIgnoringCase(String hash) {
+  const colon = 0x3A;
+  final int sep;
+  if (hash.length > 4 && hash.codeUnitAt(4) == colon) {
+    sep = 4;
+  } else if (hash.length > 6 && hash.codeUnitAt(6) == colon) {
+    sep = 6;
+  } else {
+    return hash;
+  }
+  return switch (hash.substring(0, sep).toLowerCase()) {
+    'xxh128' || 'xxh3' || 'sha256' => hash.substring(sep + 1),
+    _ => hash,
+  };
+}
+
+/// Validates a Darwin Mach-O `cpu_type_t` (`<mach/machine.h>`) per `file` (`libmagic` `Magdir/cafebabe` & `Magdir/mach`).
+///
+/// Layout of `cpu_type_t`:
+/// - High byte (`bits 24..31`): ABI capability mask (`0x00` = 32-bit, `0x01` = `CPU_ARCH_ABI64`, `0x02` = `CPU_ARCH_ABI64_32`).
+/// - Middle 16 bits (`bits 8..23`): Must be `0x0000`. (In Java `.class`, offset 8..9 is `constant_pool_count >= 1`
+///   and offset 10 is `cp_info[0].tag` in `1..20`, so bits 8..23 are always non-zero.)
+/// - Low byte (`bits 0..7`): Base CPU architecture family (`1` VAX, `6` MC680x0, `7` X86, `10` MC98000,
+///   `11` HPPA, `12` ARM, `13` MC88000, `14` SPARC, `15` I860, `18` POWERPC, `20` RISCV).
+bool isValidMachOCpuType(int cputype) {
+  final abiMask = (cputype >>> 24) & 0xFF;
+  if (abiMask != 0x00 && abiMask != 0x01 && abiMask != 0x02) return false;
+  if ((cputype & 0x00FFFF00) != 0) return false;
+  return switch (cputype & 0xFF) {
+    1 || 6 || 7 || 10 || 11 || 12 || 13 || 14 || 15 || 18 || 20 => true,
+    _ => false,
+  };
+}
+
+/// Disambiguates a Mach-O Universal ("Fat") binary (`0xCAFEBABE` / `0xCAFEBABF`)
+/// from Java `.class` bytecode (`0xCAFEBABE`) and arbitrary binary data using
+/// the structural checks from `file` (`libmagic` `Magdir/cafebabe` & `Magdir/mach`):
+/// 1. Minimum header size: 28 bytes (`fat_header` 8B + `fat_arch` 20B) or 40 bytes (`fat_header` 8B + `fat_arch_64` 32B).
+/// 2. `nfat_arch` (`offset 4..7`): `1..20` slices.
+/// 3. `fat_arch[0].cputype` (`offset 8..11`): valid Darwin `cpu_type_t` via [isValidMachOCpuType].
+/// 4. `fat_arch[0].align` (`offset 24..27` for 32-bit, `32..35` for 64-bit): power-of-2 alignment exponent in `0..32`.
+bool isUniversalMachO(Uint8List bytes) {
+  if (bytes.length < 28) return false;
+  final bd = ByteData.sublistView(bytes);
+  final magicBe = bd.getUint32(0, Endian.big);
+  final (bool is64, Endian endian) = switch (magicBe) {
+    0xCAFEBABE => (false, Endian.big),
+    0xCAFEBABF => (true, Endian.big),
+    0xBEBAFECA => (false, Endian.little),
+    0xBFBAFECA => (true, Endian.little),
+    _ => (false, Endian.big),
+  };
+  if (magicBe != 0xCAFEBABE &&
+      magicBe != 0xCAFEBABF &&
+      magicBe != 0xBEBAFECA &&
+      magicBe != 0xBFBAFECA) {
+    return false;
+  }
+  if (is64 && bytes.length < 40) return false;
+
+  final nfatArch = bd.getUint32(4, endian);
+  if (nfatArch < 1 || nfatArch > 20) return false;
+
+  final cputype = bd.getUint32(8, endian);
+  if (!isValidMachOCpuType(cputype)) return false;
+
+  final align = bd.getUint32(is64 ? 32 : 24, endian);
+  return align <= 32;
+}
+
+/// Checks if [bytes] start with a valid single-architecture Mach-O header (`Magdir/mach`).
+/// Validates magic (`0xFEEDFACE`, `0xCEFAEDFE`, `0xFEEDFACF`, `0xCFFAEDFE`),
+/// `cputype` (`offset 4..7`), and `filetype` (`offset 12..15` in `1..12`).
+bool isSingleArchMachO(Uint8List bytes) {
+  if (bytes.length < 16) return false;
+  final bd = ByteData.sublistView(bytes);
+  final magicBe = bd.getUint32(0, Endian.big);
+  final Endian? endian = switch (magicBe) {
+    0xFEEDFACE || 0xFEEDFACF => Endian.big,
+    0xCEFAEDFE || 0xCFFAEDFE => Endian.little,
+    _ => null,
+  };
+  if (endian == null) return false;
+
+  final cputype = bd.getUint32(4, endian);
+  if (!isValidMachOCpuType(cputype)) return false;
+
+  final filetype = bd.getUint32(12, endian);
+  return filetype >= 1 && filetype <= 12;
+}
+
+/// Checks if [bytes] start with a valid ELF header (`Magdir/elf`):
+/// `\x7FELF`, `EI_CLASS` (`bytes[4]`) in `{1, 2}`, `EI_DATA` (`bytes[5]`) in `{1, 2}`,
+/// `EI_VERSION` (`bytes[6] == 1`), and when `bytes.length >= 18`, a valid `e_type` (`offset 16..17`).
+bool isElfMagic(Uint8List bytes) {
+  if (bytes.length < 7) return false;
+  final validIdent =
+      bytes[0] == 0x7F &&
+      bytes[1] == 0x45 &&
+      bytes[2] == 0x4C &&
+      bytes[3] == 0x46 &&
+      (bytes[4] == 1 || bytes[4] == 2) &&
+      (bytes[5] == 1 || bytes[5] == 2) &&
+      bytes[6] == 1;
+  if (!validIdent) return false;
+  if (bytes.length >= 18) {
+    final endian = bytes[5] == 1 ? Endian.little : Endian.big;
+    final eType = ByteData.sublistView(bytes).getUint16(16, endian);
+    return (eType >= 1 && eType <= 4) || eType >= 0xFE00;
+  }
+  return true;
+}
+
+/// Checks if [bytes] start with a valid Windows PE/COFF header (`Magdir/msdos`):
+/// `'MZ'` (`0x4D, 0x5A`), `e_lfanew` (`offset 0x3C`) in `0x40..0x100000`,
+/// and `'PE\0\0'` (`0x50, 0x45, 0x00, 0x00`) at `e_lfanew` when within [bytes].
+bool isPeMagic(Uint8List bytes) {
+  if (bytes.length < 64) return false;
+  if (bytes[0] != 0x4D || bytes[1] != 0x5A) return false;
+  final bd = ByteData.sublistView(bytes);
+  final peOffset = bd.getUint32(0x3C, Endian.little);
+  if (peOffset < 0x40 || peOffset >= 0x100000) return false;
+  if (peOffset + 4 <= bytes.length) {
+    return bytes[peOffset] == 0x50 &&
+        bytes[peOffset + 1] == 0x45 &&
+        bytes[peOffset + 2] == 0x00 &&
+        bytes[peOffset + 3] == 0x00;
+  }
+  return true;
+}
+
+/// Checks if [bytes] start with a valid Android Dalvik DEX header (`Magdir/dalvik`):
+/// `'dex\n'` followed by 3 ASCII decimal version digits (`'035'`, `'039'`, etc.) and `'\0'`.
+bool isDexMagic(Uint8List bytes) {
+  if (bytes.length < 8) return false;
+  return bytes[0] == 0x64 &&
+      bytes[1] == 0x65 &&
+      bytes[2] == 0x78 &&
+      bytes[3] == 0x0A &&
+      bytes[4] >= 0x30 &&
+      bytes[4] <= 0x39 &&
+      bytes[5] >= 0x30 &&
+      bytes[5] <= 0x39 &&
+      bytes[6] >= 0x30 &&
+      bytes[6] <= 0x39 &&
+      bytes[7] == 0x00;
+}
+
+/// Checks if [bytes] start with a valid WebAssembly binary module header (`Magdir/wasm`):
+/// `'\0asm'` followed by version 1 (`0x01, 0x00, 0x00, 0x00`).
+bool isWasmMagic(Uint8List bytes) {
+  if (bytes.length < 8) return false;
+  return bytes[0] == 0x00 &&
+      bytes[1] == 0x61 &&
+      bytes[2] == 0x73 &&
+      bytes[3] == 0x6D &&
+      bytes[4] == 0x01 &&
+      bytes[5] == 0x00 &&
+      bytes[6] == 0x00 &&
+      bytes[7] == 0x00;
+}
+
+/// Checks if [bytes] start with the 32-byte Microsoft C/C++ MSF 7.00 (PDB) header.
+bool hasMsf70Magic(Uint8List bytes) {
+  if (bytes.length < 32) return false;
+  const magic = [
+    0x4D, 0x69, 0x63, 0x72, 0x6F, 0x73, 0x6F, 0x66, 0x74, 0x20, // Microsoft
+    0x43, 0x2F, 0x43, 0x2B, 0x2B, 0x20, // C/C++
+    0x4D, 0x53, 0x46, 0x20, // MSF
+    0x37, 0x2E, 0x30, 0x30, // 7.00
+    0x0D, 0x0A, 0x1A, 0x44, 0x53, 0x00, 0x00, 0x00, // \r\n\x1aDS\0\0\0
+  ];
+  for (int i = 0; i < 32; i++) {
+    if (bytes[i] != magic[i]) return false;
+  }
+  return true;
+}
+
+/// Checks if [bytes] start with valid executable binary headers per `libmagic`
+/// (ELF, Windows PE/COFF, Single-Arch Mach-O, Universal Mach-O Fat Binary, DEX, Wasm, MSF 7.0 PDB).
+bool hasBinaryExecutableMagic(Uint8List bytes) {
+  if (bytes.length < 7) return false;
+  return isElfMagic(bytes) ||
+      isPeMagic(bytes) ||
+      isSingleArchMachO(bytes) ||
+      isUniversalMachO(bytes) ||
+      isDexMagic(bytes) ||
+      isWasmMagic(bytes) ||
+      hasMsf70Magic(bytes);
+}
+
+/// Parses an optional decimal or `0x`-prefixed hexadecimal integer string,
+/// returning `null` if [raw] is null, blank, or unparseable.
+int? parseFlexibleInt(String? raw) {
+  if (raw == null) return null;
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return null;
+  if (trimmed.startsWith('0x') || trimmed.startsWith('0X')) {
+    return int.tryParse(trimmed.substring(2), radix: 16);
+  }
+  return int.tryParse(trimmed);
+}
+
+/// Represents an upstream archive entry (e.g. `.zip` / `.tgz` downloaded by `flutter precache`)
+/// stored in the Packfile Header's Source Package Table.
+class SourcePackageEntry {
+  /// Upstream archive name / relative URL path (e.g. `android-arm64/artifacts.zip`, `dart-sdk-linux-x64.zip`).
+  final String name;
+
+  /// Compressed download size of the upstream archive in bytes.
+  final int wireBytes;
+
+  const SourcePackageEntry({required this.name, required this.wireBytes});
+
+  factory SourcePackageEntry.fromJson(Map<String, dynamic> json) {
+    final wireBytes = (json['wire_bytes'] as num).toInt();
+    if (wireBytes < 0) {
+      throw FormatException(
+        'SourcePackageEntry.wireBytes must be non-negative: $wireBytes',
+      );
+    }
+    return SourcePackageEntry(
+      name: json['name'] as String,
+      wireBytes: wireBytes,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {'name': name, 'wire_bytes': wireBytes};
+
+  @override
+  String toString() => 'SourcePackageEntry($name, $wireBytes B)';
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SourcePackageEntry &&
+          name == other.name &&
+          wireBytes == other.wireBytes;
+
+  @override
+  int get hashCode => Object.hash(name, wireBytes);
+}
+
+/// Canonical build & format parameter keys and defaults recorded in both
+/// `<version>.pack` (`BuildMetadataFb` `'FPMB'` header block) and
+/// `manifest_<version>.fb.zst` (`build_metadata: BuildMetadataFb`, field `12`).
+class BuildInfoBlock {
+  static const String kFastCdcVersion = 'fastcdc.version';
+  static const String kFastCdcGearSeed = 'fastcdc.gear_seed';
+  static const String kFastCdcMinSize = 'fastcdc.min_size';
+  static const String kFastCdcAvgSize = 'fastcdc.avg_size';
+  static const String kFastCdcMaxSize = 'fastcdc.max_size';
+  static const String kFastCdcMaskS = 'fastcdc.mask_s';
+  static const String kFastCdcMaskL = 'fastcdc.mask_l';
+  static const String kFastCdcShift = 'fastcdc.shift';
+  static const String kFastCdcPdbPageSize = 'fastcdc.pdb_page_size';
+  static const String kLibdeflateVersion = 'libdeflate.version';
+  static const String kZipCompressionLevel = 'zip.compression_level';
+  static const String kZipCanonicalSpec = 'zip.canonical_spec';
+  static const String kZucchiniFormatVersion = 'zucchini.format_version';
+  static const String kZucchiniRefBlockSize = 'zucchini.ref_block_size';
+  static const String kZucchiniRefsCdcThreshold = 'zucchini.refs_cdc_threshold';
+  static const String kPartitionThresholdBytes = 'partition.threshold_bytes';
+  static const String kPartitionTargetSliceBytes =
+      'partition.target_slice_bytes';
+  static const String kZstdVersion = 'zstd.version';
+  static const String kZstdChunkLevel = 'zstd.chunk_level';
+  static const String kZstdDictSize = 'zstd.dict_size';
+  static const String kHashChunk = 'hash.chunk';
+  static const String kHashFile = 'hash.file';
+
+  /// Constructs the canonical build info-block map for a CI build or packfile.
+  static Map<String, String> createDefault({
+    int zstdChunkLevel = 3,
+    int zipCompressionLevel = 9,
+    int zstdDictSize = 112640,
+    int fastCdcMinSize = FastCDC.defaultMinSize,
+    int fastCdcAvgSize = FastCDC.defaultAvgSize,
+    int fastCdcMaxSize = FastCDC.defaultMaxSize,
+    String fastCdcMaskS = '0x7fff',
+    String fastCdcMaskL = '0x0fff',
+    int fastCdcShift = 16,
+    int fastCdcPdbPageSize = FastCDC.msfPageSize4k,
+    String fastCdcGearSeed = FastCDC.kGearSeedHex,
+    String? libdeflateVersion,
+    String? zstdVersion,
+    Map<String, String>? overrides,
+  }) {
+    final map = <String, String>{
+      kFastCdcVersion: 'fastcdc64-gear-v1',
+      kFastCdcGearSeed: fastCdcGearSeed,
+      kFastCdcMinSize: '$fastCdcMinSize',
+      kFastCdcAvgSize: '$fastCdcAvgSize',
+      kFastCdcMaxSize: '$fastCdcMaxSize',
+      kFastCdcMaskS: fastCdcMaskS,
+      kFastCdcMaskL: fastCdcMaskL,
+      kFastCdcShift: '$fastCdcShift',
+      kFastCdcPdbPageSize: '$fastCdcPdbPageSize',
+      kLibdeflateVersion: libdeflateVersion ?? LibdeflateFfi.version,
+      kZipCompressionLevel: '$zipCompressionLevel',
+      kZipCanonicalSpec: 'v1',
+      kZucchiniFormatVersion: 'ZREFS\x02',
+      kZucchiniRefBlockSize: '4096',
+      kZucchiniRefsCdcThreshold: '262144',
+      kPartitionThresholdBytes: '52428800',
+      kPartitionTargetSliceBytes: '16777216',
+      kZstdVersion: zstdVersion ?? ZstdFfi.version,
+      kZstdChunkLevel: '$zstdChunkLevel',
+      kZstdDictSize: '$zstdDictSize',
+      kHashChunk: 'xxh3-128',
+      kHashFile: 'sha256',
+    };
+    if (overrides != null && overrides.isNotEmpty) {
+      map.addAll(overrides);
+    }
+    return map;
+  }
+}
+
+/// FastCDC chunking parameters resolved dynamically from a manifest or packfile `info_block`.
+class FastCdcConfig {
+  static const int minAllowedChunkSize = 64;
+  static const int maxAllowedChunkSize = 64 * 1024 * 1024;
+  static const int minAllowedPdbPageSize = 512;
+  static const int maxAllowedPdbPageSize = 65536;
+
+  final int minSize;
+  final int avgSize;
+  final int maxSize;
+  final int maskS;
+  final int maskL;
+  final int pdbPageSize;
+
+  const FastCdcConfig({
+    this.minSize = FastCDC.defaultMinSize,
+    this.avgSize = FastCDC.defaultAvgSize,
+    this.maxSize = FastCDC.defaultMaxSize,
+    this.maskS = FastCDC.defaultMaskS,
+    this.maskL = FastCDC.defaultMaskL,
+    this.pdbPageSize = FastCDC.msfPageSize4k,
+  });
+
+  static bool _areValidChunkSizes(int minSize, int avgSize, int maxSize) =>
+      minSize >= minAllowedChunkSize &&
+      avgSize >= minSize &&
+      maxSize >= avgSize &&
+      maxSize <= maxAllowedChunkSize;
+
+  static bool _isValidPdbPageSize(int pageSize) =>
+      pageSize >= minAllowedPdbPageSize &&
+      pageSize <= maxAllowedPdbPageSize &&
+      (pageSize & (pageSize - 1)) == 0;
+
+  static (int minSize, int avgSize, int maxSize) _sanitizeChunkSizes(
+    int rawMin,
+    int rawAvg,
+    int rawMax,
+  ) {
+    if (_areValidChunkSizes(rawMin, rawAvg, rawMax)) {
+      return (rawMin, rawAvg, rawMax);
+    }
+    return (
+      FastCDC.defaultMinSize,
+      FastCDC.defaultAvgSize,
+      FastCDC.defaultMaxSize,
+    );
+  }
+
+  static int _sanitizePdbPageSize(int rawPageSize) =>
+      _isValidPdbPageSize(rawPageSize) ? rawPageSize : FastCDC.msfPageSize4k;
+
+  /// Parses FastCDC parameters from [infoBlock], falling back to canonical defaults
+  /// when keys are absent or out of bounds.
+  factory FastCdcConfig.fromInfoBlock(Map<String, String>? infoBlock) {
+    if (infoBlock == null || infoBlock.isEmpty) {
+      return const FastCdcConfig();
+    }
+    final rawMin =
+        parseFlexibleInt(infoBlock[BuildInfoBlock.kFastCdcMinSize]) ??
+        FastCDC.defaultMinSize;
+    final rawAvg =
+        parseFlexibleInt(infoBlock[BuildInfoBlock.kFastCdcAvgSize]) ??
+        FastCDC.defaultAvgSize;
+    final rawMax =
+        parseFlexibleInt(infoBlock[BuildInfoBlock.kFastCdcMaxSize]) ??
+        FastCDC.defaultMaxSize;
+    final (minSize, avgSize, maxSize) = _sanitizeChunkSizes(
+      rawMin,
+      rawAvg,
+      rawMax,
+    );
+
+    final rawPdb =
+        parseFlexibleInt(infoBlock[BuildInfoBlock.kFastCdcPdbPageSize]) ??
+        FastCDC.msfPageSize4k;
+    final pdbPageSize = _sanitizePdbPageSize(rawPdb);
+
+    final parsedMaskS = parseFlexibleInt(
+      infoBlock[BuildInfoBlock.kFastCdcMaskS],
+    );
+    final parsedMaskL = parseFlexibleInt(
+      infoBlock[BuildInfoBlock.kFastCdcMaskL],
+    );
+
+    final bool isDefaultSizes =
+        minSize == FastCDC.defaultMinSize &&
+        avgSize == FastCDC.defaultAvgSize &&
+        maxSize == FastCDC.defaultMaxSize;
+
+    final int maskS = _resolveMask(
+      parsedMaskS,
+      isDefaultSizes: isDefaultSizes,
+      legacyDefault: 0x7ff8,
+      canonicalDefault: FastCDC.defaultMaskS,
+    );
+    final int maskL = _resolveMask(
+      parsedMaskL,
+      isDefaultSizes: isDefaultSizes,
+      legacyDefault: 0x3ff8,
+      canonicalDefault: FastCDC.defaultMaskL,
+    );
+
+    return FastCdcConfig(
+      minSize: minSize,
+      avgSize: avgSize,
+      maxSize: maxSize,
+      maskS: maskS,
+      maskL: maskL,
+      pdbPageSize: pdbPageSize,
+    );
+  }
+
+  static int _resolveMask(
+    int? parsedMask, {
+    required bool isDefaultSizes,
+    required int legacyDefault,
+    required int canonicalDefault,
+  }) {
+    if (parsedMask == null) return canonicalDefault;
+    if (isDefaultSizes &&
+        (parsedMask == legacyDefault || parsedMask == canonicalDefault)) {
+      return canonicalDefault;
+    }
+    return parsedMask;
+  }
+
+  bool get isDefault =>
+      minSize == FastCDC.defaultMinSize &&
+      avgSize == FastCDC.defaultAvgSize &&
+      maxSize == FastCDC.defaultMaxSize &&
+      maskS == FastCDC.defaultMaskS &&
+      maskL == FastCDC.defaultMaskL &&
+      pdbPageSize == FastCDC.msfPageSize4k;
+
+  Map<String, int> toJson() => {
+    'minSize': minSize,
+    'avgSize': avgSize,
+    'maxSize': maxSize,
+    'maskS': maskS,
+    'maskL': maskL,
+    'pdbPageSize': pdbPageSize,
+  };
+
+  factory FastCdcConfig.fromJson(Map<String, dynamic>? json) {
+    if (json == null) return const FastCdcConfig();
+    final rawMin = (json['minSize'] as int?) ?? FastCDC.defaultMinSize;
+    final rawAvg = (json['avgSize'] as int?) ?? FastCDC.defaultAvgSize;
+    final rawMax = (json['maxSize'] as int?) ?? FastCDC.defaultMaxSize;
+    final (minSize, avgSize, maxSize) = _sanitizeChunkSizes(
+      rawMin,
+      rawAvg,
+      rawMax,
+    );
+    final rawPdb = (json['pdbPageSize'] as int?) ?? FastCDC.msfPageSize4k;
+    return FastCdcConfig(
+      minSize: minSize,
+      avgSize: avgSize,
+      maxSize: maxSize,
+      maskS: (json['maskS'] as int?) ?? FastCDC.defaultMaskS,
+      maskL: (json['maskL'] as int?) ?? FastCDC.defaultMaskL,
+      pdbPageSize: _sanitizePdbPageSize(rawPdb),
+    );
+  }
+}

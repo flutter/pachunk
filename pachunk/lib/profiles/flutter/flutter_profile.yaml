@@ -1,0 +1,607 @@
+# yaml-language-server: $schema=../profile.schema.json
+# Declarative Pachunk Orchestration Profile for the Flutter SDK
+#
+# Environment Variables Injected into `run: |` / `run_windows: |` Blocks:
+#   Pre-Ingest (`trim_mutations.pre_ingest_commands`):
+#     - PACHUNK_SOURCE_DIR (SOURCE_DIR): Absolute path to the source SDK directory
+#     - PACHUNK_SYNTHETIC_DIR (SYNTHETIC_DIR): Temporary directory for synthesized outputs
+#     - PACHUNK_VERSION (VERSION): Target release version string
+#     - PACHUNK_STRATEGY: 'sealed' or 'head'
+#     - PACHUNK_TRIM / PACHUNK_STRIP_CACHE: 'true' or 'false'
+#     - PACHUNK_DART_EXECUTABLE: Host Dart VM executable path
+#   Post-Sync Warmup (`generated_artifacts`):
+#     - PACHUNK_TARGET_DIR (TARGET_DIR): Absolute path to target installation directory
+#     - PACHUNK_OUTPUT_PATH (OUTPUT_PATH / OUTPUT_FILE): Expected output file path
+id: flutter
+name: Flutter SDK Profile
+upstream_telemetry: flutter_gcs_precache
+
+detection:
+  root_markers:
+    [bin/flutter, bin/flutter.bat, bin/internal/engine.version, bin/cache/engine.stamp, bin/cache/engine_stamp.json, bin/cache/.source_packages.json, bin/cache/artifacts/engine, bin/cache/dart-sdk, packages/flutter, packages/flutter_tools, flutter.version.json]
+  manifest_markers:
+    has_engine_revision: true
+    exact_paths: [bin/flutter, bin/flutter.bat, flutter.version.json]
+    path_prefixes: [bin/cache/, bin/internal/, packages/flutter/, packages/flutter_tools/]
+
+paths:
+  cache_roots: [bin/cache]
+  extra_scan_dirs: [bin/cache]
+  sentinel_exact: [bin/cache/engine_stamp.json]
+  sentinel_suffixes: [.stamp, /engine_stamp.json]
+  internal_metadata_files:
+    [.version_manifest.fb, .version_manifest.fb.zst, .fast_cache.fb, .fast_cache.json, .version, .flutter_components.json]
+
+routing:
+  archive_extensions: [.jar, .zip]
+  # NOTE: .pdb MUST remain in blob_extensions (evaluated before detect_executable_magic).
+  # Whole-file Zstd-9 compresses the two ~245 MiB flutter_windows.dll.pdb files to 93.22 MiB
+  # (5.21x), whereas chunking them adds +40.6 MiB (32 KB FastCDC) to +82.5 MiB (4 KB MSF pages,
+  # +124,540 chunks) to every release packfile for only 4.7% (22.8 MiB) point-upgrade reuse.
+  blob_extensions: [.pdb, .sym, .symbols]
+  detect_executable_magic: true
+  normalized_cdc_extensions: [.dll, .exe, .so, .dylib, .mach-o, .dex, .dsym]
+  normalized_cdc_contains: [.so., .dsym/, fluttermacos.framework, libflutter, flutter_tester, gen_snapshot]
+  normalized_cdc_ends_with: [/fluttermacos, /dart, /dartvm, /flutter_tester, /gen_snapshot, /frontend_server]
+
+staging_rewrites:
+  - match_regex: '^bin/cache/artifacts/dart-sdk/(?<os>[^-/]+)(?:-(?<arch>[^/]+))?/dart-sdk(?:/(?<rest>.+))?$'
+    target_template: 'bin/cache/dart-sdk/${rest}'
+    empty_rest_target: 'bin/cache/dart-sdk'
+    os_aliases: {darwin: macos}
+    component: universal
+    sub_component: dart_sdk
+    is_required: true
+    supersede_prefixes: [bin/cache/dart-sdk/]
+  - match_regex: '^bin/cache/artifacts/dart-sdk/(?<os>[^-/]+)(?:-(?<arch>[^/]+))?/(?<rest>.+)$'
+    target_template: 'bin/cache/${rest}'
+    os_aliases: {darwin: macos}
+    component: universal
+    sub_component: dart_sdk
+    is_required: true
+    supersede_prefixes: [bin/cache/dart-sdk/]
+
+canonical_dedup_rules:
+  - name: drop_legacy_engine_dart_sdk
+    when_any_prefix: [bin/cache/artifacts/dart-sdk/, bin/cache/dart-sdk/]
+    drop_globs:
+      [
+        'bin/cache/artifacts/engine/*/dart-sdk/**',
+        'bin/cache/artifacts/engine/*/LICENSE.dart_sdk_archive.md',
+      ]
+
+filter_overrides:
+  always_include_exact: [bin/internal]
+  always_include_prefixes: [bin/internal/]
+  verify_staging_host_prefixes: [bin/cache/artifacts/dart-sdk/]
+  reclassify_when_host_any_prefixes: [bin/cache/artifacts/engine/]
+
+taxonomy_rules:
+  - name: internal_version_metadata
+    exact: [bin/internal]
+    starts_with: [bin/internal/]
+    component: universal
+    sub_component: core
+    is_required: true
+
+  - name: dart_sdk
+    exact: [dart-sdk]
+    starts_with: [dart-sdk/, bin/cache/dart-sdk/]
+    contains: [artifacts/dart-sdk/]
+    use_staging_host: true
+    component: universal
+    sub_component: dart_sdk
+    host_os: $infer_os_with_ext
+    host_arch: $infer_arch
+    is_required: true
+
+  - name: web_sdk
+    exclude_contains:
+      [artifacts/engine/darwin, artifacts/engine/macos, artifacts/engine/linux, artifacts/engine/windows, artifacts/engine/android, artifacts/engine/ios]
+    exact: [canvaskit]
+    starts_with: [flutter_web_sdk/, bin/cache/flutter_web_sdk/, canvaskit/, bin/cache/artifacts/engine/canvaskit/]
+    contains: [flutter_web_sdk, web-sdk, web_sdk, /artifacts/engine/canvaskit/]
+    component: web
+    sub_component_when:
+      - contains: [canvaskit]
+        value: canvaskit
+    sub_component: web_sdk
+
+  - name: material_fonts
+    contains: [material_fonts]
+    component: universal
+    sub_component: fonts
+    is_required: true
+
+  - name: patched_sdk
+    contains: [engine/common, flutter_patched_sdk]
+    component: universal
+    sub_component: patched_sdk
+    is_required: true
+
+  - name: pkg
+    starts_with: [pkg/, bin/cache/pkg/]
+    contains: [/pkg/, sky_engine, flutter_gpu]
+    component: universal
+    sub_component: pkg
+    is_required: true
+
+  - name: framework
+    exact: [packages]
+    starts_with: [packages/]
+    component: universal
+    sub_component: framework
+    is_required: true
+
+  - name: gradle_wrapper
+    contains: [gradle_wrapper]
+    component: android
+    sub_component: gradle
+
+  - name: android
+    contains: [android-, /android/, engine/android, android_sdk]
+    component: android
+    target_abi: $infer_android_abi
+    build_mode: $infer_android_build_mode
+    host_os: $infer_host_tuple_os
+    host_arch: $infer_host_tuple_arch
+    sub_component_when:
+      - contains: [gen_snapshot]
+        value: gen_snapshot
+      - is_archive_or_jar: true
+        build_mode: debug
+        value: maven
+    sub_component: internal
+
+  - name: linux
+    contains: [artifacts/engine/linux, linux-x64, linux-arm64, linux-sdk, linux-desktop]
+    component: linux
+    sub_component: desktop_engine
+    host_os: linux
+    host_arch: $infer_arch_default_x64
+    build_mode: $infer_build_mode
+
+  - name: windows
+    contains: [artifacts/engine/windows, windows-x64, windows-arm64, windows-sdk, windows-desktop]
+    component: windows
+    host_os: windows
+    host_arch: $infer_arch_default_x64
+    build_mode: $infer_build_mode
+    is_debug_symbol_expr: $is_pdb
+    sub_component_when:
+      - is_debug_symbol: true
+        value: desktop_symbols
+    sub_component: desktop_engine
+
+  - name: macos
+    contains: [artifacts/engine/darwin, fluttermacos, mac-sdk, macos-sdk, macos-desktop]
+    component: macos
+    host_os: macos
+    build_mode: $infer_build_mode
+    is_debug_symbol_expr: $is_dsym
+    sub_component_when:
+      - is_debug_symbol: true
+        value: desktop_symbols
+    sub_component: desktop_engine
+
+  - name: ios
+    contains:
+      [
+        artifacts/engine/ios,
+        libimobiledevice,
+        libimobiledeviceglue,
+        libusbmuxd,
+        libplist,
+        openssl,
+        ios-deploy,
+        ios-sdk,
+        iproxy,
+      ]
+    component: ios
+    host_os: macos
+    build_mode: $infer_build_mode
+    is_debug_symbol_expr: $is_dsym
+    sub_component_when:
+      - is_debug_symbol: true
+        value: framework_symbols
+      - contains:
+          [
+            libimobiledevice,
+            libimobiledeviceglue,
+            libusbmuxd,
+            libplist,
+            openssl,
+            ios-deploy,
+            iproxy,
+          ]
+        value: usb_tools
+    sub_component: framework
+
+  - name: stub
+    exact: [dev/.dartignore, examples/.dartignore]
+    component: universal
+    sub_component: stub
+    is_required: true
+
+  - name: version
+    exact: [bin/cache/flutter.version.json]
+    component: universal
+    sub_component: version
+    is_required: true
+
+  - name: tools_kernel
+    exact: [bin/cache/flutter_tools.dill]
+    component: universal
+    sub_component: tools_kernel
+    is_required: true
+
+  - name: default_core
+    match_all: true
+    component: universal
+    sub_component: core
+    is_required: true
+
+filters:
+  ingest_default:
+    - ".git/**"
+    - "dev/**"
+    - "!dev/.dartignore"
+    - ".tmp_*"
+    - ".fast_cache.fb"
+    - ".fast_cache.json"
+    - ".source_packages.json"
+    - ".engine_stamp"
+    - ".version_manifest.fb"
+    - ".version_manifest.fb.zst"
+    - ".version"
+    - ".flutter_components.json"
+    - "*.pack"
+    - "**/manifest_*.db"
+    - "packages/**/{.gradle,build,.kotlin}/**"
+    - "packages/**/*.{class,jar,lock}"
+    - "re-i:^packages/.*\\.(?:class|jar|lock)$"
+
+  ingest_strip_cache: ["bin/cache/**"]
+
+  ingest_trim:
+    - "examples/**"
+    - "!examples/.dartignore"
+    - ".github/**"
+    - ".pub-preload-cache/**"
+    - "engine/**"
+    - "docs/**"
+    - "agent-artifacts/**"
+    - "buildtools/**"
+    - "third_party/**"
+    - ".dart_tool/**"
+    - ".gitignore"
+    - ".DS_Store"
+    - "*.sym"
+    - "**/analysis_server.dart.snapshot"
+    - "**/dartdevc.dart.snapshot"
+    - "**/kernel-service.dart.snapshot"
+    - "**/dart2bytecode.dart.snapshot"
+    - "**/dartaotruntime_asan"
+    - "**/dartaotruntime_msan"
+    - "**/dartaotruntime_tsan"
+    - "bin/cache/downloads/**"
+    - "bin/cache/lockfile"
+    - "bin/cache/flutter_tools.snapshot"
+    - "bin/cache/artifacts/engine/*/dart-sdk/**"
+    - "bin/cache/artifacts/engine/*/LICENSE.dart_sdk_archive.md"
+    - "packages/*/test/**"
+    - "packages/*/test_*/**"
+    - "packages/*/test.*/**"
+    - "packages/*/example/**"
+    - "packages/flutter_tools/{doc,tool}/**"
+    - "packages/*/gradle/*/test/**"
+    - "re:^(?!LICENSE$|pubspec\\.yaml$|pubspec\\.lock$|version$|dev(?:/\\.dartignore)?$|examples(?:/\\.dartignore)?$|bin(?:/|$)|packages(?:/|$)).*"
+    - "re:^bin/(?!internal(?:/|$)|cache(?:/|$))[^/]+/.+"
+    - "re:^packages/(?!analysis_options\\.yaml$|(?:flutter|flutter_tools|flutter_localizations|flutter_test|flutter_driver|integration_test|flutter_web_plugins)(?:/|$)).+"
+
+  client_default: [".git/**", ".tmp_*", ".old_*", "*.pack", "manifest_*.db"]
+
+trim_mutations:
+  synthetic_empty_files: [dev/.dartignore, examples/.dartignore]
+  strip_manifest_paths: [bin/cache/flutter_tools.snapshot]
+  text_patches:
+    - path: bin/internal/update_engine_version.sh
+      skip_if_contains: "# TRUNCATED_FALLBACK_CHECK"
+      replacements:
+        - literal: 'elif [ -n "$(git -C "$FLUTTER_ROOT" ls-files bin/internal/engine.version)" ]; then'
+          with: |
+            # TRUNCATED_FALLBACK_CHECK
+            elif [ -f "$FLUTTER_ROOT/bin/internal/engine.version" ]; then
+        - regex: '([ \t]*)if\s+\[\[?\s*"?\$1"?\s*={1,2}\s*"--indexing"\s*\]\]?;\s*then'
+          with: |
+            $1# TRUNCATED_FALLBACK_CHECK
+            $1if [[ ! -d "$FLUTTER_ROOT/.git" && -f "$FLUTTER_ROOT/bin/internal/engine.version" ]]; then
+            $1  exit 0
+            $1fi
+
+            $1if [[ "$$1" == "--indexing" ]]; then
+    - path: bin/internal/shared.sh
+      skip_if_contains: "# TRUNCATED_GIT_BYPASS"
+      replacements:
+        - literal: 'function upgrade_flutter () ('
+          first_only: true
+          with: |
+            function upgrade_flutter () (
+              # TRUNCATED_GIT_BYPASS
+              if [[ -f "$FLUTTER_ROOT/bin/cache/flutter.version.json" && -f "$FLUTTER_ROOT/bin/cache/flutter_tools.snapshot" ]]; then
+                exit 0
+              fi
+        - regex: '([ \t]*)if\s+\[\[?\s*!\s*-e\s*"?\$FLUTTER_ROOT/\.git"?\s*\]\]?;\s*then'
+          with: |
+            $1# TRUNCATED_GIT_BYPASS
+            $1if [[ ! -e "$FLUTTER_ROOT/.git" && ! -f "$FLUTTER_ROOT/bin/cache/flutter.version.json" ]]; then
+    - path: bin/internal/update_engine_version.ps1
+      skip_if_contains: "# TRUNCATED_FALLBACK_CHECK"
+      replacements:
+        - literal: 'elseif (git -C "$flutterRoot" ls-files bin/internal/engine.version) {'
+          with: |
+            # TRUNCATED_FALLBACK_CHECK
+            elseif (Test-Path "$flutterRoot\bin\internal\engine.version") {
+        - regex: '([ \t]*)if\s*\(\s*\$args\[0\]\s*-eq\s*"--indexing"\s*\)\s*\{'
+          with: |
+            $1# TRUNCATED_FALLBACK_CHECK
+            $1if (!(Test-Path "$FLUTTER_ROOT\.git") -and (Test-Path "$FLUTTER_ROOT\bin\internal\engine.version")) {
+            $1  exit 0
+            $1}
+
+            $1if ($args[0] -eq "--indexing") {
+    - path: bin/internal/shared.bat
+      skip_if_contains: "REM TRUNCATED_GIT_BYPASS"
+      replacements:
+        - regex: '([ \t]*):subroutine\b'
+          first_only: true
+          with: |
+            $1:subroutine
+            $1  REM TRUNCATED_GIT_BYPASS
+            $1  IF EXIST "%FLUTTER_ROOT%\bin\cache\flutter.version.json" IF EXIST "%FLUTTER_ROOT%\bin\cache\flutter_tools.snapshot" EXIT /B 0
+        - regex: '([ \t]*)[iI][fF]\s+[nN][oO][tT]\s+[eE][xX][iI][sS][tT]\s+"?%[fF][lL][uU][tT][tT][eE][rR]_[rR][oO][oO][tT]%[\\\/]\.git"?\s*\('
+          with: |
+            $1REM TRUNCATED_GIT_BYPASS
+            $1IF NOT EXIST "%FLUTTER_ROOT%\.git" IF NOT EXIST "%FLUTTER_ROOT%\bin\cache\flutter.version.json" (
+        - regex: '([ \t]*)[cC][aA][lL][lL]\s+:do_ensure_engine_version\b'
+          with: |
+            $1REM TRUNCATED_GIT_BYPASS
+            $1IF NOT EXIST "%FLUTTER_ROOT%\bin\cache\flutter.version.json" CALL :do_ensure_engine_version
+
+  pre_ingest_commands:
+    - name: generate_flutter_version_json
+      when: {trim: true}
+      outputs: [bin/cache/flutter.version.json]
+      run: |
+        set -e
+        OUT="$PACHUNK_SYNTHETIC_DIR/bin/cache/flutter.version.json"
+        mkdir -p "$(dirname "$OUT")"
+        if [ -f "$PACHUNK_SOURCE_DIR/bin/cache/flutter.version.json" ]; then
+          cp "$PACHUNK_SOURCE_DIR/bin/cache/flutter.version.json" "$OUT"
+          exit 0
+        fi
+        FRAMEWORK_REV=""
+        COMMIT_DATE=""
+        CHANNEL="stable"
+        if [ -e "$PACHUNK_SOURCE_DIR/.git" ]; then
+          FRAMEWORK_REV=$(git -C "$PACHUNK_SOURCE_DIR" rev-parse HEAD 2>/dev/null || true)
+          COMMIT_DATE=$(git -C "$PACHUNK_SOURCE_DIR" log -n 1 --pretty=format:%ad --date=iso 2>/dev/null || true)
+          BRANCH=$(git -C "$PACHUNK_SOURCE_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+          if [ -n "$BRANCH" ] && [ "$BRANCH" != "HEAD" ]; then
+            CHANNEL="$BRANCH"
+          fi
+        fi
+        [ -n "$FRAMEWORK_REV" ] || FRAMEWORK_REV="0000000000000000000000000000000000000000"
+        [ -n "$COMMIT_DATE" ] || COMMIT_DATE="2026-01-01 00:00:00 +0000"
+        ENGINE_REV=""
+        if [ -f "$PACHUNK_SOURCE_DIR/bin/cache/engine.stamp" ]; then
+          ENGINE_REV=$(tr -d '[:space:]' < "$PACHUNK_SOURCE_DIR/bin/cache/engine.stamp")
+        elif [ -f "$PACHUNK_SOURCE_DIR/bin/cache/engine_stamp.json" ]; then
+          ENGINE_REV=$(sed -n 's/.*"git_revision"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$PACHUNK_SOURCE_DIR/bin/cache/engine_stamp.json" | head -n 1)
+          if [ -z "$ENGINE_REV" ]; then
+            ENGINE_REV=$(sed -n 's/.*"content_hash"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$PACHUNK_SOURCE_DIR/bin/cache/engine_stamp.json" | head -n 1)
+          fi
+        fi
+        if [ -z "$ENGINE_REV" ] && [ -f "$PACHUNK_SOURCE_DIR/bin/internal/engine.version" ]; then
+          ENGINE_REV=$(tr -d '[:space:]' < "$PACHUNK_SOURCE_DIR/bin/internal/engine.version")
+        fi
+        if [ -z "$ENGINE_REV" ] && [ -x "$PACHUNK_SOURCE_DIR/bin/internal/content_aware_hash.sh" ]; then
+          ENGINE_REV=$("$PACHUNK_SOURCE_DIR/bin/internal/content_aware_hash.sh" 2>/dev/null | tr -d '[:space:]' || true)
+        fi
+        DART_VER=""
+        if [ -f "$PACHUNK_SOURCE_DIR/bin/cache/dart-sdk/version" ]; then
+          DART_VER=$(tr -d '[:space:]' < "$PACHUNK_SOURCE_DIR/bin/cache/dart-sdk/version")
+        elif [ -f "$PACHUNK_SOURCE_DIR/bin/internal/dart-sdk.version" ]; then
+          DART_VER=$(tr -d '[:space:]' < "$PACHUNK_SOURCE_DIR/bin/internal/dart-sdk.version")
+        fi
+        DEVTOOLS_VER=""
+        if [ -f "$PACHUNK_SOURCE_DIR/bin/internal/devtools.version" ]; then
+          DEVTOOLS_VER=$(tr -d '[:space:]' < "$PACHUNK_SOURCE_DIR/bin/internal/devtools.version")
+        elif [ -f "$PACHUNK_SOURCE_DIR/bin/cache/dart-sdk/bin/resources/devtools/version.json" ]; then
+          DEVTOOLS_VER=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$PACHUNK_SOURCE_DIR/bin/cache/dart-sdk/bin/resources/devtools/version.json" | head -n 1)
+        fi
+        [ -n "$DEVTOOLS_VER" ] || DEVTOOLS_VER="unknown"
+        cat > "$OUT" <<EOF
+        {
+          "frameworkVersion": "$PACHUNK_VERSION",
+          "channel": "$CHANNEL",
+          "repositoryUrl": "https://github.com/flutter/flutter.git",
+          "frameworkRevision": "$FRAMEWORK_REV",
+          "frameworkCommitDate": "$COMMIT_DATE",
+          "engineRevision": "$ENGINE_REV",
+          "dartSdkVersion": "$DART_VER",
+          "devToolsVersion": "$DEVTOOLS_VER",
+          "flutterVersion": "$PACHUNK_VERSION"
+        }
+        EOF
+      run_windows: |
+        $out = Join-Path $env:PACHUNK_SYNTHETIC_DIR "bin\cache\flutter.version.json"
+        New-Item -ItemType Directory -Force -Path (Split-Path $out) | Out-Null
+        $srcJson = Join-Path $env:PACHUNK_SOURCE_DIR "bin\cache\flutter.version.json"
+        if (Test-Path $srcJson) {
+          Copy-Item $srcJson $out -Force
+          exit 0
+        }
+        $frameworkRev = "0000000000000000000000000000000000000000"
+        $commitDate = "2026-01-01 00:00:00 +0000"
+        $channel = "stable"
+        if (Test-Path (Join-Path $env:PACHUNK_SOURCE_DIR ".git")) {
+          $r = (git -C $env:PACHUNK_SOURCE_DIR rev-parse HEAD 2>$null)
+          if ($r) { $frameworkRev = $r.Trim() }
+          $d = (git -C $env:PACHUNK_SOURCE_DIR log -n 1 --pretty=format:%ad --date=iso 2>$null)
+          if ($d) { $commitDate = $d.Trim() }
+          $b = (git -C $env:PACHUNK_SOURCE_DIR rev-parse --abbrev-ref HEAD 2>$null)
+          if ($b -and $b.Trim() -ne "HEAD") { $channel = $b.Trim() }
+        }
+        $engineRev = ""
+        foreach ($rel in @("bin\cache\engine.stamp", "bin\internal\engine.version")) {
+          $p = Join-Path $env:PACHUNK_SOURCE_DIR $rel
+          if ((!$engineRev) -and (Test-Path $p)) { $engineRev = (Get-Content $p -Raw).Trim() }
+        }
+        $dartVer = ""
+        foreach ($rel in @("bin\cache\dart-sdk\version", "bin\internal\dart-sdk.version")) {
+          $p = Join-Path $env:PACHUNK_SOURCE_DIR $rel
+          if ((!$dartVer) -and (Test-Path $p)) { $dartVer = (Get-Content $p -Raw).Trim() }
+        }
+        $devToolsVer = ""
+        $dtVerPath = Join-Path $env:PACHUNK_SOURCE_DIR "bin\internal\devtools.version"
+        $dtJsonPath = Join-Path $env:PACHUNK_SOURCE_DIR "bin\cache\dart-sdk\bin\resources\devtools\version.json"
+        if (Test-Path $dtVerPath) {
+          $devToolsVer = (Get-Content $dtVerPath -Raw).Trim()
+        } elseif (Test-Path $dtJsonPath) {
+          try { $devToolsVer = ((Get-Content $dtJsonPath -Raw | ConvertFrom-Json).version).Trim() } catch {}
+        }
+        if (-not $devToolsVer) { $devToolsVer = "unknown" }
+        @{
+          frameworkVersion = $env:PACHUNK_VERSION
+          channel = $channel
+          repositoryUrl = "https://github.com/flutter/flutter.git"
+          frameworkRevision = $frameworkRev
+          frameworkCommitDate = $commitDate
+          engineRevision = $engineRev
+          dartSdkVersion = $dartVer
+          devToolsVersion = $devToolsVer
+          flutterVersion = $env:PACHUNK_VERSION
+        } | ConvertTo-Json | Set-Content -Path $out -Encoding UTF8
+
+    - name: compile_flutter_tools_dill
+      when: {trim: true, strip_cache: false, strategy: sealed}
+      outputs: [bin/cache/flutter_tools.dill]
+      run: |
+        OUT="$PACHUNK_SYNTHETIC_DIR/bin/cache/flutter_tools.dill"
+        mkdir -p "$(dirname "$OUT")"
+        if [ -f "$PACHUNK_SOURCE_DIR/bin/cache/flutter_tools.dill" ]; then
+          cp "$PACHUNK_SOURCE_DIR/bin/cache/flutter_tools.dill" "$OUT"
+          exit 0
+        fi
+        TOOLS_DART="$PACHUNK_SOURCE_DIR/packages/flutter_tools/bin/flutter_tools.dart"
+        COMPILED=0
+        if [ -f "$TOOLS_DART" ]; then
+          DART_EXE="$PACHUNK_SOURCE_DIR/bin/cache/dart-sdk/bin/dart"
+          [ -x "$DART_EXE" ] || DART_EXE="$PACHUNK_SOURCE_DIR/bin/cache/dart-sdk/bin/dart.exe"
+          [ -x "$DART_EXE" ] || DART_EXE="$PACHUNK_SOURCE_DIR/bin/dart"
+          [ -x "$DART_EXE" ] || DART_EXE="$PACHUNK_SOURCE_DIR/bin/dart.bat"
+          [ -x "$DART_EXE" ] || DART_EXE="$PACHUNK_DART_EXECUTABLE"
+          PKG_ARG=""
+          if [ -f "$PACHUNK_SOURCE_DIR/packages/flutter_tools/.dart_tool/package_config.json" ]; then
+            PKG_ARG="--packages=$PACHUNK_SOURCE_DIR/packages/flutter_tools/.dart_tool/package_config.json"
+          elif [ -f "$PACHUNK_SOURCE_DIR/.dart_tool/package_config.json" ]; then
+            PKG_ARG="--packages=$PACHUNK_SOURCE_DIR/.dart_tool/package_config.json"
+          fi
+          if FLUTTER_ROOT="$PACHUNK_SOURCE_DIR" "$DART_EXE" compile kernel $PKG_ARG "$TOOLS_DART" -o "$OUT" 2>/dev/null && [ -s "$OUT" ]; then
+            COMPILED=1
+          fi
+        fi
+        if [ "$COMPILED" -eq 0 ]; then
+          if [ "${PACHUNK_ALLOW_FAUX_DILL:-}" = "true" ]; then
+            printf '\x90\xab\xcd\xef\x00\x00\x00\x01flutter_tools_kernel_dill_payload' > "$OUT"
+          else
+            echo "Failed to compile flutter_tools.dill from $TOOLS_DART (set PACHUNK_ALLOW_FAUX_DILL=true only for synthetic offline test fixtures)." >&2
+            exit 1
+          fi
+        fi
+      run_windows: |
+        $out = Join-Path $env:PACHUNK_SYNTHETIC_DIR "bin\cache\flutter_tools.dill"
+        New-Item -ItemType Directory -Force -Path (Split-Path $out) | Out-Null
+        $srcDill = Join-Path $env:PACHUNK_SOURCE_DIR "bin\cache\flutter_tools.dill"
+        if (Test-Path $srcDill) {
+          Copy-Item $srcDill $out -Force
+          exit 0
+        }
+        $toolsDart = Join-Path $env:PACHUNK_SOURCE_DIR "packages\flutter_tools\bin\flutter_tools.dart"
+        $compiled = $false
+        if (Test-Path $toolsDart) {
+          $dartExe = $env:PACHUNK_DART_EXECUTABLE
+          foreach ($rel in @("bin\cache\dart-sdk\bin\dart.exe", "bin\cache\dart-sdk\bin\dart", "bin\dart.bat", "bin\dart")) {
+            $cand = Join-Path $env:PACHUNK_SOURCE_DIR $rel
+            if (Test-Path $cand) { $dartExe = $cand; break }
+          }
+          $pkgArg = @()
+          foreach ($rel in @("packages\flutter_tools\.dart_tool\package_config.json", ".dart_tool\package_config.json")) {
+            $cand = Join-Path $env:PACHUNK_SOURCE_DIR $rel
+            if (Test-Path $cand) { $pkgArg = @("--packages=$cand"); break }
+          }
+          $env:FLUTTER_ROOT = $env:PACHUNK_SOURCE_DIR
+          & $dartExe compile kernel @pkgArg $toolsDart -o $out 2>$null
+          if ((Test-Path $out) -and ((Get-Item $out).Length -gt 0)) { $compiled = $true }
+        }
+        if (-not $compiled) {
+          if ($env:PACHUNK_ALLOW_FAUX_DILL -eq "true") {
+            $stub = [byte[]](0x90,0xAB,0xCD,0xEF,0x00,0x00,0x00,0x01) + [System.Text.Encoding]::ASCII.GetBytes("flutter_tools_kernel_dill_payload")
+            [System.IO.File]::WriteAllBytes($out, $stub)
+          } else {
+            [Console]::Error.WriteLine("Failed to compile flutter_tools.dill from $toolsDart (set PACHUNK_ALLOW_FAUX_DILL=true only for synthetic offline test fixtures).")
+            exit 1
+          }
+        }
+
+generated_artifacts:
+  - name: warmup_flutter_tools_snapshot
+    output_path: bin/cache/flutter_tools.snapshot
+    required_input_path: bin/cache/flutter_tools.dill
+    invalidate_on_update_globs: [bin/cache/flutter_tools.dill, 'bin/cache/dart-sdk/**']
+    record_in_fast_cache: true
+    run: |
+      OUT="$PACHUNK_TARGET_DIR/bin/cache/flutter_tools.snapshot"
+      DILL="$PACHUNK_TARGET_DIR/bin/cache/flutter_tools.dill"
+      [ -f "$DILL" ] || exit 1
+      rm -f "$OUT"
+      mkdir -p "$PACHUNK_TARGET_DIR/bin/cache"
+      touch "$PACHUNK_TARGET_DIR/bin/cache/lockfile"
+      DART_EXE="${PACHUNK_DART_EXE_OVERRIDE:-}"
+      if [ -z "$DART_EXE" ]; then
+        if [ -x "$PACHUNK_TARGET_DIR/bin/cache/dart-sdk/bin/dart" ]; then
+          DART_EXE="$PACHUNK_TARGET_DIR/bin/cache/dart-sdk/bin/dart"
+        elif [ -x "$PACHUNK_TARGET_DIR/bin/cache/dart-sdk/bin/dart.exe" ]; then
+          DART_EXE="$PACHUNK_TARGET_DIR/bin/cache/dart-sdk/bin/dart.exe"
+        elif [ -x "$PACHUNK_TARGET_DIR/bin/dart" ]; then
+          DART_EXE="$PACHUNK_TARGET_DIR/bin/dart"
+        elif [ -x "$PACHUNK_TARGET_DIR/bin/dart.bat" ]; then
+          DART_EXE="$PACHUNK_TARGET_DIR/bin/dart.bat"
+        else
+          exit 1
+        fi
+      fi
+      FLUTTER_ROOT="$PACHUNK_TARGET_DIR" "$DART_EXE" \
+        --snapshot-kind=app-jit \
+        --snapshot="$OUT" \
+        "$DILL" --help >/dev/null 2>&1
+      [ -s "$OUT" ]
+    run_windows: |
+      $out = Join-Path $env:PACHUNK_TARGET_DIR "bin\cache\flutter_tools.snapshot"
+      $dill = Join-Path $env:PACHUNK_TARGET_DIR "bin\cache\flutter_tools.dill"
+      if (-not (Test-Path $dill)) { exit 1 }
+      if (Test-Path $out) { Remove-Item $out -Force }
+      New-Item -ItemType Directory -Force -Path (Join-Path $env:PACHUNK_TARGET_DIR "bin\cache") | Out-Null
+      New-Item -ItemType File -Force -Path (Join-Path $env:PACHUNK_TARGET_DIR "bin\cache\lockfile") | Out-Null
+      $dartExe = $env:PACHUNK_DART_EXE_OVERRIDE
+      if (-not $dartExe) {
+        foreach ($rel in @("bin\cache\dart-sdk\bin\dart.exe", "bin\cache\dart-sdk\bin\dart", "bin\dart.bat", "bin\dart")) {
+          $cand = Join-Path $env:PACHUNK_TARGET_DIR $rel
+          if (Test-Path $cand) { $dartExe = $cand; break }
+        }
+      }
+      if (-not $dartExe) { exit 1 }
+      $env:FLUTTER_ROOT = $env:PACHUNK_TARGET_DIR
+      & $dartExe "--snapshot-kind=app-jit" "--snapshot=$out" $dill "--help" >$null 2>$null
+      if (-not ((Test-Path $out) -and ((Get-Item $out).Length -gt 0))) { exit 1 }

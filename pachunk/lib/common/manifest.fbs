@@ -1,0 +1,128 @@
+// FlatBuffer Schema for Flutter Delivery Engine Release Manifests
+// Provides zero-copy / ultra-fast random-access serialization with binary cryptographic hash structs.
+// Matrix composite uniqueness: UNIQUE(version, path, host_os, host_arch, target_abi, is_debug_symbol).
+
+namespace FlutterPatcher.Manifest;
+
+table ManifestChunkDef {
+  hash:[uint8];          // 16-byte binary XXH3-128 hash
+  size:uint32;
+  pack_offset:uint64;
+  pack_length:uint32;
+}
+
+table NormalizationMetadata {
+  engine:string;
+  skeleton_size:uint64;
+  skeleton_hash:[uint8]; // 32-byte binary SHA-256 hash
+  refs_size:uint32;
+  refs_hash:[uint8];     // 32-byte binary SHA-256 hash or 16-byte XXH3-128 hash
+  refs_url:string;
+  refs_pack_offset:uint64;
+  refs_pack_length:uint32;
+}
+
+table BlobMetadata {
+  compressed_size:uint64;
+  compression_algorithm:string;
+  blob_hash:[uint8];     // 32-byte binary SHA-256 hash or 16-byte XXH3-128 hash
+  blob_url:string;
+  blob_pack_offset:uint64;
+  blob_pack_length:uint32;
+}
+
+table ManifestArtifact {
+  path:string;
+  routing_type:string;
+  final_size:uint64;
+  final_hash:[uint8];    // 32-byte binary SHA-256 hash or UTF-8 symlink payload
+  mode:uint32;
+  normalization:NormalizationMetadata;
+  chunk_indices:[uint32];
+  blob:BlobMetadata;
+  component:string;
+  sub_component:string;
+  host_os:string;
+  host_arch:string;
+  target_abi:string;
+  build_mode:string;
+  is_required:bool;
+  is_debug_symbol:bool;
+}
+
+table SourcePackageFb {
+  name:string;
+  wire_bytes:uint64;
+}
+
+table FastCdcConfigFb {
+  version:string;
+  gear_seed:uint64;
+  min_size:uint32;
+  avg_size:uint32;
+  max_size:uint32;
+  mask_s:uint64;
+  mask_l:uint64;
+  shift:uint32;
+  pdb_page_size:uint32;
+}
+
+table ZucchiniConfigFb {
+  format_version:string;
+  ref_block_size:uint32;
+  refs_cdc_threshold:uint32;
+}
+
+table ZipConfigFb {
+  libdeflate_version:string;
+  compression_level:uint32;
+  canonical_spec:string;
+}
+
+table ZstdConfigFb {
+  version:string;
+  chunk_level:int32;
+  dict_size:uint32;
+}
+
+table PartitionConfigFb {
+  threshold_bytes:uint64;
+  target_slice_bytes:uint64;
+}
+
+table InfoEntry {
+  key:string (key);
+  value:string;
+}
+
+table BuildMetadataFb {
+  fastcdc:FastCdcConfigFb;
+  zucchini:ZucchiniConfigFb;
+  zip:ZipConfigFb;
+  zstd:ZstdConfigFb;
+  partition:PartitionConfigFb;
+  chunk_hash_algorithm:string;
+  file_hash_algorithm:string;
+  source_packages:[SourcePackageFb];
+  entries:[InfoEntry];
+}
+
+table ReleaseManifestFb {
+  manifest_version:string;
+  release_id:string;
+  total_uncompressed_size:uint64;
+  chunk_pool:[ManifestChunkDef];
+  artifacts:[ManifestArtifact];
+  dict_hash:[uint8];     // 32-byte binary SHA-256 hash
+  dict_size:uint32;
+  pack_url:string;
+  dict_offset:uint64;
+  dict_length:uint32;
+  engine_revision:string;
+  upstream_artifacts:[UpstreamDownloadArtifact];
+  build_metadata:BuildMetadataFb;
+}
+
+root_type ReleaseManifestFb;
+file_identifier "FPM2";
+file_extension "fb";

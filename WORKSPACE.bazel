@@ -1,0 +1,2 @@
+# Workspace marker for flutter_patcher
+workspace(name = "flutter_patcher")

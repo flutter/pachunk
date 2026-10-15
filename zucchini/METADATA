@@ -1,0 +1,20 @@
+name: "zucchini"
+description: "Zucchini binary diffing and patching engine for executable architectures"
+third_party {
+  url {
+    type: HOMEPAGE
+    value: "https://chromium.googlesource.com/chromium/src/components/zucchini"
+  }
+  url {
+    type: GIT
+    value: "https://chromium.googlesource.com/chromium/src.git"
+  }
+  version: "main"
+  last_upgrade_date {
+    year: 2026
+    month: 2
+    day: 15
+  }
+  license_type: NOTICE
+  license_file: "LICENSE"
+}

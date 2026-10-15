@@ -1,0 +1,60 @@
+# Copyright 2026 The Flutter Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "libdeflate_lib",
+    srcs = ["libdeflate.c"],
+    hdrs = ["libdeflate.h"],
+    copts = ["-O3", "-fPIC"],
+    includes = ["."],
+    alwayslink = True,
+)
+
+cc_binary(
+    name = "libdeflate.so",
+    linkshared = True,
+    deps = [":libdeflate_lib"],
+)
+
+cc_binary(
+    name = "libdeflate.dylib",
+    linkshared = True,
+    deps = [":libdeflate_lib"],
+)
+
+cc_binary(
+    name = "libdeflate.dll",
+    linkshared = True,
+    local_defines = ["LIBDEFLATE_DLL_EXPORT=1"],
+    deps = [":libdeflate_lib"],
+)
+
+alias(
+    name = "libdeflate_linux_x64",
+    actual = ":libdeflate.so",
+)
+
+alias(
+    name = "libdeflate_linux_arm64",
+    actual = ":libdeflate.so",
+)
+
+alias(
+    name = "libdeflate_macos_x64",
+    actual = ":libdeflate.dylib",
+)
+
+alias(
+    name = "libdeflate_macos_arm64",
+    actual = ":libdeflate.dylib",
+)
+
+alias(
+    name = "libdeflate_windows_x64",
+    actual = ":libdeflate.dll",
+)

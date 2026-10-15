@@ -1,0 +1,20 @@
+name: "zstd"
+description: "Zstandard - Fast real-time compression algorithm"
+third_party {
+  url {
+    type: HOMEPAGE
+    value: "https://facebook.github.io/zstd/"
+  }
+  url {
+    type: GIT
+    value: "https://github.com/facebook/zstd.git"
+  }
+  version: "v1.5.7"
+  last_upgrade_date {
+    year: 2026
+    month: 2
+    day: 20
+  }
+  license_type: NOTICE
+  license_file: "LICENSE"
+}

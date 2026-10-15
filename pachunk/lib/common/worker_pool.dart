@@ -1,0 +1,1112 @@
+import 'dart:async';
+import 'dart:ffi';
+import 'dart:io';
+import 'dart:isolate';
+import 'dart:typed_data';
+
+import 'package:crypto/crypto.dart' as dart_crypto;
+
+import '../src/ffi/libdeflate_ffi.dart';
+import '../src/ffi/zstd_ffi.dart';
+import '../tri_path_dispatcher.dart';
+import '../xxh3_128.dart';
+import 'off_heap_arena.dart';
+import 'progress_view_model.dart';
+import 'schema.dart';
+
+/// Handshake record sent to a worker isolate on startup: `(responsePort, workerId)`.
+typedef WorkerInitMsg = (SendPort sendPort, int workerId);
+
+/// Handshake record sent from a worker isolate when ready: `(workerId, commandPort)`.
+typedef WorkerReadyMsg = (int workerId, SendPort sendPort);
+
+/// LPT-scheduled work unit record across worker pools.
+typedef WorkUnit = ({
+  Object task,
+  double weight,
+  int fileIndex,
+  int memberIndex,
+});
+
+/// Represents a chunk decompression job to be processed by a worker isolate.
+class ChunkDecompressJob {
+  final Uint8List compressedData;
+  final Uint8List? dict;
+  final String expectedHash;
+  final int? offHeapAddress;
+  final int? offHeapLength;
+  final int? dictOffHeapAddress;
+  final int? dictOffHeapLength;
+  final bool returnOffHeap;
+
+  int get payloadLength => (offHeapLength != null && offHeapLength! > 0)
+      ? offHeapLength!
+      : compressedData.length;
+
+  ChunkDecompressJob({
+    required this.compressedData,
+    this.dict,
+    required this.expectedHash,
+    this.offHeapAddress,
+    this.offHeapLength,
+    this.dictOffHeapAddress,
+    this.dictOffHeapLength,
+    this.returnOffHeap = false,
+  });
+
+  /// Creates a chunk decompression job from an [OffHeapBuffer].
+  factory ChunkDecompressJob.fromOffHeap({
+    required OffHeapBuffer buffer,
+    Uint8List? dict,
+    OffHeapBuffer? dictBuffer,
+    required String expectedHash,
+    bool returnOffHeap = false,
+  }) {
+    return ChunkDecompressJob(
+      compressedData: Uint8List(0),
+      dict: dictBuffer != null ? null : dict,
+      expectedHash: expectedHash,
+      offHeapAddress: buffer.address,
+      offHeapLength: buffer.length,
+      dictOffHeapAddress: dictBuffer?.address,
+      dictOffHeapLength: dictBuffer?.length,
+      returnOffHeap: returnOffHeap,
+    );
+  }
+}
+
+/// Represents the decompressed result.
+class ChunkDecompressResult {
+  final String hash;
+  final Uint8List data;
+  final OffHeapChunkRef? offHeapRef;
+  final bool success;
+  final String? error;
+
+  int get byteLength => offHeapRef?.length ?? data.length;
+
+  ChunkDecompressResult({
+    required this.hash,
+    required this.data,
+    this.offHeapRef,
+    required this.success,
+    this.error,
+  });
+}
+
+/// Represents a chunk compression job to be processed by a worker isolate.
+class ChunkCompressJob {
+  final Uint8List hashBlob;
+  final Uint8List rawData;
+  final Uint8List? dict;
+  final int level;
+  final bool isDictChunk;
+  final int? offHeapAddress;
+  final int? offHeapLength;
+
+  int get payloadLength => (offHeapLength != null && offHeapLength! > 0)
+      ? offHeapLength!
+      : rawData.length;
+
+  ChunkCompressJob({
+    required this.hashBlob,
+    required this.rawData,
+    this.dict,
+    int? level,
+    this.isDictChunk = false,
+    this.offHeapAddress,
+    this.offHeapLength,
+  }) : level =
+           level ??
+           (((offHeapLength != null && offHeapLength > 0)
+                       ? offHeapLength
+                       : rawData.length) >
+                   50 * 1024 * 1024
+               ? 9
+               : 19);
+
+  /// Creates a chunk compression job from an [OffHeapBuffer] without deep-copying
+  /// the native payload across [SendPort].
+  factory ChunkCompressJob.fromOffHeap({
+    required Uint8List hashBlob,
+    required OffHeapBuffer buffer,
+    Uint8List? dict,
+    int? level,
+    bool isDictChunk = false,
+  }) {
+    return ChunkCompressJob(
+      hashBlob: hashBlob,
+      rawData: Uint8List(0),
+      dict: dict,
+      level: level,
+      isDictChunk: isDictChunk,
+      offHeapAddress: buffer.address,
+      offHeapLength: buffer.length,
+    );
+  }
+}
+
+/// Represents the compressed chunk result.
+class ChunkCompressResult {
+  final Uint8List hashBlob;
+  final Uint8List compressedData;
+
+  ChunkCompressResult({required this.hashBlob, required this.compressedData});
+}
+
+typedef _BatchResultMsg<TResult> = ({
+  int workerId,
+  int batchId,
+  List<TResult> results,
+  String? error,
+  String? stackTrace,
+});
+
+typedef _DecompressBatchMsg = (int batchId, List<ChunkDecompressJob> jobs);
+typedef _CompressBatchMsg = (int batchId, List<ChunkCompressJob> jobs);
+
+/// Multi-isolate worker pool for parallel chunk compression/decompression
+/// and shared isolate lifecycle management across CPU cores.
+class WorkerPool {
+  static const Duration defaultWorkerExitTimeout = Duration(seconds: 5);
+  static const Duration gracefulShutdownTimeout = Duration(milliseconds: 250);
+
+  final int concurrency;
+  final Duration workerExitTimeout;
+
+  WorkerPool({
+    int? concurrency,
+    this.workerExitTimeout = defaultWorkerExitTimeout,
+  }) : concurrency = (concurrency != null && concurrency > 0)
+           ? concurrency
+           : (Platform.numberOfProcessors > 0
+                 ? Platform.numberOfProcessors
+                 : 4);
+
+  static void registerIsolateExit(
+    ReceivePort exitPort,
+    List<ReceivePort> exitPorts,
+    List<Future<void>> exitFutures,
+  ) {
+    exitPorts.add(exitPort);
+    final exitCompleter = Completer<void>();
+    exitPort.listen(
+      (_) {
+        if (!exitCompleter.isCompleted) {
+          exitCompleter.complete();
+        }
+        exitPort.close();
+      },
+      onDone: () {
+        if (!exitCompleter.isCompleted) {
+          exitCompleter.complete();
+        }
+      },
+    );
+    exitFutures.add(exitCompleter.future);
+  }
+
+  /// Waits for all [exitFutures] to complete up to [timeout] (defaults to [workerExitTimeout]).
+  /// Returns `true` if all worker isolates exited cleanly, or `false` on timeout.
+  Future<bool> awaitWorkerIsolatesExit(
+    List<Future<Object?>> exitFutures,
+    List<ReceivePort> exitPorts, {
+    Duration? timeout,
+  }) async {
+    var allExited = true;
+    try {
+      if (exitFutures.isNotEmpty) {
+        await Future.wait(exitFutures).timeout(
+          timeout ?? workerExitTimeout,
+          onTimeout: () {
+            allExited = false;
+            return const [];
+          },
+        );
+      }
+    } catch (_) {
+      allExited = false;
+    } finally {
+      for (final port in exitPorts) {
+        port.close();
+      }
+    }
+    return allExited;
+  }
+
+  Future<SendPort> _spawnSingleWorker({
+    required int workerId,
+    required int numWorkers,
+    required void Function(WorkerInitMsg) entryPoint,
+    required ReceivePort responsePort,
+    required Stream<dynamic> responseStream,
+    required List<Isolate> isolates,
+    required List<ReceivePort> exitPorts,
+    required List<Future<void>> exitFutures,
+    required List<StreamSubscription<dynamic>> activeSubscriptions,
+    ProgressViewModel? progress,
+    String? workerKindLabel,
+  }) async {
+    if (workerKindLabel != null) {
+      progress?.update(
+        detail:
+            'Spawning $numWorkers $workerKindLabel workers (${workerId + 1}/$numWorkers)...',
+      );
+    }
+    final initCompleter = Completer<SendPort>();
+    late final StreamSubscription<dynamic> sub;
+    sub = responseStream.listen((msg) {
+      if (msg is WorkerReadyMsg && msg.$1 == workerId) {
+        sub.cancel();
+        if (!initCompleter.isCompleted) {
+          initCompleter.complete(msg.$2);
+        }
+      } else if (msg is List && msg.length >= 2) {
+        sub.cancel();
+        if (!initCompleter.isCompleted) {
+          initCompleter.completeError(
+            StateError('Isolate spawn failed: ${msg[0]}\n${msg[1]}'),
+          );
+        }
+      }
+    });
+    activeSubscriptions.add(sub);
+
+    final exitPort = ReceivePort();
+    registerIsolateExit(exitPort, exitPorts, exitFutures);
+    final Isolate isolate;
+    try {
+      isolate = await Isolate.spawn(
+        entryPoint,
+        (responsePort.sendPort, workerId),
+        onError: responsePort.sendPort,
+        onExit: exitPort.sendPort,
+      );
+    } catch (_) {
+      exitPort.close();
+      rethrow;
+    }
+    isolates.add(isolate);
+    return initCompleter.future;
+  }
+
+  /// Spawns [numWorkers] isolates concurrently using [Future.wait] while preserving
+  /// the per-worker `(workerId, SendPort)` [WorkerReadyMsg] handshake order.
+  Future<void> spawnWorkers({
+    required int numWorkers,
+    required void Function(WorkerInitMsg) entryPoint,
+    required ReceivePort responsePort,
+    required Stream<dynamic> responseStream,
+    required List<SendPort> workerSendPorts,
+    required List<Isolate> isolates,
+    required List<ReceivePort> exitPorts,
+    required List<Future<void>> exitFutures,
+    required List<StreamSubscription<dynamic>> activeSubscriptions,
+    ProgressViewModel? progress,
+    String? workerKindLabel,
+  }) async {
+    final orderedPorts = List<SendPort?>.filled(numWorkers, null);
+    try {
+      await Future.wait(
+        List.generate(numWorkers, (i) async {
+          orderedPorts[i] = await _spawnSingleWorker(
+            workerId: i,
+            numWorkers: numWorkers,
+            entryPoint: entryPoint,
+            responsePort: responsePort,
+            responseStream: responseStream,
+            isolates: isolates,
+            exitPorts: exitPorts,
+            exitFutures: exitFutures,
+            activeSubscriptions: activeSubscriptions,
+            progress: progress,
+            workerKindLabel: workerKindLabel,
+          );
+        }),
+      );
+    } finally {
+      for (final port in orderedPorts) {
+        if (port != null) {
+          workerSendPorts.add(port);
+        }
+      }
+    }
+  }
+
+  /// Gracefully shuts down a worker pool by sending `null` to all [workerSendPorts],
+  /// waiting up to [gracePeriod] (`250ms`) for workers to free native FFI contexts
+  /// and exit, and only calling [Isolate.kill] + [awaitWorkerIsolatesExit] if any
+  /// workers are still running. Returns `true` if all workers exited before return.
+  Future<bool> shutdownWorkerPool({
+    required List<SendPort> workerSendPorts,
+    required List<Isolate> isolates,
+    required List<Future<void>> exitFutures,
+    required List<ReceivePort> exitPorts,
+    required List<StreamSubscription<dynamic>> activeSubscriptions,
+    required ReceivePort responsePort,
+    Duration gracePeriod = gracefulShutdownTimeout,
+  }) async {
+    for (final sendPort in workerSendPorts) {
+      try {
+        sendPort.send(null);
+      } catch (_) {}
+    }
+
+    var exitedGracefully = true;
+    if (exitFutures.isNotEmpty) {
+      try {
+        await Future.wait(exitFutures).timeout(
+          gracePeriod,
+          onTimeout: () {
+            exitedGracefully = false;
+            return const [];
+          },
+        );
+      } catch (_) {
+        exitedGracefully = false;
+      }
+    }
+
+    final bool allExited;
+    if (exitedGracefully) {
+      for (final port in exitPorts) {
+        port.close();
+      }
+      allExited = true;
+    } else {
+      for (final iso in isolates) {
+        iso.kill(priority: Isolate.immediate);
+      }
+      allExited = await awaitWorkerIsolatesExit(exitFutures, exitPorts);
+    }
+
+    for (final sub in activeSubscriptions) {
+      await sub.cancel();
+    }
+    responsePort.close();
+    return allExited;
+  }
+
+  /// Computes the estimated processing weight for an archive member entry using:
+  /// W_entry = EntrySize * (1.5 if binary (.so, .dll, .dex, .dylib, .exe, .mach-o) else 1.0)
+  static double computeArchiveMemberWeight(String memberName, int size) {
+    final lower = memberName.toLowerCase();
+    double multiplier = 1.0;
+    if (lower.endsWith('.so') ||
+        lower.endsWith('.dll') ||
+        lower.endsWith('.dex') ||
+        lower.endsWith('.dylib') ||
+        lower.endsWith('.exe') ||
+        lower.endsWith('.mach-o')) {
+      multiplier = 1.5;
+    }
+    return size * multiplier;
+  }
+
+  static String computeSha256(Uint8List bytes) {
+    return 'sha256:${dart_crypto.sha256.convert(bytes).toString()}';
+  }
+
+  static int _computeBatchSize(int totalJobs, int concurrency) {
+    const maxBatchSize = 250;
+    if (totalJobs < concurrency * maxBatchSize) {
+      return (totalJobs / (concurrency * 2)).ceil().clamp(1, maxBatchSize);
+    }
+    return maxBatchSize;
+  }
+
+  static ({List<List<T>> batches, List<int> batchBytes}) _partitionIntoBatches<
+    T
+  >(List<T> jobs, int batchSize, int Function(T job) byteLengthOf) {
+    final totalJobs = jobs.length;
+    final batches = <List<T>>[];
+    final batchBytes = <int>[];
+    for (int i = 0; i < totalJobs; i += batchSize) {
+      final end = (i + batchSize < totalJobs) ? i + batchSize : totalJobs;
+      final sub = jobs.sublist(i, end);
+      batches.add(sub);
+      var bytes = 0;
+      for (int j = 0; j < sub.length; j++) {
+        bytes += byteLengthOf(sub[j]);
+      }
+      batchBytes.add(bytes);
+    }
+    return (batches: batches, batchBytes: batchBytes);
+  }
+
+  static void _freeDecompressResults(Iterable<ChunkDecompressResult> results) {
+    for (final r in results) {
+      r.offHeapRef?.free();
+    }
+  }
+
+  static List<ChunkDecompressResult> _decompressSequential(
+    List<ChunkDecompressJob> jobs, {
+    ProgressViewModel? progress,
+    void Function(int completed, int total)? onProgress,
+  }) {
+    final results = <ChunkDecompressResult>[];
+    var succeeded = false;
+    try {
+      for (int i = 0; i < jobs.length; i++) {
+        results.add(_processDecompressJob(jobs[i]));
+        onProgress?.call(i + 1, jobs.length);
+        progress?.incrementItems(1, jobs[i].payloadLength);
+      }
+      succeeded = true;
+    } finally {
+      if (!succeeded) {
+        _freeDecompressResults(results);
+      }
+      _cachedOffHeapDictAddress = null;
+      _cachedOffHeapDictLength = null;
+      _cachedOffHeapDictView = null;
+    }
+    return results;
+  }
+
+  void _handleBatchWorkerMessage<TJob, TResult>({
+    required Object? msg,
+    required Completer<void> completer,
+    required bool Function() isShuttingDown,
+    required List<List<TResult>?> batchResults,
+    required List<int> batchBytes,
+    required void Function(int count) addCompletedCount,
+    required int Function() getCompletedCount,
+    required int totalJobs,
+    required int numWorkers,
+    required String progressVerb,
+    required void Function(int workerId) dispatchNextBatch,
+    void Function(Iterable<TResult> results)? onDiscardResults,
+    ProgressViewModel? progress,
+    void Function(int completed, int total)? onProgress,
+  }) {
+    if (msg is List && msg.length >= 2) {
+      if (!completer.isCompleted) {
+        completer.completeError(
+          StateError('Uncaught isolate error: ${msg[0]}\n${msg[1]}'),
+        );
+      }
+      return;
+    }
+    if (msg is! _BatchResultMsg<TResult>) return;
+
+    if (isShuttingDown() || completer.isCompleted || msg.error != null) {
+      onDiscardResults?.call(msg.results);
+      if (msg.error != null && !completer.isCompleted) {
+        completer.completeError(
+          StateError(
+            'Worker ${msg.workerId} failed: ${msg.error}\n${msg.stackTrace ?? ""}',
+          ),
+        );
+      }
+      return;
+    }
+
+    batchResults[msg.batchId] = msg.results;
+    final batchLen = msg.results.length;
+    addCompletedCount(batchLen);
+    final completedCount = getCompletedCount();
+    onProgress?.call(completedCount, totalJobs);
+    progress?.incrementItems(
+      batchLen,
+      batchBytes[msg.batchId],
+      progress.isRenderDue
+          ? '$progressVerb across $numWorkers workers ($completedCount/$totalJobs chunks)'
+          : null,
+    );
+
+    dispatchNextBatch(msg.workerId);
+    if (completedCount == totalJobs && !completer.isCompleted) {
+      completer.complete();
+    }
+  }
+
+  static void _discardUnfinishedBatches<TResult>(
+    List<List<TResult>?> batchResults,
+    void Function(Iterable<TResult> results)? onDiscardResults,
+  ) {
+    if (onDiscardResults == null) return;
+    for (final batch in batchResults) {
+      if (batch != null) {
+        onDiscardResults(batch);
+      }
+    }
+  }
+
+  Future<List<TResult>> _runBatchWorkerPool<TJob, TResult>({
+    required List<TJob> jobs,
+    required int Function(TJob job) byteLengthOf,
+    required void Function(WorkerInitMsg) entryPoint,
+    required String workerKindLabel,
+    required String progressVerb,
+    void Function(Iterable<TResult> results)? onDiscardResults,
+    ProgressViewModel? progress,
+    void Function(int completed, int total)? onProgress,
+  }) async {
+    final batchSize = _computeBatchSize(jobs.length, concurrency);
+    final (:batches, :batchBytes) = _partitionIntoBatches(
+      jobs,
+      batchSize,
+      byteLengthOf,
+    );
+    final totalJobs = jobs.length;
+    final totalBatches = batches.length;
+    final numWorkers = concurrency.clamp(1, totalBatches);
+
+    final responsePort = ReceivePort();
+    final responseStream = responsePort.asBroadcastStream();
+    final workerSendPorts = <SendPort>[];
+    final isolates = <Isolate>[];
+    final exitPorts = <ReceivePort>[];
+    final exitFutures = <Future<void>>[];
+    final activeSubscriptions = <StreamSubscription<dynamic>>[];
+
+    final completer = Completer<void>();
+    final batchResults = List<List<TResult>?>.filled(totalBatches, null);
+    var nextBatchIdx = 0;
+    var completedCount = 0;
+    var shuttingDown = false;
+    var succeeded = false;
+
+    void dispatchNextBatch(int workerId) {
+      final Object? msg = nextBatchIdx < totalBatches
+          ? (nextBatchIdx, batches[nextBatchIdx++])
+          : null;
+      workerSendPorts[workerId].send(msg);
+    }
+
+    try {
+      await spawnWorkers(
+        numWorkers: numWorkers,
+        entryPoint: entryPoint,
+        responsePort: responsePort,
+        responseStream: responseStream,
+        workerSendPorts: workerSendPorts,
+        isolates: isolates,
+        exitPorts: exitPorts,
+        exitFutures: exitFutures,
+        activeSubscriptions: activeSubscriptions,
+        progress: progress,
+        workerKindLabel: workerKindLabel,
+      );
+
+      final resultSub = responseStream.listen((msg) {
+        try {
+          _handleBatchWorkerMessage<TJob, TResult>(
+            msg: msg,
+            completer: completer,
+            isShuttingDown: () => shuttingDown,
+            batchResults: batchResults,
+            batchBytes: batchBytes,
+            addCompletedCount: (c) => completedCount += c,
+            getCompletedCount: () => completedCount,
+            totalJobs: totalJobs,
+            numWorkers: numWorkers,
+            progressVerb: progressVerb,
+            dispatchNextBatch: dispatchNextBatch,
+            onDiscardResults: onDiscardResults,
+            progress: progress,
+            onProgress: onProgress,
+          );
+        } catch (e, st) {
+          if (!completer.isCompleted) {
+            completer.completeError(e, st);
+          }
+        }
+      });
+      activeSubscriptions.add(resultSub);
+
+      for (int i = 0; i < numWorkers; i++) {
+        dispatchNextBatch(i);
+      }
+
+      await completer.future;
+      succeeded = true;
+    } finally {
+      shuttingDown = true;
+      final allExited = await shutdownWorkerPool(
+        workerSendPorts: workerSendPorts,
+        isolates: isolates,
+        exitFutures: exitFutures,
+        exitPorts: exitPorts,
+        activeSubscriptions: activeSubscriptions,
+        responsePort: responsePort,
+      );
+      if (!succeeded && allExited) {
+        _discardUnfinishedBatches(batchResults, onDiscardResults);
+      }
+    }
+
+    return [
+      for (final batch in batchResults)
+        if (batch != null) ...batch,
+    ];
+  }
+
+  /// Decompresses [jobs] in parallel using persistent multi-isolate workers with dynamic batching.
+  Future<List<ChunkDecompressResult>> decompressChunksParallel(
+    List<ChunkDecompressJob> jobs, {
+    ProgressViewModel? progress,
+    void Function(int completed, int total)? onProgress,
+  }) async {
+    if (jobs.isEmpty) return [];
+
+    var totalCompressedBytes = 0;
+    for (int i = 0; i < jobs.length; i++) {
+      totalCompressedBytes += jobs[i].payloadLength;
+    }
+
+    if (concurrency <= 1 ||
+        (jobs.length <= 4 && totalCompressedBytes <= 64 * 1024)) {
+      return _decompressSequential(
+        jobs,
+        progress: progress,
+        onProgress: onProgress,
+      );
+    }
+
+    return _runBatchWorkerPool<ChunkDecompressJob, ChunkDecompressResult>(
+      jobs: jobs,
+      byteLengthOf: (j) => j.payloadLength,
+      entryPoint: _decompressWorkerEntryPoint,
+      workerKindLabel: 'decompression',
+      progressVerb: 'Decompressing',
+      onDiscardResults: _freeDecompressResults,
+      progress: progress,
+      onProgress: onProgress,
+    );
+  }
+
+  /// Compresses [jobs] in parallel using persistent multi-isolate workers with dynamic batching.
+  Future<List<ChunkCompressResult>> compressChunksParallel(
+    List<ChunkCompressJob> jobs, {
+    ProgressViewModel? progress,
+    void Function(int completed, int total)? onProgress,
+  }) async {
+    if (jobs.isEmpty) return [];
+
+    if (concurrency <= 1 || jobs.length <= 4) {
+      final results = <ChunkCompressResult>[];
+      for (int i = 0; i < jobs.length; i++) {
+        results.add(_processCompressJob(jobs[i]));
+        onProgress?.call(i + 1, jobs.length);
+        progress?.incrementItems(1, jobs[i].payloadLength);
+      }
+      return results;
+    }
+
+    return _runBatchWorkerPool<ChunkCompressJob, ChunkCompressResult>(
+      jobs: jobs,
+      byteLengthOf: (j) => j.payloadLength,
+      entryPoint: _compressWorkerEntryPoint,
+      workerKindLabel: 'compression',
+      progressVerb: 'Compressing',
+      progress: progress,
+      onProgress: onProgress,
+    );
+  }
+
+  static int? _cachedOffHeapDictAddress;
+  static int? _cachedOffHeapDictLength;
+  static Uint8List? _cachedOffHeapDictView;
+
+  static Uint8List? _resolveEffectiveDict(ChunkDecompressJob job) {
+    final hasDictOffHeap =
+        job.dictOffHeapAddress != null &&
+        job.dictOffHeapAddress != 0 &&
+        job.dictOffHeapLength != null &&
+        job.dictOffHeapLength! > 0;
+    if (!hasDictOffHeap) return job.dict;
+
+    if (_cachedOffHeapDictAddress == job.dictOffHeapAddress &&
+        _cachedOffHeapDictLength == job.dictOffHeapLength &&
+        _cachedOffHeapDictView != null) {
+      return _cachedOffHeapDictView;
+    }
+    _cachedOffHeapDictAddress = job.dictOffHeapAddress;
+    _cachedOffHeapDictLength = job.dictOffHeapLength;
+    _cachedOffHeapDictView = Pointer<Uint8>.fromAddress(job.dictOffHeapAddress!)
+        .asTypedList(job.dictOffHeapLength!);
+    return _cachedOffHeapDictView;
+  }
+
+  static String _computeExpectedDigest(
+    Uint8List bytes, {
+    required bool isSha256Expected,
+  }) {
+    if (isSha256Expected) {
+      return cleanHashPrefix(computeSha256(bytes)).toLowerCase();
+    }
+    return xxh3_128(bytes).toHex().toLowerCase();
+  }
+
+  static bool _hasZstdFrameMagic(Uint8List bytes) {
+    return bytes.length >= 4 &&
+        bytes[0] == 0x28 &&
+        bytes[1] == 0xB5 &&
+        bytes[2] == 0x2F &&
+        bytes[3] == 0xFD;
+  }
+
+  static ChunkDecompressResult _wrapDecompressSuccess(
+    ChunkDecompressJob job,
+    Uint8List rawBytes,
+  ) {
+    if (job.returnOffHeap) {
+      final buf = OffHeapBuffer.fromBytes(rawBytes, zeroMemory: false);
+      return ChunkDecompressResult(
+        hash: job.expectedHash,
+        data: Uint8List(0),
+        offHeapRef: OffHeapChunkRef(buf.address, buf.length),
+        success: true,
+      );
+    }
+    return ChunkDecompressResult(
+      hash: job.expectedHash,
+      data: rawBytes,
+      success: true,
+    );
+  }
+
+  static ChunkDecompressResult _wrapPrecompressedPayload(
+    ChunkDecompressJob job,
+    Uint8List compressedBytes, {
+    required bool hasOffHeap,
+  }) {
+    if (job.returnOffHeap) {
+      return _wrapDecompressSuccess(job, compressedBytes);
+    }
+    final isSubView =
+        compressedBytes.offsetInBytes != 0 ||
+        compressedBytes.lengthInBytes != compressedBytes.buffer.lengthInBytes;
+    final isolatedBytes = (hasOffHeap || isSubView)
+        ? Uint8List.fromList(compressedBytes)
+        : compressedBytes;
+    return ChunkDecompressResult(
+      hash: job.expectedHash,
+      data: isolatedBytes,
+      success: true,
+    );
+  }
+
+  static ({ChunkDecompressResult? result, String digest})
+  _tryDecompressToOffHeap(
+    ChunkDecompressJob job,
+    Uint8List compressedBytes, {
+    required bool hasOffHeap,
+    required Uint8List? dict,
+    required String expectedCleanHash,
+    required bool isSha256Expected,
+  }) {
+    final res = TriPathDispatcher.decompressZstdToOffHeap(
+      compressedBytes,
+      srcAddress: hasOffHeap ? job.offHeapAddress : null,
+      srcLength: hasOffHeap ? job.offHeapLength : null,
+      dict: dict,
+    );
+    final view = (res.length > 0 && res.address != 0)
+        ? Pointer<Uint8>.fromAddress(res.address).asTypedList(res.length)
+        : Uint8List(0);
+    final digest = _computeExpectedDigest(
+      view,
+      isSha256Expected: isSha256Expected,
+    );
+    if (digest == expectedCleanHash) {
+      return (
+        result: ChunkDecompressResult(
+          hash: job.expectedHash,
+          data: Uint8List(0),
+          offHeapRef: OffHeapChunkRef(res.address, res.length),
+          success: true,
+        ),
+        digest: digest,
+      );
+    }
+    if (res.address != 0) {
+      OffHeapBuffer.freeAddress(res.address);
+    }
+    return (result: null, digest: digest);
+  }
+
+  static ChunkDecompressResult _decompressJobOffHeap(
+    ChunkDecompressJob job,
+    Uint8List compressedBytes, {
+    required bool hasOffHeap,
+    required Uint8List? effectiveDict,
+    required String expectedCleanHash,
+    required bool isSha256Expected,
+    required bool hasZstdFrameMagic,
+  }) {
+    if (hasZstdFrameMagic &&
+        _computeExpectedDigest(
+              compressedBytes,
+              isSha256Expected: isSha256Expected,
+            ) ==
+            expectedCleanHash) {
+      return _wrapPrecompressedPayload(
+        job,
+        compressedBytes,
+        hasOffHeap: hasOffHeap,
+      );
+    }
+
+    String? mismatchDigest;
+    Object? primaryError;
+    try {
+      final primary = _tryDecompressToOffHeap(
+        job,
+        compressedBytes,
+        hasOffHeap: hasOffHeap,
+        dict: effectiveDict,
+        expectedCleanHash: expectedCleanHash,
+        isSha256Expected: isSha256Expected,
+      );
+      if (primary.result != null) return primary.result!;
+      mismatchDigest = primary.digest;
+    } catch (e) {
+      primaryError = e;
+    }
+
+    if (effectiveDict != null) {
+      try {
+        final fallback = _tryDecompressToOffHeap(
+          job,
+          compressedBytes,
+          hasOffHeap: hasOffHeap,
+          dict: null,
+          expectedCleanHash: expectedCleanHash,
+          isSha256Expected: isSha256Expected,
+        );
+        if (fallback.result != null) return fallback.result!;
+      } catch (_) {}
+    }
+
+    return ChunkDecompressResult(
+      hash: job.expectedHash,
+      data: Uint8List(0),
+      success: false,
+      error: primaryError != null
+          ? primaryError.toString()
+          : 'Hash mismatch: expected ${job.expectedHash}, got $mismatchDigest',
+    );
+  }
+
+  static ChunkDecompressResult _decompressJobDartHeap(
+    ChunkDecompressJob job,
+    Uint8List compressedBytes, {
+    required bool hasOffHeap,
+    required Uint8List? effectiveDict,
+    required String expectedCleanHash,
+    required bool isSha256Expected,
+    required bool hasZstdFrameMagic,
+  }) {
+    if (hasZstdFrameMagic &&
+        _computeExpectedDigest(
+              compressedBytes,
+              isSha256Expected: isSha256Expected,
+            ) ==
+            expectedCleanHash) {
+      return _wrapPrecompressedPayload(
+        job,
+        compressedBytes,
+        hasOffHeap: hasOffHeap,
+      );
+    }
+
+    Uint8List? primaryRaw;
+    String? mismatchDigest;
+    Object? primaryError;
+    try {
+      final raw = TriPathDispatcher.decompressZstd(
+        compressedBytes,
+        dict: effectiveDict,
+      );
+      final digest = _computeExpectedDigest(
+        raw,
+        isSha256Expected: isSha256Expected,
+      );
+      if (digest == expectedCleanHash) {
+        return _wrapDecompressSuccess(job, raw);
+      }
+      primaryRaw = raw;
+      mismatchDigest = digest;
+    } catch (e) {
+      primaryError = e;
+    }
+
+    if (effectiveDict != null) {
+      try {
+        final fallback = TriPathDispatcher.decompressZstd(
+          compressedBytes,
+          dict: null,
+        );
+        if (_computeExpectedDigest(
+              fallback,
+              isSha256Expected: isSha256Expected,
+            ) ==
+            expectedCleanHash) {
+          return _wrapDecompressSuccess(job, fallback);
+        }
+      } catch (_) {}
+    }
+
+    return ChunkDecompressResult(
+      hash: job.expectedHash,
+      data: primaryRaw ?? Uint8List(0),
+      success: false,
+      error: primaryError != null
+          ? primaryError.toString()
+          : 'Hash mismatch: expected ${job.expectedHash}, got $mismatchDigest',
+    );
+  }
+
+  static ChunkDecompressResult _processDecompressJob(ChunkDecompressJob job) {
+    final hasOffHeap =
+        job.offHeapAddress != null &&
+        job.offHeapAddress != 0 &&
+        job.offHeapLength != null &&
+        job.offHeapLength! > 0;
+    final compressedBytes = hasOffHeap
+        ? Pointer<Uint8>.fromAddress(job.offHeapAddress!)
+              .asTypedList(job.offHeapLength!)
+        : job.compressedData;
+    final effectiveDict = _resolveEffectiveDict(job);
+
+    final lowerExpected = job.expectedHash.toLowerCase();
+    final expectedCleanHash = cleanHashPrefix(lowerExpected).toLowerCase();
+    final isSha256Expected = lowerExpected.startsWith('sha256:');
+    final hasZstdFrameMagic = _hasZstdFrameMagic(compressedBytes);
+
+    if (!hasZstdFrameMagic &&
+        _computeExpectedDigest(
+              compressedBytes,
+              isSha256Expected: isSha256Expected,
+            ) ==
+            expectedCleanHash) {
+      return _wrapPrecompressedPayload(
+        job,
+        compressedBytes,
+        hasOffHeap: hasOffHeap,
+      );
+    }
+
+    if (job.returnOffHeap) {
+      return _decompressJobOffHeap(
+        job,
+        compressedBytes,
+        hasOffHeap: hasOffHeap,
+        effectiveDict: effectiveDict,
+        expectedCleanHash: expectedCleanHash,
+        isSha256Expected: isSha256Expected,
+        hasZstdFrameMagic: hasZstdFrameMagic,
+      );
+    }
+    return _decompressJobDartHeap(
+      job,
+      compressedBytes,
+      hasOffHeap: hasOffHeap,
+      effectiveDict: effectiveDict,
+      expectedCleanHash: expectedCleanHash,
+      isSha256Expected: isSha256Expected,
+      hasZstdFrameMagic: hasZstdFrameMagic,
+    );
+  }
+
+  static ChunkCompressResult _processCompressJob(ChunkCompressJob job) {
+    final Uint8List rawBytes =
+        (job.offHeapAddress != null &&
+            job.offHeapAddress != 0 &&
+            job.offHeapLength != null &&
+            job.offHeapLength! > 0)
+        ? Pointer<Uint8>.fromAddress(job.offHeapAddress!)
+              .asTypedList(job.offHeapLength!)
+        : job.rawData;
+
+    final useDict =
+        !job.isDictChunk && job.dict != null && job.dict!.isNotEmpty;
+    final comp = TriPathDispatcher.compressZstd(
+      rawBytes,
+      dict: useDict ? job.dict : null,
+      level: job.level,
+    );
+    return ChunkCompressResult(hashBlob: job.hashBlob, compressedData: comp);
+  }
+
+  static void _teardownWorkerIsolate(ReceivePort commandPort) {
+    ZstdFfi.freeContext();
+    LibdeflateFfi.freeContext();
+    commandPort.close();
+    Isolate.current.kill();
+  }
+
+  static void _compressWorkerEntryPoint(WorkerInitMsg init) {
+    final (sendPort, workerId) = init;
+    final commandPort = ReceivePort();
+    sendPort.send((workerId, commandPort.sendPort));
+
+    commandPort.listen((message) {
+      if (message is _CompressBatchMsg) {
+        final (batchId, jobs) = message;
+        try {
+          final results = <ChunkCompressResult>[
+            for (int i = 0; i < jobs.length; i++) _processCompressJob(jobs[i]),
+          ];
+          sendPort.send((
+            workerId: workerId,
+            batchId: batchId,
+            results: results,
+            error: null,
+            stackTrace: null,
+          ));
+        } catch (e, st) {
+          sendPort.send((
+            workerId: workerId,
+            batchId: batchId,
+            results: const <ChunkCompressResult>[],
+            error: e.toString(),
+            stackTrace: st.toString(),
+          ));
+        }
+      } else if (message == null) {
+        _teardownWorkerIsolate(commandPort);
+      }
+    });
+  }
+
+  static void _decompressWorkerEntryPoint(WorkerInitMsg init) {
+    final (sendPort, workerId) = init;
+    final commandPort = ReceivePort();
+    sendPort.send((workerId, commandPort.sendPort));
+
+    commandPort.listen((message) {
+      if (message is _DecompressBatchMsg) {
+        final (batchId, jobs) = message;
+        final results = <ChunkDecompressResult>[];
+        try {
+          for (int i = 0; i < jobs.length; i++) {
+            results.add(_processDecompressJob(jobs[i]));
+          }
+          sendPort.send((
+            workerId: workerId,
+            batchId: batchId,
+            results: results,
+            error: null,
+            stackTrace: null,
+          ));
+        } catch (e, st) {
+          _freeDecompressResults(results);
+          sendPort.send((
+            workerId: workerId,
+            batchId: batchId,
+            results: const <ChunkDecompressResult>[],
+            error: e.toString(),
+            stackTrace: st.toString(),
+          ));
+        }
+      } else if (message == null) {
+        _teardownWorkerIsolate(commandPort);
+      }
+    });
+  }
+}

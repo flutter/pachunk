@@ -1,0 +1,733 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "string",
+      "description": "Unique profile identifier (e.g. `flutter`)."
+    },
+    "name": {
+      "type": "string",
+      "description": "Human-readable profile description."
+    },
+    "upstream_telemetry": {
+      "type": "string",
+      "description": "Optional upstream telemetry provider (`flutter_gcs_precache` or `null`)."
+    },
+    "detection": {
+      "$ref": "#/$defs/YamlDetectionSection",
+      "description": "Directory and manifest auto-detection markers."
+    },
+    "paths": {
+      "$ref": "#/$defs/YamlPathsSection",
+      "description": "Cache roots, completion sentinels, and internal metadata files."
+    },
+    "routing": {
+      "$ref": "#/$defs/YamlRoutingSection",
+      "description": "Tri-Path routing configuration (`archive`, `blob`, `normalizedCdc`, `cdc`)."
+    },
+    "staging_rewrites": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/YamlStagingRewriteRule"
+      },
+      "description": "Multi-host staging directory rewrite and supersede rules.",
+      "default": []
+    },
+    "canonical_dedup_rules": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/YamlCanonicalDedupRule"
+      },
+      "description": "Canonical path deduplication rules.",
+      "default": []
+    },
+    "filter_overrides": {
+      "$ref": "#/$defs/YamlFilterOverridesSection",
+      "description": "ComponentFilter override and reclassification rules."
+    },
+    "taxonomy_rules": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/YamlTaxonomyRule"
+      },
+      "description": "Ordered artifact taxonomy classification rules (first match wins; falls back to `ConventionArtifactClassifier`).",
+      "default": []
+    },
+    "filters": {
+      "$ref": "#/$defs/YamlFiltersSection",
+      "description": "Default gitignore-style path filters for ingest and client sync."
+    },
+    "trim_mutations": {
+      "$ref": "#/$defs/YamlTrimMutationsSection",
+      "description": "Trim-mode file mutations, text patches, and `pre_ingest_commands`."
+    },
+    "generated_artifacts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/YamlGeneratedArtifactRule"
+      },
+      "description": "Post-sync generated local artifacts (e.g. JIT snapshot warmup commands) with `PACHUNK_TARGET_DIR` and `PACHUNK_OUTPUT_PATH`.",
+      "default": []
+    }
+  },
+  "required": [
+    "id"
+  ],
+  "$defs": {
+    "YamlManifestMarkersSection": {
+      "type": "object",
+      "properties": {
+        "has_engine_revision": {
+          "type": "boolean",
+          "description": "Whether a non-empty `manifest.engineRevision` identifies this profile.",
+          "default": false
+        },
+        "exact_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Exact manifest artifact paths that identify this profile.",
+          "default": []
+        },
+        "path_prefixes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Manifest artifact path prefixes that identify this profile.",
+          "default": []
+        }
+      }
+    },
+    "YamlDetectionSection": {
+      "type": "object",
+      "properties": {
+        "root_markers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Relative file or directory paths whose presence in a target directory auto-selects this profile.",
+          "default": []
+        },
+        "manifest_markers": {
+          "$ref": "#/$defs/YamlManifestMarkersSection",
+          "description": "Heuristics for auto-selecting this profile from a `ReleaseManifest`."
+        }
+      }
+    },
+    "YamlPathsSection": {
+      "type": "object",
+      "properties": {
+        "cache_roots": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Relative directory roots treated as tool caches (used by `--cache-only` and `isCachePath`)."
+        },
+        "extra_scan_dirs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Directories that must still be traversed during `--trim` ingest even when parent directories are filtered.",
+          "default": []
+        },
+        "sentinel_exact": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Exact relative paths of completion stamp/sentinel files committed last during Zero-CAS upgrade.",
+          "default": []
+        },
+        "sentinel_suffixes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Filename suffixes (e.g. `.stamp`) treated as completion sentinel files."
+        },
+        "internal_metadata_files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Internal metadata filenames in the installation root preserved across Zero-CAS orphan cleanup."
+        }
+      }
+    },
+    "YamlRoutingSection": {
+      "type": "object",
+      "properties": {
+        "archive_extensions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Archive extensions unrolled into virtual member entries (`\\x1F`)."
+        },
+        "blob_extensions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Whole-file Zstd blob extensions (`RoutingType.blob`)."
+        },
+        "detect_executable_magic": {
+          "type": "boolean",
+          "description": "Whether to inspect the first 64 header bytes for ELF, Mach-O, PE/COFF, or Wasm magic bytes.",
+          "default": true
+        },
+        "normalized_cdc_extensions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Lowercase extensions routed through Zucchini/FastCDC (`RoutingType.normalizedCdc`)."
+        },
+        "normalized_cdc_contains": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Lowercase path substrings routed through `RoutingType.normalizedCdc`."
+        },
+        "normalized_cdc_ends_with": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Lowercase path suffixes routed through `RoutingType.normalizedCdc`.",
+          "default": []
+        },
+        "normalized_cdc_globs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Glob or `re:` patterns routed through `RoutingType.normalizedCdc`.",
+          "default": []
+        }
+      }
+    },
+    "YamlStagingRewriteRule": {
+      "type": "object",
+      "properties": {
+        "match_regex": {
+          "type": "string",
+          "description": "Regular expression matching multi-host staging paths (`$1`=OS, `$2`=arch, `$3`=rest)."
+        },
+        "target_template": {
+          "type": "string",
+          "description": "Canonical target path template using capture group `$3`."
+        },
+        "empty_rest_target": {
+          "type": "string",
+          "description": "Optional target path when capture group `$3` is empty."
+        },
+        "os_aliases": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Mapping from raw OS token (e.g. `darwin`, `mac`, `win`) to canonical OS (`macos`, `linux`, `windows`).",
+          "default": {}
+        },
+        "arch_aliases": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Mapping from raw architecture token (e.g. `amd64`, `aarch64`) to canonical arch (`x64`, `arm64`, `riscv64`).",
+          "default": {}
+        },
+        "default_arch": {
+          "type": "string",
+          "description": "Fallback architecture when capture group `$2` is omitted."
+        },
+        "component": {
+          "type": "string",
+          "description": "Component assigned to rewritten staging artifacts.",
+          "default": "universal"
+        },
+        "sub_component": {
+          "type": "string",
+          "description": "Sub-component assigned to rewritten staging artifacts."
+        },
+        "is_required": {
+          "type": "boolean",
+          "description": "Whether rewritten staging artifacts are required for all installs.",
+          "default": true
+        },
+        "is_debug_symbol": {
+          "type": "boolean",
+          "description": "Whether rewritten staging artifacts are debug symbols.",
+          "default": false
+        },
+        "supersede_prefixes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Path prefixes superseded and dropped when at least one staging artifact matches this rule.",
+          "default": []
+        },
+        "supersede_globs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Glob or `re:` patterns superseded and dropped when at least one staging artifact matches this rule.",
+          "default": []
+        }
+      },
+      "required": [
+        "match_regex",
+        "target_template"
+      ]
+    },
+    "YamlCanonicalDedupRule": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Optional rule identifier."
+        },
+        "when_any_prefix": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Canonical path prefixes whose presence triggers this deduplication rule.",
+          "default": []
+        },
+        "drop_globs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Glob or `re:` patterns of redundant legacy paths to drop when triggered.",
+          "default": []
+        }
+      }
+    },
+    "YamlFilterOverridesSection": {
+      "type": "object",
+      "properties": {
+        "always_include_exact": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Exact manifest paths always included regardless of component filter.",
+          "default": []
+        },
+        "always_include_prefixes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Manifest path prefixes always included regardless of component filter.",
+          "default": []
+        },
+        "verify_staging_host_prefixes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Staging path prefixes whose resolved `host_os`/`host_arch` must match the active `ComponentFilter`.",
+          "default": []
+        },
+        "reclassify_when_host_any_prefixes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Path prefixes reclassified on the fly when manifest `host_os` or `host_arch` is `any`.",
+          "default": []
+        }
+      }
+    },
+    "YamlSubComponentCondition": {
+      "type": "object",
+      "properties": {
+        "contains": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Substrings that must appear in the lowercased path.",
+          "default": []
+        },
+        "ends_with": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Suffixes that the lowercased path must end with.",
+          "default": []
+        },
+        "is_debug_symbol": {
+          "type": "boolean",
+          "description": "Optional requirement on the evaluated `is_debug_symbol` flag."
+        },
+        "is_archive_or_jar": {
+          "type": "boolean",
+          "description": "Match when the artifact is a `.jar` or virtual archive member (`\\x1F`)."
+        },
+        "build_mode": {
+          "type": "string",
+          "description": "Optional requirement on the evaluated `build_mode` (or `!release` negation)."
+        },
+        "value": {
+          "type": "string",
+          "description": "Sub-component value assigned when this condition matches."
+        }
+      },
+      "required": [
+        "value"
+      ]
+    },
+    "YamlTaxonomyRule": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Rule identifier for debugging and auditability."
+        },
+        "exclude_contains": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Lowercase path substrings that disqualify this rule from matching.",
+          "default": []
+        },
+        "starts_with": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Lowercase path prefixes matched by this rule.",
+          "default": []
+        },
+        "contains": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Lowercase path substrings matched by this rule.",
+          "default": []
+        },
+        "ends_with": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Lowercase path suffixes matched by this rule.",
+          "default": []
+        },
+        "exact": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Exact lowercase relative paths matched by this rule.",
+          "default": []
+        },
+        "regex": {
+          "type": "string",
+          "description": "Optional regular expression pattern matched against the lowercase relative path."
+        },
+        "match_all": {
+          "type": "boolean",
+          "description": "Catch-all fallback rule matching any path not matched by earlier rules.",
+          "default": false
+        },
+        "component": {
+          "type": "string",
+          "description": "Target component (`universal`, `web`, `android`, `ios`, `macos`, `linux`, `windows`, `fuchsia`)."
+        },
+        "sub_component": {
+          "type": "string",
+          "description": "Default sub-component when no `sub_component_when` entry matches."
+        },
+        "sub_component_when": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/YamlSubComponentCondition"
+          },
+          "description": "Ordered conditional sub-component overrides.",
+          "default": []
+        },
+        "host_os": {
+          "type": "string",
+          "description": "Host OS (`any`, `linux`, `macos`, `windows`, or `$infer_os`, `$infer_os_with_ext`, `$infer_host_tuple_os`).",
+          "default": "any"
+        },
+        "host_arch": {
+          "type": "string",
+          "description": "Host architecture (`any`, `x64`, `arm64`, or `$infer_arch`, `$infer_arch_default_x64`, `$infer_host_tuple_arch`).",
+          "default": "any"
+        },
+        "target_abi": {
+          "type": "string",
+          "description": "Target ABI (`any`, `arm64`, `arm`, `x64`, `x86`, or `$infer_android_abi`).",
+          "default": "any"
+        },
+        "build_mode": {
+          "type": "string",
+          "description": "Build mode (`any`, `debug`, `profile`, `release`, or `$infer_build_mode`, `$infer_android_build_mode`).",
+          "default": "any"
+        },
+        "is_required": {
+          "type": "boolean",
+          "description": "Whether matching artifacts are always required regardless of component filters.",
+          "default": false
+        },
+        "is_debug_symbol": {
+          "type": "boolean",
+          "description": "Whether matching artifacts are debug symbols (`true` / `false`).",
+          "default": false
+        },
+        "is_debug_symbol_expr": {
+          "type": "string",
+          "description": "Optional dynamic debug symbol extractor (`$is_pdb` or `$is_dsym`). Overrides `is_debug_symbol` when set."
+        },
+        "use_staging_host": {
+          "type": "boolean",
+          "description": "Whether to inherit `host_os` and `host_arch` from `staging_rewrites` when the path matches a staging rule.",
+          "default": false
+        }
+      },
+      "required": [
+        "name",
+        "component"
+      ]
+    },
+    "YamlFiltersSection": {
+      "type": "object",
+      "properties": {
+        "ingest_default": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Default gitignore-style exclude/include patterns (`!` re-includes) applied during ingest.",
+          "default": []
+        },
+        "ingest_strip_cache": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Additional exclude/include patterns applied when `--strip-cache` is enabled.",
+          "default": []
+        },
+        "ingest_trim": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Additional exclude/include patterns applied when `--trim` is enabled.",
+          "default": []
+        },
+        "client_default": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Default exclude/include patterns applied on the client during Zero-CAS sync.",
+          "default": []
+        }
+      }
+    },
+    "YamlTextReplacement": {
+      "type": "object",
+      "properties": {
+        "literal": {
+          "type": "string",
+          "description": "Exact literal string to search for."
+        },
+        "regex": {
+          "type": "string",
+          "description": "Regular expression pattern to search for (supports `$1`, `$2` capture groups in `with`)."
+        },
+        "with": {
+          "type": "string",
+          "description": "Replacement string."
+        },
+        "first_only": {
+          "type": "boolean",
+          "description": "Whether to replace only the first occurrence (`true`) or all occurrences (`false`).",
+          "default": true
+        }
+      },
+      "required": [
+        "with"
+      ]
+    },
+    "YamlTextPatch": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Relative path of the file to patch inside the source directory."
+        },
+        "skip_if_contains": {
+          "type": "string",
+          "description": "Skip applying this patch if the file already contains this substring."
+        },
+        "replacements": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/YamlTextReplacement"
+          },
+          "description": "Ordered list of literal or regex replacements to apply.",
+          "default": []
+        }
+      },
+      "required": [
+        "path"
+      ]
+    },
+    "YamlWhenCondition": {
+      "type": "object",
+      "properties": {
+        "trim": {
+          "type": "boolean",
+          "description": "Require `--trim` to match this boolean when set."
+        },
+        "strip_cache": {
+          "type": "boolean",
+          "description": "Require `--strip-cache` to match this boolean when set."
+        },
+        "strategy": {
+          "type": "string",
+          "description": "Require the active ingest strategy (`sealed` or `head`) to match when set."
+        }
+      }
+    },
+    "YamlPreIngestCommand": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Unique command identifier (e.g. `compile_flutter_tools_dill`)."
+        },
+        "when": {
+          "$ref": "#/$defs/YamlWhenCondition",
+          "description": "Optional execution guard (`trim`, `strip_cache`, `strategy`)."
+        },
+        "outputs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Relative manifest paths synthesized by this command inside `$PACHUNK_SYNTHETIC_DIR`.",
+          "default": []
+        },
+        "run": {
+          "type": "string",
+          "description": "Multi-line POSIX shell script (`sh -c`) executed with working directory `$PACHUNK_SOURCE_DIR`.\n\nInjected environment variables: `PACHUNK_SOURCE_DIR` (`SOURCE_DIR`),\n`PACHUNK_SYNTHETIC_DIR` (`SYNTHETIC_DIR`), `PACHUNK_VERSION` (`VERSION`),\n`PACHUNK_STRATEGY`, `PACHUNK_TRIM`, `PACHUNK_STRIP_CACHE`, `PACHUNK_DART_EXECUTABLE`."
+        },
+        "run_windows": {
+          "type": "string",
+          "description": "Optional multi-line PowerShell script executed on Windows instead of `run`."
+        }
+      },
+      "required": [
+        "name",
+        "run"
+      ]
+    },
+    "YamlTrimMutationsSection": {
+      "type": "object",
+      "properties": {
+        "synthetic_empty_files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "0-byte stub files synthesized in `$PACHUNK_SYNTHETIC_DIR` when `--trim` is active.",
+          "default": []
+        },
+        "strip_manifest_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Relative paths stripped from the final manifest when `--trim` is active (e.g. `.dill` intermediate after `.snapshot` compilation).",
+          "default": []
+        },
+        "text_patches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/YamlTextPatch"
+          },
+          "description": "Declarative literal/regex text patches applied in `$PACHUNK_SYNTHETIC_DIR` when `--trim` is active.",
+          "default": []
+        },
+        "pre_ingest_commands": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/YamlPreIngestCommand"
+          },
+          "description": "Pre-ingest shell commands (`run: |`) executed in `$PACHUNK_SOURCE_DIR`.\n\nInjected environment variables: `PACHUNK_SOURCE_DIR` (`SOURCE_DIR`),\n`PACHUNK_SYNTHETIC_DIR` (`SYNTHETIC_DIR`), `PACHUNK_VERSION` (`VERSION`),\n`PACHUNK_STRATEGY`, `PACHUNK_TRIM`, `PACHUNK_STRIP_CACHE`, `PACHUNK_DART_EXECUTABLE`.",
+          "default": []
+        }
+      }
+    },
+    "YamlGeneratedArtifactRule": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Rule identifier."
+        },
+        "output_path": {
+          "type": "string",
+          "description": "Relative path of the generated output artifact inside `$PACHUNK_TARGET_DIR`."
+        },
+        "required_input_path": {
+          "type": "string",
+          "description": "Optional relative path of an input file that must exist before running this rule."
+        },
+        "invalidate_on_update_globs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Glob or `re:` patterns of updated manifest artifacts that invalidate the generated file.",
+          "default": []
+        },
+        "record_in_fast_cache": {
+          "type": "boolean",
+          "description": "Whether to hash and record the generated file in `.fast_cache.fb` after warmup.",
+          "default": true
+        },
+        "preserve_across_cleanup": {
+          "type": "boolean",
+          "description": "Whether to preserve the generated file across Zero-CAS orphan cleanup.",
+          "default": true
+        },
+        "run": {
+          "type": "string",
+          "description": "Multi-line POSIX shell script (`sh -c`) executed with working directory `$PACHUNK_TARGET_DIR`.\n\nInjected environment variables: `PACHUNK_TARGET_DIR` (`TARGET_DIR`),\n`PACHUNK_OUTPUT_PATH` (`OUTPUT_PATH`, `OUTPUT_FILE`)."
+        },
+        "run_windows": {
+          "type": "string",
+          "description": "Optional multi-line PowerShell script executed on Windows instead of `run`."
+        }
+      },
+      "required": [
+        "output_path",
+        "run"
+      ]
+    }
+  }
+}
