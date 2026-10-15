@@ -270,7 +270,14 @@ String? extractEngineContentSha(String sdkDir, {String? commit}) {
       final res = Process.runSync(
         Platform.isWindows ? 'powershell' : 'bash',
         Platform.isWindows
-            ? ['-ExecutionPolicy', 'Bypass', '-File', hashScript.path]
+            ? [
+                '-NoProfile',
+                '-NonInteractive',
+                '-ExecutionPolicy',
+                'Bypass',
+                '-File',
+                hashScript.path,
+              ]
             : [hashScript.path],
         workingDirectory: sdkDir,
         environment: {

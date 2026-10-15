@@ -312,7 +312,14 @@ class FlutterPrecacher {
     final res = Process.runSync(
       Platform.isWindows ? 'powershell' : 'bash',
       Platform.isWindows
-          ? ['-ExecutionPolicy', 'Bypass', '-File', resolvedScript]
+          ? [
+              '-NoProfile',
+              '-NonInteractive',
+              '-ExecutionPolicy',
+              'Bypass',
+              '-File',
+              resolvedScript,
+            ]
           : [resolvedScript],
       workingDirectory: sdkDir.path,
       environment: {
