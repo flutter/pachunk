@@ -356,6 +356,148 @@ int main() {
     }
   }
 
+  // 10. Overflowing ULEB128 length (0xFFFFFFFFFFFFFFFF) in DWARF .debug_info
+  {
+    std::vector<uint8_t> elf(1024, 0);
+    elf[0] = 0x7F;
+    elf[1] = 'E';
+    elf[2] = 'L';
+    elf[3] = 'F';
+    elf[4] = 2;  // ELFCLASS64
+    elf[5] = 1;  // ELFDATA2LSB
+    elf[6] = 1;  // EV_CURRENT
+    uint16_t e_type = 2;
+    uint16_t e_machine = 62;  // EM_X86_64
+    uint32_t e_version = 1;
+    uint64_t e_phoff = 64;
+    uint64_t e_shoff = 128;
+    uint16_t e_ehsize = 64;
+    uint16_t e_phentsize = 56;
+    uint16_t e_phnum = 1;
+    uint16_t e_shentsize = 64;
+    uint16_t e_shnum = 5;
+    uint16_t e_shstrndx = 2;
+    std::memcpy(&elf[16], &e_type, 2);
+    std::memcpy(&elf[18], &e_machine, 2);
+    std::memcpy(&elf[20], &e_version, 4);
+    std::memcpy(&elf[32], &e_phoff, 8);
+    std::memcpy(&elf[40], &e_shoff, 8);
+    std::memcpy(&elf[52], &e_ehsize, 2);
+    std::memcpy(&elf[54], &e_phentsize, 2);
+    std::memcpy(&elf[56], &e_phnum, 2);
+    std::memcpy(&elf[58], &e_shentsize, 2);
+    std::memcpy(&elf[60], &e_shnum, 2);
+    std::memcpy(&elf[62], &e_shstrndx, 2);
+
+    // Section 1: .symtab (SHT_SYMTAB = 2) at offset 512, size 48
+    uint32_t sh1_name = 1;
+    uint32_t sh1_type = 2;
+    uint64_t sh1_offset = 512;
+    uint64_t sh1_size = 48;
+    std::memcpy(&elf[128 + 64 + 0], &sh1_name, 4);
+    std::memcpy(&elf[128 + 64 + 4], &sh1_type, 4);
+    std::memcpy(&elf[128 + 64 + 24], &sh1_offset, 8);
+    std::memcpy(&elf[128 + 64 + 32], &sh1_size, 8);
+
+    // Section 2: .shstrtab (SHT_STRTAB = 3) at offset 600, size 64
+    uint32_t sh2_name = 9;
+    uint32_t sh2_type = 3;
+    uint64_t sh2_offset = 600;
+    uint64_t sh2_size = 64;
+    std::memcpy(&elf[128 + 128 + 0], &sh2_name, 4);
+    std::memcpy(&elf[128 + 128 + 4], &sh2_type, 4);
+    std::memcpy(&elf[128 + 128 + 24], &sh2_offset, 8);
+    std::memcpy(&elf[128 + 128 + 32], &sh2_size, 8);
+    const char kShstrtab[] =
+        "\0.symtab\0.shstrtab\0.debug_abbrev\0.debug_info\0";
+    std::memcpy(&elf[600], kShstrtab, sizeof(kShstrtab));
+
+    // Section 3: .debug_abbrev (SHT_PROGBITS = 1) at offset 700, size 8
+    uint32_t sh3_name = 19;
+    uint32_t sh3_type = 1;
+    uint64_t sh3_offset = 700;
+    uint64_t sh3_size = 8;
+    std::memcpy(&elf[128 + 192 + 0], &sh3_name, 4);
+    std::memcpy(&elf[128 + 192 + 4], &sh3_type, 4);
+    std::memcpy(&elf[128 + 192 + 24], &sh3_offset, 8);
+    std::memcpy(&elf[128 + 192 + 32], &sh3_size, 8);
+    const uint8_t kAbbrev[8] = {
+        0x01,        // abbrev code 1
+        0x2E,        // DW_TAG_subprogram
+        0x00,        // no children
+        0x02, 0x18,  // DW_AT_location, DW_FORM_exprloc
+        0x00, 0x00,  // end of attributes
+        0x00         // end of abbrev table
+    };
+    std::memcpy(&elf[700], kAbbrev, sizeof(kAbbrev));
+
+    // Section 4: .debug_info (SHT_PROGBITS = 1) at offset 720, size 32
+    // CU header (11 bytes) + code 1 (1 byte) + 10-byte ULEB128 (0xFFFFFFFFFFFFFFFF)
+    // + trailing DW_OP_addr bytes (10 bytes)
+    uint32_t sh4_name = 33;
+    uint32_t sh4_type = 1;
+    uint64_t sh4_offset = 720;
+    uint64_t sh4_size = 32;
+    std::memcpy(&elf[128 + 256 + 0], &sh4_name, 4);
+    std::memcpy(&elf[128 + 256 + 4], &sh4_type, 4);
+    std::memcpy(&elf[128 + 256 + 24], &sh4_offset, 8);
+    std::memcpy(&elf[128 + 256 + 32], &sh4_size, 8);
+    uint32_t cu_len = 28;
+    uint16_t dwarf_ver = 4;
+    uint32_t abbrev_off = 0;
+    uint8_t addr_sz = 8;
+    std::memcpy(&elf[720], &cu_len, 4);
+    std::memcpy(&elf[724], &dwarf_ver, 2);
+    std::memcpy(&elf[726], &abbrev_off, 4);
+    elf[730] = addr_sz;
+    elf[731] = 0x01;  // DIE abbrev code 1
+    const uint8_t kMaxUleb128[10] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                     0xFF, 0xFF, 0xFF, 0xFF, 0x01};
+    std::memcpy(&elf[732], kMaxUleb128, sizeof(kMaxUleb128));
+    elf[742] = 0x03;  // DW_OP_addr
+
+    // Symbol entry 1 at 512 + 24: st_shndx = 1, st_value = 0x401234
+    uint16_t st_shndx = 1;
+    uint64_t st_value = 0x401234ULL;
+    std::memcpy(&elf[512 + 24 + 6], &st_shndx, 2);
+    std::memcpy(&elf[512 + 24 + 8], &st_value, 8);
+
+    std::vector<uint8_t> buf = elf;
+    uint8_t* refs_out = nullptr;
+    size_t refs_size = 0;
+    int split_in_place_res =
+        zucchini_split_in_place(buf.data(), buf.size(), &refs_out, &refs_size);
+    assert(split_in_place_res == 0);
+    assert(refs_out != nullptr && refs_size > 0);
+    free(refs_out);
+
+    uint8_t* skel_out = nullptr;
+    size_t skel_size = 0;
+    refs_out = nullptr;
+    refs_size = 0;
+    int split_res = zucchini_split(elf.data(), elf.size(), &skel_out,
+                                   &skel_size, &refs_out, &refs_size);
+    assert(split_res == 0);
+    assert(skel_out != nullptr && refs_out != nullptr);
+    free(skel_out);
+    free(refs_out);
+
+    // Also verify a stream of DW_FORM_indirect (0x16) bytes terminates cleanly
+    std::vector<uint8_t> elf_indirect = elf;
+    elf_indirect[704] = 0x16;  // DW_FORM_indirect in .debug_abbrev
+    std::memset(&elf_indirect[732], 0x16, 20);  // stream of 0x16 in .debug_info
+    skel_out = nullptr;
+    skel_size = 0;
+    refs_out = nullptr;
+    refs_size = 0;
+    split_res = zucchini_split(elf_indirect.data(), elf_indirect.size(),
+                               &skel_out, &skel_size, &refs_out, &refs_size);
+    assert(split_res == 0);
+    assert(skel_out != nullptr && refs_out != nullptr);
+    free(skel_out);
+    free(refs_out);
+  }
+
   printf("All edge case tests PASSED successfully!\n");
   return 0;
 }

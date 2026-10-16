@@ -170,6 +170,11 @@ inline bool SkipDwarfAttribute(uint64_t form,
                                std::span<const uint8_t>& data,
                                uint8_t address_size,
                                uint16_t version) {
+  int indirect_depth = 0;
+  while (form == 0x16 /* DW_FORM_indirect */) {
+    if (++indirect_depth > 4 || data.empty()) return false;
+    form = ReadDwarfULEB128(data);
+  }
   int fixed = GetFixedFormSize(form);
   if (fixed >= 0) {
     if (data.size() < static_cast<size_t>(fixed)) return false;
@@ -241,10 +246,6 @@ inline bool SkipDwarfAttribute(uint64_t form,
     case 0x23: /* DW_FORM_rnglistx */
       ReadDwarfULEB128(data);
       return true;
-    case 0x16: /* DW_FORM_indirect */ {
-      uint64_t indirect_form = ReadDwarfULEB128(data);
-      return SkipDwarfAttribute(indirect_form, data, address_size, version);
-    }
     default:
       return false;
   }
@@ -380,13 +381,13 @@ void ExtractElfEhFrameRefs(ConstBufferView image,
     return GetEhFrameEncodedPtrSize(enc, default_addr_size);
   };
 
-  while (ptr + 4 <= sec_end) {
+  while (static_cast<size_t>(sec_end - ptr) >= 4) {
     uint32_t len = 0;
     std::memcpy(&len, ptr, 4);
     if (len == 0 || len == 0xFFFFFFFFU) break;
     const uint8_t* rec_start = ptr + 4;
+    if (len < 4 || len > static_cast<size_t>(sec_end - rec_start)) break;
     const uint8_t* rec_end = rec_start + len;
-    if (rec_end > sec_end || rec_end < rec_start || len < 4) break;
 
     uint32_t cie_id = 0;
     std::memcpy(&cie_id, rec_start, 4);
@@ -407,7 +408,7 @@ void ExtractElfEhFrameRefs(ConstBufferView image,
               aug_start,
               static_cast<size_t>(reinterpret_cast<const char*>(cur) - aug_start));
           cur++;  // skip NUL
-          if (version >= 4 && cur + 2 <= rec_end) {
+          if (version >= 4 && static_cast<size_t>(rec_end - cur) >= 2) {
             cur += 2;
           }
           ReadDwarfULEB128(&cur, rec_end);  // code_alignment_factor
@@ -419,8 +420,8 @@ void ExtractElfEhFrameRefs(ConstBufferView image,
           }
           if (!aug_str.empty() && aug_str[0] == 'z') {
             uint64_t aug_len = ReadDwarfULEB128(&cur, rec_end);
-            const uint8_t* aug_end = cur + aug_len;
-            if (aug_end <= rec_end && aug_end >= cur) {
+            if (aug_len <= static_cast<size_t>(rec_end - cur)) {
+              const uint8_t* aug_end = cur + aug_len;
               for (size_t ai = 1; ai < aug_str.size() && cur < aug_end; ++ai) {
                 char c = aug_str[ai];
                 if (c == 'L') {
@@ -428,7 +429,9 @@ void ExtractElfEhFrameRefs(ConstBufferView image,
                 } else if (c == 'P') {
                   uint8_t p_enc = *cur++;
                   size_t p_sz = EncodedPtrSize(p_enc);
-                  if (p_sz == 0 || cur + p_sz > aug_end) break;
+                  if (p_sz == 0 || p_sz > static_cast<size_t>(aug_end - cur)) {
+                    break;
+                  }
                   cur += p_sz;
                 } else if (c == 'R') {
                   fde_enc = *cur++;
@@ -455,7 +458,8 @@ void ExtractElfEhFrameRefs(ConstBufferView image,
         }
       }
       size_t ptr_sz = EncodedPtrSize(fde_enc);
-      if ((ptr_sz == 4 || ptr_sz == 8) && rec_start + 4 + ptr_sz <= rec_end) {
+      if ((ptr_sz == 4 || ptr_sz == 8) &&
+          static_cast<size_t>(rec_end - rec_start) >= 4 + ptr_sz) {
         offset_t pc_begin_loc =
             static_cast<offset_t>((rec_start + 4) - image.begin());
         if (static_cast<uint64_t>(pc_begin_loc) + ptr_sz <= image.size()) {
@@ -492,7 +496,9 @@ void ExtractElfEhFrameHdrRefs(ConstBufferView image,
     } else {
       size_t eh_ptr_sz =
           GetEhFrameEncodedPtrSize(eh_frame_ptr_enc, default_addr_size);
-      if (eh_ptr_sz == 0 || cur + eh_ptr_sz > sec_end) return;
+      if (eh_ptr_sz == 0 || eh_ptr_sz > static_cast<size_t>(sec_end - cur)) {
+        return;
+      }
       if (eh_ptr_sz == 4 || eh_ptr_sz == 8) {
         offset_t loc = static_cast<offset_t>(cur - image.begin());
         if (static_cast<uint64_t>(loc) + eh_ptr_sz <= image.size()) {
@@ -512,7 +518,7 @@ void ExtractElfEhFrameHdrRefs(ConstBufferView image,
     fde_count = s > 0 ? static_cast<uint64_t>(s) : 0;
   } else {
     size_t cnt_sz = GetEhFrameEncodedPtrSize(fde_count_enc, default_addr_size);
-    if (cnt_sz == 0 || cur + cnt_sz > sec_end) return;
+    if (cnt_sz == 0 || cnt_sz > static_cast<size_t>(sec_end - cur)) return;
     if (cnt_sz == 2) {
       fde_count = ReadUnaligned<uint16_t>(cur);
     } else if (cnt_sz == 4) {
@@ -529,7 +535,9 @@ void ExtractElfEhFrameHdrRefs(ConstBufferView image,
   size_t entry_ptr_sz = GetEhFrameEncodedPtrSize(table_enc, default_addr_size);
   if (entry_ptr_sz != 4 && entry_ptr_sz != 8) return;
 
-  for (uint64_t i = 0; i < fde_count && cur + 2 * entry_ptr_sz <= sec_end; ++i) {
+  for (uint64_t i = 0;
+       i < fde_count && static_cast<size_t>(sec_end - cur) >= 2 * entry_ptr_sz;
+       ++i) {
     offset_t init_loc = static_cast<offset_t>(cur - image.begin());
     offset_t addr_loc =
         static_cast<offset_t>((cur + entry_ptr_sz) - image.begin());
@@ -547,11 +555,11 @@ void ExtractDwarfLineRefs(ConstBufferView image,
                           std::vector<RefLoc>* ref_locs) {
   const uint8_t* sec_begin = section.begin();
   size_t off = 0;
-  while (off + 10 <= section.size()) {
+  while (section.size() - off >= 10) {
     uint32_t unit_len = ReadUnaligned<uint32_t>(sec_begin + off);
     if (unit_len == 0 || unit_len == 0xFFFFFFFF) break;
+    if (unit_len > section.size() - off - 4) break;
     size_t cu_end_off = off + 4 + unit_len;
-    if (cu_end_off > section.size()) break;
 
     const uint8_t* cu_ptr = sec_begin + off;
     const uint8_t* cu_end = sec_begin + cu_end_off;
@@ -561,42 +569,46 @@ void ExtractDwarfLineRefs(ConstBufferView image,
     uint8_t opcode_base = 0;
     const uint8_t* std_op_lens = nullptr;
     const uint8_t* cur = nullptr;
+    size_t hdr_prefix_len = 0;
 
     if (version >= 5) {
-      if (off + 18 > cu_end_off) break;
+      if (cu_end_off - off < 18) break;
       hdr_len = ReadUnaligned<uint32_t>(cu_ptr + 8);
       opcode_base = cu_ptr[17];
       std_op_lens = cu_ptr + 18;
-      cur = cu_ptr + 12 + hdr_len;
-    } else if (version == 4 && off + 16 <= cu_end_off &&
+      hdr_prefix_len = 12;
+    } else if (version == 4 && cu_end_off - off >= 16 &&
                static_cast<int8_t>(cu_ptr[12]) >= 0) {
       // Standard DWARF v4 includes maximum_operations_per_instruction at +11
       hdr_len = ReadUnaligned<uint32_t>(cu_ptr + 6);
       opcode_base = cu_ptr[15];
       std_op_lens = cu_ptr + 16;
-      cur = cu_ptr + 10 + hdr_len;
+      hdr_prefix_len = 10;
     } else {
-      if (off + 15 > cu_end_off) break;
+      if (cu_end_off - off < 15) break;
       hdr_len = ReadUnaligned<uint32_t>(cu_ptr + 6);
       opcode_base = cu_ptr[14];
       std_op_lens = cu_ptr + 15;
-      cur = cu_ptr + 10 + hdr_len;
+      hdr_prefix_len = 10;
     }
 
-    if (opcode_base == 0 || std_op_lens + (opcode_base - 1) > cu_end ||
-        cur > cu_end || cur < cu_ptr) {
+    if (opcode_base == 0 ||
+        static_cast<size_t>(opcode_base - 1) >
+            static_cast<size_t>(cu_end - std_op_lens) ||
+        hdr_len > static_cast<size_t>(cu_end - cu_ptr) - hdr_prefix_len) {
       off = cu_end_off;
       continue;
     }
+    cur = cu_ptr + hdr_prefix_len + hdr_len;
 
     while (cur < cu_end) {
       uint8_t op = *cur++;
       if (op == 0) {  // Extended opcode
         uint64_t ext_len = ReadDwarfULEB128(&cur, cu_end);
-        const uint8_t* ext_end = cur + ext_len;
-        if (ext_end > cu_end || ext_end < cur) {
+        if (ext_len > static_cast<size_t>(cu_end - cur)) {
           break;
         }
+        const uint8_t* ext_end = cur + ext_len;
         if (cur < ext_end) {
           uint8_t ext_op = *cur++;
           if (ext_op == dwarf::DW_LNE_set_address) {
@@ -604,7 +616,7 @@ void ExtractDwarfLineRefs(ConstBufferView image,
             uint8_t width = (rem == 8 || rem == 4)
                                 ? static_cast<uint8_t>(rem)
                                 : default_addr_size;
-            if (cur + width <= ext_end) {
+            if (width <= static_cast<size_t>(ext_end - cur)) {
               offset_t loc = static_cast<offset_t>(cur - image.begin());
               if (static_cast<uint64_t>(loc) + width <= image.size()) {
                 ref_locs->push_back({loc, width});
@@ -622,7 +634,7 @@ void ExtractDwarfLineRefs(ConstBufferView image,
         } else if (op == dwarf::DW_LNS_advance_line) {
           ReadDwarfSLEB128(&cur, cu_end);
         } else if (op == dwarf::DW_LNS_fixed_advance_pc) {
-          if (cur + 2 > cu_end) break;
+          if (static_cast<size_t>(cu_end - cur) < 2) break;
           cur += 2;
         } else {
           uint8_t arg_count = std_op_lens[op - 1];
@@ -736,11 +748,11 @@ void ExtractDwarfInfoRefs(ConstBufferView image,
   const uint8_t* i_begin = info_section.begin();
   size_t info_off = 0;
 
-  while (info_off + 11 <= info_section.size()) {
+  while (info_section.size() - info_off >= 11) {
     uint32_t unit_len = ReadUnaligned<uint32_t>(i_begin + info_off);
     if (unit_len == 0 || unit_len == 0xFFFFFFFF) break;
+    if (unit_len > info_section.size() - info_off - 4) break;
     size_t cu_end_off = info_off + 4 + unit_len;
-    if (cu_end_off > info_section.size()) break;
 
     const uint8_t* cu_ptr = i_begin + info_off;
     const uint8_t* cu_end = i_begin + cu_end_off;
@@ -751,14 +763,22 @@ void ExtractDwarfInfoRefs(ConstBufferView image,
     const uint8_t* cur = nullptr;
 
     if (version >= 5) {
-      if (info_off + 12 > cu_end_off) break;
+      if (cu_end_off - info_off < 12) break;
       uint8_t unit_type = cu_ptr[6];
       addr_size = cu_ptr[7];
       abbrev_tbl_off = ReadUnaligned<uint32_t>(cu_ptr + 8);
       cur = cu_ptr + 12;
       if (unit_type == 0x04 || unit_type == 0x05) {
+        if (static_cast<size_t>(cu_end - cur) < 8) {
+          info_off = cu_end_off;
+          continue;
+        }
         cur += 8;
       } else if (unit_type == 0x02 || unit_type == 0x06) {
+        if (static_cast<size_t>(cu_end - cur) < 12) {
+          info_off = cu_end_off;
+          continue;
+        }
         cur += 12;
       }
     } else {
@@ -767,6 +787,7 @@ void ExtractDwarfInfoRefs(ConstBufferView image,
       cur = cu_ptr + 11;
     }
     if (addr_size == 0) addr_size = default_addr_size;
+    if (addr_size != 4 && addr_size != 8) break;
     if (cur > cu_end) {
       info_off = cu_end_off;
       continue;
@@ -787,13 +808,13 @@ void ExtractDwarfInfoRefs(ConstBufferView image,
         for (const auto& attr : entry->attrs) {
           uint32_t aform = attr.form;
           if (aform == kFormFixedSkip) {
-            if (cur + attr.fixed_len > cu_end) {
+            if (attr.fixed_len > static_cast<size_t>(cu_end - cur)) {
               ok = false;
               break;
             }
             cur += attr.fixed_len;
           } else if (aform == dwarf::DW_FORM_addr) {
-            if (cur + addr_size > cu_end) {
+            if (addr_size > static_cast<size_t>(cu_end - cur)) {
               ok = false;
               break;
             }
@@ -805,7 +826,7 @@ void ExtractDwarfInfoRefs(ConstBufferView image,
           } else if (aform == 0x0e /* DW_FORM_strp */ ||
                      aform == 0x17 /* DW_FORM_sec_offset */ ||
                      aform == 0x1f /* DW_FORM_line_strp */) {
-            if (cur + 4 > cu_end) {
+            if (static_cast<size_t>(cu_end - cur) < 4) {
               ok = false;
               break;
             }
@@ -815,7 +836,7 @@ void ExtractDwarfInfoRefs(ConstBufferView image,
           } else if (aform == dwarf::DW_FORM_exprloc ||
                      aform == dwarf::DW_FORM_block) {
             uint64_t len = ReadDwarfULEB128(&cur, cu_end);
-            if (cur + len > cu_end) {
+            if (len > static_cast<size_t>(cu_end - cur)) {
               ok = false;
               break;
             }
@@ -833,7 +854,7 @@ void ExtractDwarfInfoRefs(ConstBufferView image,
               break;
             }
             uint8_t len = *cur++;
-            if (cur + len > cu_end) {
+            if (len > static_cast<size_t>(cu_end - cur)) {
               ok = false;
               break;
             }
@@ -866,7 +887,7 @@ void ExtractDwarfRangesRefs(ConstBufferView image,
   const uint8_t* ptr = section.begin();
   const uint8_t* end = section.end();
   if (addr_size == 8) {
-    while (ptr + 16 <= end) {
+    while (static_cast<size_t>(end - ptr) >= 16) {
       uint64_t start = ReadUnaligned<uint64_t>(ptr);
       uint64_t finish = ReadUnaligned<uint64_t>(ptr + 8);
       if (start == 0 && finish == 0) {
@@ -890,7 +911,7 @@ void ExtractDwarfRangesRefs(ConstBufferView image,
       ptr += 16;
     }
   } else if (addr_size == 4) {
-    while (ptr + 8 <= end) {
+    while (static_cast<size_t>(end - ptr) >= 8) {
       uint32_t start = ReadUnaligned<uint32_t>(ptr);
       uint32_t finish = ReadUnaligned<uint32_t>(ptr + 4);
       if (start == 0 && finish == 0) {
@@ -924,7 +945,7 @@ void ExtractDwarfLocRefs(ConstBufferView image,
   const uint8_t* ptr = section.begin();
   const uint8_t* end = section.end();
   if (addr_size == 8) {
-    while (ptr + 16 <= end) {
+    while (static_cast<size_t>(end - ptr) >= 16) {
       uint64_t start = ReadUnaligned<uint64_t>(ptr);
       uint64_t finish = ReadUnaligned<uint64_t>(ptr + 8);
       if (start == 0 && finish == 0) {
@@ -939,7 +960,7 @@ void ExtractDwarfLocRefs(ConstBufferView image,
         ptr += 16;
         continue;
       }
-      if (ptr + 18 > end) break;
+      if (static_cast<size_t>(end - ptr) < 18) break;
       if (start >= min_vaddr) {
         ref_locs->push_back({static_cast<offset_t>(ptr - image.begin()), 8});
       }
@@ -949,7 +970,7 @@ void ExtractDwarfLocRefs(ConstBufferView image,
       }
       uint16_t expr_len = ReadUnaligned<uint16_t>(ptr + 16);
       const uint8_t* expr = ptr + 18;
-      if (expr + expr_len > end) break;
+      if (expr_len > static_cast<size_t>(end - expr)) break;
       if (expr_len >= 9 && expr[0] == 0x03 /* DW_OP_addr */) {
         ref_locs->push_back(
             {static_cast<offset_t>((expr + 1) - image.begin()), 8});
@@ -957,7 +978,7 @@ void ExtractDwarfLocRefs(ConstBufferView image,
       ptr = expr + expr_len;
     }
   } else if (addr_size == 4) {
-    while (ptr + 8 <= end) {
+    while (static_cast<size_t>(end - ptr) >= 8) {
       uint32_t start = ReadUnaligned<uint32_t>(ptr);
       uint32_t finish = ReadUnaligned<uint32_t>(ptr + 4);
       if (start == 0 && finish == 0) {
@@ -972,7 +993,7 @@ void ExtractDwarfLocRefs(ConstBufferView image,
         ptr += 8;
         continue;
       }
-      if (ptr + 10 > end) break;
+      if (static_cast<size_t>(end - ptr) < 10) break;
       if (start >= min_vaddr) {
         ref_locs->push_back({static_cast<offset_t>(ptr - image.begin()), 4});
       }
@@ -982,7 +1003,7 @@ void ExtractDwarfLocRefs(ConstBufferView image,
       }
       uint16_t expr_len = ReadUnaligned<uint16_t>(ptr + 8);
       const uint8_t* expr = ptr + 10;
-      if (expr + expr_len > end) break;
+      if (expr_len > static_cast<size_t>(end - expr)) break;
       if (expr_len >= 5 && expr[0] == 0x03 /* DW_OP_addr */) {
         ref_locs->push_back(
             {static_cast<offset_t>((expr + 1) - image.begin()), 4});
@@ -998,20 +1019,22 @@ void ExtractDwarfArangesRefs(ConstBufferView image,
                              std::vector<RefLoc>* ref_locs) {
   const uint8_t* ptr = section.begin();
   const uint8_t* end = section.end();
-  while (ptr + 12 <= end) {
+  while (static_cast<size_t>(end - ptr) >= 12) {
     uint32_t unit_len = ReadUnaligned<uint32_t>(ptr);
     if (unit_len == 0 || unit_len == 0xFFFFFFFF) break;
+    if (unit_len > static_cast<size_t>(end - ptr) - 4) break;
     const uint8_t* set_end = ptr + 4 + unit_len;
-    if (set_end > end) break;
 
     uint8_t addr_size = ptr[10];
     if (addr_size != 4 && addr_size != 8) addr_size = default_addr_size;
     size_t header_len = 12;
     size_t pad = (2 * addr_size) - (header_len % (2 * addr_size));
     if (pad != 2 * addr_size) header_len += pad;
+    if (header_len > static_cast<size_t>(set_end - ptr)) break;
 
     const uint8_t* tuple_ptr = ptr + header_len;
-    while (tuple_ptr + 2 * addr_size <= set_end) {
+    while (static_cast<size_t>(set_end - tuple_ptr) >=
+           2 * static_cast<size_t>(addr_size)) {
       uint64_t addr = (addr_size == 8) ? ReadUnaligned<uint64_t>(tuple_ptr)
                                        : ReadUnaligned<uint32_t>(tuple_ptr);
       uint64_t len = (addr_size == 8)

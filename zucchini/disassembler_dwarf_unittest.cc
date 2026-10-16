@@ -383,6 +383,78 @@ void TestCorruptDwarfHandling() {
   assert(!zucchini::DisassemblerDwarf::QuickDetect(
       zucchini::ConstBufferView(corrupt.data(), corrupt.size())));
 
+  // 4. Overflowing 64-bit ULEB128 length (0xFFFFFFFFFFFFFFFF) in DW_FORM_block
+  // (0x09) and DW_FORM_exprloc (0x18) in .debug_info (both direct and via
+  // SkipAttribute).
+  const uint8_t kMaxUleb128[10] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                   0xFF, 0xFF, 0xFF, 0xFF, 0x01};
+  size_t sect_headers_pos = sizeof(zucchini::macho::mach_header_64) + 24 +
+                            sizeof(zucchini::macho::segment_command_64);
+  for (uint8_t form : {uint8_t{0x09}, uint8_t{0x18}}) {
+    for (uint8_t attr_name : {uint8_t{0x02}, uint8_t{0x3a}}) {
+      corrupt = CreateSyntheticDwarf();
+      const auto* abbrev_sec =
+          reinterpret_cast<const zucchini::macho::section_64*>(
+              corrupt.data() + sect_headers_pos +
+              1 * sizeof(zucchini::macho::section_64));
+      const auto* info_sec =
+          reinterpret_cast<const zucchini::macho::section_64*>(
+              corrupt.data() + sect_headers_pos +
+              2 * sizeof(zucchini::macho::section_64));
+      corrupt[abbrev_sec->offset + 11] = attr_name;
+      corrupt[abbrev_sec->offset + 12] = form;
+      std::memcpy(corrupt.data() + info_sec->offset + 36, kMaxUleb128,
+                  sizeof(kMaxUleb128));
+
+      auto disasm = zucchini::Disassembler::Make<zucchini::DisassemblerDwarf>(
+          zucchini::ConstBufferView(corrupt.data(), corrupt.size()));
+      assert(disasm != nullptr);
+      assert(disasm->GetExeType() == zucchini::kExeTypeDsym);
+
+      uint8_t* skeleton = nullptr;
+      size_t skeleton_size = 0;
+      uint8_t* refs = nullptr;
+      size_t refs_size = 0;
+      int split_status =
+          zucchini_split(corrupt.data(), corrupt.size(), &skeleton,
+                         &skeleton_size, &refs, &refs_size);
+      assert(split_status == 0);
+      free(skeleton);
+      free(refs);
+    }
+  }
+
+  // 5. Stream of DW_FORM_indirect (0x16) bytes capped at 4 indirections.
+  {
+    corrupt = CreateSyntheticDwarf();
+    const auto* abbrev_sec =
+        reinterpret_cast<const zucchini::macho::section_64*>(
+            corrupt.data() + sect_headers_pos +
+            1 * sizeof(zucchini::macho::section_64));
+    const auto* info_sec =
+        reinterpret_cast<const zucchini::macho::section_64*>(
+            corrupt.data() + sect_headers_pos +
+            2 * sizeof(zucchini::macho::section_64));
+    corrupt[abbrev_sec->offset + 12] = 0x16;  // DW_FORM_indirect
+    std::memset(corrupt.data() + info_sec->offset + 36, 0x16, 10);
+
+    auto disasm = zucchini::Disassembler::Make<zucchini::DisassemblerDwarf>(
+        zucchini::ConstBufferView(corrupt.data(), corrupt.size()));
+    assert(disasm != nullptr);
+    assert(disasm->GetExeType() == zucchini::kExeTypeDsym);
+
+    uint8_t* skeleton = nullptr;
+    size_t skeleton_size = 0;
+    uint8_t* refs = nullptr;
+    size_t refs_size = 0;
+    int split_status =
+        zucchini_split(corrupt.data(), corrupt.size(), &skeleton,
+                       &skeleton_size, &refs, &refs_size);
+    assert(split_status == 0);
+    free(skeleton);
+    free(refs);
+  }
+
   printf("  -> Corrupted DWARF error handling tests PASSED!\n");
 }
 

@@ -90,31 +90,36 @@ inline bool SkipAttribute(uint64_t form,
                           const uint8_t* end,
                           uint8_t address_size) {
   if (*ptr > end) return false;
+  int indirect_depth = 0;
+  while (form == 0x16 /* DW_FORM_indirect */) {
+    if (++indirect_depth > 4 || *ptr >= end) return false;
+    form = ReadULEB128(ptr, end);
+  }
   switch (form) {
     case 0x01: /* DW_FORM_addr */
-      if (*ptr + address_size > end) return false;
+      if (address_size > static_cast<size_t>(end - *ptr)) return false;
       *ptr += address_size;
       return true;
     case 0x03: /* DW_FORM_block2 */ {
-      if (*ptr + 2 > end) return false;
+      if (static_cast<size_t>(end - *ptr) < 2) return false;
       uint16_t len = ReadUnaligned<uint16_t>(*ptr);
       *ptr += 2;
-      if (*ptr + len > end) return false;
+      if (len > static_cast<size_t>(end - *ptr)) return false;
       *ptr += len;
       return true;
     }
     case 0x04: /* DW_FORM_block4 */ {
-      if (*ptr + 4 > end) return false;
+      if (static_cast<size_t>(end - *ptr) < 4) return false;
       uint32_t len = ReadUnaligned<uint32_t>(*ptr);
       *ptr += 4;
-      if (*ptr + len > end) return false;
+      if (len > static_cast<size_t>(end - *ptr)) return false;
       *ptr += len;
       return true;
     }
     case 0x05: /* DW_FORM_data2 */
     case 0x12: /* DW_FORM_ref2 */
     case 0x26: /* DW_FORM_strx2 */
-      if (*ptr + 2 > end) return false;
+      if (static_cast<size_t>(end - *ptr) < 2) return false;
       *ptr += 2;
       return true;
     case 0x06: /* DW_FORM_data4 */
@@ -127,14 +132,14 @@ inline bool SkipAttribute(uint64_t form,
     case 0x1f: /* DW_FORM_line_strp */
     case 0x28: /* DW_FORM_strx4 */
     case 0x2c: /* DW_FORM_addrx4 */
-      if (*ptr + 4 > end) return false;
+      if (static_cast<size_t>(end - *ptr) < 4) return false;
       *ptr += 4;
       return true;
     case 0x07: /* DW_FORM_data8 */
     case 0x14: /* DW_FORM_ref8 */
     case 0x20: /* DW_FORM_ref_sig8 */
     case 0x24: /* DW_FORM_ref_sup8 */
-      if (*ptr + 8 > end) return false;
+      if (static_cast<size_t>(end - *ptr) < 8) return false;
       *ptr += 8;
       return true;
     case 0x08: /* DW_FORM_string */
@@ -146,7 +151,7 @@ inline bool SkipAttribute(uint64_t form,
     case 0x09: /* DW_FORM_block */
     case 0x18: /* DW_FORM_exprloc */ {
       uint64_t len = ReadULEB128(ptr, end);
-      if (*ptr + len > end) return false;
+      if (len > static_cast<size_t>(end - *ptr)) return false;
       *ptr += len;
       return true;
     }
@@ -154,7 +159,7 @@ inline bool SkipAttribute(uint64_t form,
       if (*ptr >= end) return false;
       uint8_t len = **ptr;
       (*ptr)++;
-      if (*ptr + len > end) return false;
+      if (len > static_cast<size_t>(end - *ptr)) return false;
       *ptr += len;
       return true;
     }
@@ -168,7 +173,7 @@ inline bool SkipAttribute(uint64_t form,
       return true;
     case 0x27: /* DW_FORM_strx3 */
     case 0x2b: /* DW_FORM_addrx3 */
-      if (*ptr + 3 > end) return false;
+      if (static_cast<size_t>(end - *ptr) < 3) return false;
       *ptr += 3;
       return true;
     case 0x0d: /* DW_FORM_sdata */
@@ -182,15 +187,11 @@ inline bool SkipAttribute(uint64_t form,
     case 0x23: /* DW_FORM_rnglistx */
       ReadULEB128(ptr, end);
       return true;
-    case 0x16: /* DW_FORM_indirect */ {
-      uint64_t indirect_form = ReadULEB128(ptr, end);
-      return SkipAttribute(indirect_form, ptr, end, address_size);
-    }
     case 0x19: /* DW_FORM_flag_present */
     case 0x21: /* DW_FORM_implicit_const */
       return true;
     case 0x1e: /* DW_FORM_data16 */
-      if (*ptr + 16 > end) return false;
+      if (static_cast<size_t>(end - *ptr) < 16) return false;
       *ptr += 16;
       return true;
     default:
@@ -308,11 +309,11 @@ std::unique_ptr<ReferenceWriter> DisassemblerDwarf::MakeWriteRefs(
 void DisassemblerDwarf::ParseDebugLine(ConstBufferView section) {
   const uint8_t* sec_begin = section.begin();
   size_t off = 0;
-  while (off + 10 <= section.size()) {
+  while (section.size() - off >= 10) {
     uint32_t unit_len = ReadUnaligned<uint32_t>(sec_begin + off);
     if (unit_len == 0 || unit_len == 0xFFFFFFFF) break;
+    if (unit_len > section.size() - off - 4) break;
     size_t cu_end_off = off + 4 + unit_len;
-    if (cu_end_off > section.size()) break;
 
     const uint8_t* cu_ptr = sec_begin + off;
     const uint8_t* cu_end = sec_begin + cu_end_off;
@@ -322,49 +323,54 @@ void DisassemblerDwarf::ParseDebugLine(ConstBufferView section) {
     uint8_t opcode_base = 0;
     const uint8_t* std_op_lens = nullptr;
     const uint8_t* cur = nullptr;
+    size_t hdr_prefix_len = 0;
 
     if (version >= 5) {
-      if (off + 18 > cu_end_off) break;
+      if (cu_end_off - off < 18) break;
       hdr_len = ReadUnaligned<uint32_t>(cu_ptr + 8);
       opcode_base = cu_ptr[17];
       std_op_lens = cu_ptr + 18;
-      cur = cu_ptr + 12 + hdr_len;
-    } else if (version == 4 && off + 16 <= cu_end_off &&
+      hdr_prefix_len = 12;
+    } else if (version == 4 && cu_end_off - off >= 16 &&
                static_cast<int8_t>(cu_ptr[12]) >= 0) {
       hdr_len = ReadUnaligned<uint32_t>(cu_ptr + 6);
       opcode_base = cu_ptr[15];
       std_op_lens = cu_ptr + 16;
-      cur = cu_ptr + 10 + hdr_len;
+      hdr_prefix_len = 10;
     } else {
-      if (off + 15 > cu_end_off) break;
+      if (cu_end_off - off < 15) break;
       hdr_len = ReadUnaligned<uint32_t>(cu_ptr + 6);
       opcode_base = cu_ptr[14];
       std_op_lens = cu_ptr + 15;
-      cur = cu_ptr + 10 + hdr_len;
+      hdr_prefix_len = 10;
     }
-    if (opcode_base == 0 || std_op_lens + (opcode_base - 1) > cu_end ||
-        cur > cu_end || cur < cu_ptr) {
+    if (opcode_base == 0 ||
+        static_cast<size_t>(opcode_base - 1) >
+            static_cast<size_t>(cu_end - std_op_lens) ||
+        hdr_len > static_cast<size_t>(cu_end - cu_ptr) - hdr_prefix_len) {
       off = cu_end_off;
       continue;
     }
+    cur = cu_ptr + hdr_prefix_len + hdr_len;
 
     while (cur < cu_end) {
       uint8_t op = *cur++;
       if (op == 0) {  // Extended opcode
         uint64_t ext_len = ReadULEB128(&cur, cu_end);
-        const uint8_t* ext_end = cur + ext_len;
-        if (ext_end > cu_end || ext_end < cur) {
+        if (ext_len > static_cast<size_t>(cu_end - cur)) {
           break;
         }
+        const uint8_t* ext_end = cur + ext_len;
         if (cur < ext_end) {
           uint8_t ext_op = *cur++;
           if (ext_op == dwarf::DW_LNE_set_address) {
-            if (cur + 8 <= ext_end) {
+            constexpr size_t width = 8;
+            if (width <= static_cast<size_t>(ext_end - cur)) {
               offset_t loc = static_cast<offset_t>(cur - image_.begin());
-              if (loc + 8 <= image_.size()) {
+              if (static_cast<uint64_t>(loc) + width <= image_.size()) {
                 refs_8_.push_back(loc);
               }
-              cur += 8;
+              cur += width;
             }
           }
         }
@@ -379,6 +385,7 @@ void DisassemblerDwarf::ParseDebugLine(ConstBufferView section) {
                    op == dwarf::DW_LNS_set_isa) {
           ReadULEB128(&cur, cu_end);
         } else if (op == dwarf::DW_LNS_fixed_advance_pc) {
+          if (static_cast<size_t>(cu_end - cur) < 2) break;
           cur += 2;
         } else {
           uint8_t arg_count = (op > 0 && op - 1 < opcode_base - 1)
@@ -446,11 +453,11 @@ void DisassemblerDwarf::ParseDebugInfo(ConstBufferView info_section,
   const uint8_t* i_begin = info_section.begin();
   size_t info_off = 0;
 
-  while (info_off + 11 <= info_section.size()) {
+  while (info_section.size() - info_off >= 11) {
     uint32_t unit_len = ReadUnaligned<uint32_t>(i_begin + info_off);
     if (unit_len == 0 || unit_len == 0xFFFFFFFF) break;
+    if (unit_len > info_section.size() - info_off - 4) break;
     size_t cu_end_off = info_off + 4 + unit_len;
-    if (cu_end_off > info_section.size()) break;
 
     const uint8_t* cu_ptr = i_begin + info_off;
     const uint8_t* cu_end = i_begin + cu_end_off;
@@ -461,14 +468,22 @@ void DisassemblerDwarf::ParseDebugInfo(ConstBufferView info_section,
     const uint8_t* cur = nullptr;
 
     if (version >= 5) {
-      if (info_off + 12 > cu_end_off) break;
+      if (cu_end_off - info_off < 12) break;
       uint8_t unit_type = cu_ptr[6];
       addr_size = cu_ptr[7];
       abbrev_tbl_off = ReadUnaligned<uint32_t>(cu_ptr + 8);
       cur = cu_ptr + 12;
       if (unit_type == 0x04 || unit_type == 0x05) {
+        if (static_cast<size_t>(cu_end - cur) < 8) {
+          info_off = cu_end_off;
+          continue;
+        }
         cur += 8;
       } else if (unit_type == 0x02 || unit_type == 0x06) {
+        if (static_cast<size_t>(cu_end - cur) < 12) {
+          info_off = cu_end_off;
+          continue;
+        }
         cur += 12;
       }
     } else {
@@ -477,6 +492,7 @@ void DisassemblerDwarf::ParseDebugInfo(ConstBufferView info_section,
       cur = cu_ptr + 11;
     }
     if (addr_size == 0) addr_size = 8;
+    if (addr_size != 4 && addr_size != 8) break;
     if (cur > cu_end) {
       info_off = cu_end_off;
       continue;
@@ -485,7 +501,8 @@ void DisassemblerDwarf::ParseDebugInfo(ConstBufferView info_section,
     auto tbl_it = abbrev_tables.find(abbrev_tbl_off);
     if (tbl_it != abbrev_tables.end()) {
       const auto& tbl = tbl_it->second;
-      while (cur < cu_end) {
+      bool ok = true;
+      while (cur < cu_end && ok) {
         uint64_t code = ReadULEB128(&cur, cu_end);
         if (code == 0) {
           continue;
@@ -498,26 +515,31 @@ void DisassemblerDwarf::ParseDebugInfo(ConstBufferView info_section,
         for (const auto& attr : entry.attrs) {
           uint64_t aform = attr.second;
           if (aform == dwarf::DW_FORM_addr) {
-            if (cur + addr_size <= cu_end) {
-              offset_t loc = static_cast<offset_t>(cur - image_.begin());
-              if (loc + addr_size <= image_.size()) {
-                if (addr_size == 8) {
-                  refs_8_.push_back(loc);
-                } else if (addr_size == 4) {
-                  refs_4_.push_back(loc);
-                }
-              }
-              cur += addr_size;
+            if (addr_size > static_cast<size_t>(cu_end - cur)) {
+              ok = false;
+              break;
             }
+            offset_t loc = static_cast<offset_t>(cur - image_.begin());
+            if (static_cast<uint64_t>(loc) + addr_size <= image_.size()) {
+              if (addr_size == 8) {
+                refs_8_.push_back(loc);
+              } else if (addr_size == 4) {
+                refs_4_.push_back(loc);
+              }
+            }
+            cur += addr_size;
           } else if (aform == dwarf::DW_FORM_exprloc ||
                      aform == dwarf::DW_FORM_block) {
             uint64_t len = ReadULEB128(&cur, cu_end);
-            if (cur + len > cu_end) break;
+            if (len > static_cast<size_t>(cu_end - cur)) {
+              ok = false;
+              break;
+            }
             if ((aform == dwarf::DW_FORM_exprloc ||
                  attr.first == 0x02 /* DW_AT_location */) &&
                 len >= static_cast<uint64_t>(1 + addr_size) && cur[0] == 0x03) {
               offset_t loc = static_cast<offset_t>((cur + 1) - image_.begin());
-              if (loc + addr_size <= image_.size()) {
+              if (static_cast<uint64_t>(loc) + addr_size <= image_.size()) {
                 if (addr_size == 8) {
                   refs_8_.push_back(loc);
                 } else if (addr_size == 4) {
@@ -527,13 +549,19 @@ void DisassemblerDwarf::ParseDebugInfo(ConstBufferView info_section,
             }
             cur += len;
           } else if (aform == dwarf::DW_FORM_block1) {
-            if (cur >= cu_end) break;
+            if (cur >= cu_end) {
+              ok = false;
+              break;
+            }
             uint8_t len = *cur++;
-            if (cur + len > cu_end) break;
+            if (len > static_cast<size_t>(cu_end - cur)) {
+              ok = false;
+              break;
+            }
             if (attr.first == 0x02 /* DW_AT_location */ &&
-                len >= static_cast<uint8_t>(1 + addr_size) && cur[0] == 0x03) {
+                len >= 1 + static_cast<uint32_t>(addr_size) && cur[0] == 0x03) {
               offset_t loc = static_cast<offset_t>((cur + 1) - image_.begin());
-              if (loc + addr_size <= image_.size()) {
+              if (static_cast<uint64_t>(loc) + addr_size <= image_.size()) {
                 if (addr_size == 8) {
                   refs_8_.push_back(loc);
                 } else if (addr_size == 4) {
@@ -545,14 +573,18 @@ void DisassemblerDwarf::ParseDebugInfo(ConstBufferView info_section,
           } else if (aform == 0x0e /* DW_FORM_strp */ ||
                      aform == 0x17 /* DW_FORM_sec_offset */ ||
                      aform == 0x1f /* DW_FORM_line_strp */) {
-            if (cur + 4 > cu_end) break;
+            if (static_cast<size_t>(cu_end - cur) < 4) {
+              ok = false;
+              break;
+            }
             offset_t loc = static_cast<offset_t>(cur - image_.begin());
-            if (loc + 4 <= image_.size()) {
+            if (static_cast<uint64_t>(loc) + 4 <= image_.size()) {
               refs_4_.push_back(loc);
             }
             cur += 4;
           } else {
             if (!SkipAttribute(aform, &cur, cu_end, addr_size)) {
+              ok = false;
               break;
             }
           }
@@ -567,7 +599,7 @@ void DisassemblerDwarf::ParseDebugInfo(ConstBufferView info_section,
 void DisassemblerDwarf::ParseDebugRanges(ConstBufferView section) {
   const uint8_t* ptr = section.begin();
   const uint8_t* end = section.end();
-  while (ptr + 16 <= end) {
+  while (static_cast<size_t>(end - ptr) >= 16) {
     uint64_t start = ReadUnaligned<uint64_t>(ptr);
     uint64_t finish = ReadUnaligned<uint64_t>(ptr + 8);
     if (start == 0 && finish == 0) {
@@ -576,14 +608,14 @@ void DisassemblerDwarf::ParseDebugRanges(ConstBufferView section) {
     }
     if (start == 0xFFFFFFFFFFFFFFFFULL) {
       offset_t loc = static_cast<offset_t>((ptr + 8) - image_.begin());
-      if (loc + 8 <= image_.size()) {
+      if (static_cast<uint64_t>(loc) + 8 <= image_.size()) {
         refs_8_.push_back(loc);
       }
     } else {
       offset_t loc1 = static_cast<offset_t>(ptr - image_.begin());
       offset_t loc2 = static_cast<offset_t>((ptr + 8) - image_.begin());
-      if (loc1 + 8 <= image_.size()) refs_8_.push_back(loc1);
-      if (loc2 + 8 <= image_.size()) refs_8_.push_back(loc2);
+      if (static_cast<uint64_t>(loc1) + 8 <= image_.size()) refs_8_.push_back(loc1);
+      if (static_cast<uint64_t>(loc2) + 8 <= image_.size()) refs_8_.push_back(loc2);
     }
     ptr += 16;
   }
@@ -592,7 +624,7 @@ void DisassemblerDwarf::ParseDebugRanges(ConstBufferView section) {
 void DisassemblerDwarf::ParseDebugLoc(ConstBufferView section) {
   const uint8_t* ptr = section.begin();
   const uint8_t* end = section.end();
-  while (ptr + 16 <= end) {
+  while (static_cast<size_t>(end - ptr) >= 16) {
     uint64_t start = ReadUnaligned<uint64_t>(ptr);
     uint64_t finish = ReadUnaligned<uint64_t>(ptr + 8);
     if (start == 0 && finish == 0) {
@@ -602,24 +634,24 @@ void DisassemblerDwarf::ParseDebugLoc(ConstBufferView section) {
     if (start == 0xFFFFFFFFFFFFFFFFULL) {
       if (finish != 0) {
         offset_t loc = static_cast<offset_t>((ptr + 8) - image_.begin());
-        if (loc + 8 <= image_.size()) {
+        if (static_cast<uint64_t>(loc) + 8 <= image_.size()) {
           refs_8_.push_back(loc);
         }
       }
       ptr += 16;
       continue;
     }
-    if (ptr + 18 > end) break;
+    if (static_cast<size_t>(end - ptr) < 18) break;
     offset_t loc1 = static_cast<offset_t>(ptr - image_.begin());
     offset_t loc2 = static_cast<offset_t>((ptr + 8) - image_.begin());
-    if (loc1 + 8 <= image_.size()) refs_8_.push_back(loc1);
-    if (loc2 + 8 <= image_.size()) refs_8_.push_back(loc2);
+    if (static_cast<uint64_t>(loc1) + 8 <= image_.size()) refs_8_.push_back(loc1);
+    if (static_cast<uint64_t>(loc2) + 8 <= image_.size()) refs_8_.push_back(loc2);
     uint16_t expr_len = ReadUnaligned<uint16_t>(ptr + 16);
     const uint8_t* expr = ptr + 18;
-    if (expr + expr_len > end) break;
+    if (expr_len > static_cast<size_t>(end - expr)) break;
     if (expr_len >= 9 && expr[0] == 0x03 /* DW_OP_addr */) {
       offset_t expr_loc = static_cast<offset_t>((expr + 1) - image_.begin());
-      if (expr_loc + 8 <= image_.size()) {
+      if (static_cast<uint64_t>(expr_loc) + 8 <= image_.size()) {
         refs_8_.push_back(expr_loc);
       }
     }
@@ -630,20 +662,22 @@ void DisassemblerDwarf::ParseDebugLoc(ConstBufferView section) {
 void DisassemblerDwarf::ParseDebugAranges(ConstBufferView section) {
   const uint8_t* ptr = section.begin();
   const uint8_t* end = section.end();
-  while (ptr + 12 <= end) {
+  while (static_cast<size_t>(end - ptr) >= 12) {
     uint32_t unit_len = ReadUnaligned<uint32_t>(ptr);
     if (unit_len == 0 || unit_len == 0xFFFFFFFF) break;
+    if (unit_len > static_cast<size_t>(end - ptr) - 4) break;
     const uint8_t* set_end = ptr + 4 + unit_len;
-    if (set_end > end) break;
 
     uint8_t addr_size = ptr[10];
     if (addr_size != 4 && addr_size != 8) addr_size = 8;
     size_t header_len = 12;
     size_t pad = (2 * addr_size) - (header_len % (2 * addr_size));
     if (pad != 2 * addr_size) header_len += pad;
+    if (header_len > static_cast<size_t>(set_end - ptr)) break;
 
     const uint8_t* tuple_ptr = ptr + header_len;
-    while (tuple_ptr + 2 * addr_size <= set_end) {
+    while (static_cast<size_t>(set_end - tuple_ptr) >=
+           2 * static_cast<size_t>(addr_size)) {
       uint64_t addr = (addr_size == 8)
                           ? ReadUnaligned<uint64_t>(tuple_ptr)
                           : ReadUnaligned<uint32_t>(tuple_ptr);
@@ -654,7 +688,7 @@ void DisassemblerDwarf::ParseDebugAranges(ConstBufferView section) {
         break;
       }
       offset_t loc_addr = static_cast<offset_t>(tuple_ptr - image_.begin());
-      if (loc_addr + addr_size <= image_.size()) {
+      if (static_cast<uint64_t>(loc_addr) + addr_size <= image_.size()) {
         if (addr_size == 8) {
           refs_8_.push_back(loc_addr);
         } else {
@@ -732,7 +766,8 @@ bool DisassemblerDwarf::Parse(ConstBufferView image) {
               is_be ? macho::ReadBe32(reinterpret_cast<const uint8_t*>(&sect.offset))
                     : sect.offset;
 
-          if (s_off + s_size <= image_.size() && s_size > 0) {
+          if (s_size > 0 && s_off <= image_.size() &&
+              s_size <= image_.size() - s_off) {
             ConstBufferView s_view =
                 image_[{static_cast<size_t>(s_off), static_cast<size_t>(s_size)}];
             if (std::strncmp(sect.sectname, "__debug_line", 12) == 0) {
