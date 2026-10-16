@@ -892,7 +892,9 @@ class BuildMetadataFlatBuffer {
     bool hex = false,
   }) {
     if (value != null) {
-      infoBlock[key] = hex ? '0x${value.toRadixString(16)}' : '$value';
+      infoBlock[key] = hex
+          ? '0x${BigInt.from(value).toUnsigned(64).toRadixString(16)}'
+          : '$value';
     }
   }
 

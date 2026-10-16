@@ -942,7 +942,7 @@ void main() {
         bd.setInt32(textOff + 1, 0x1B, Endian.little);
 
         // Populate deterministic .rela.dyn entries with full 64-bit entropy so FastCDC Gear hash cuts every ~32-64 KB
-        int rng = 0x13579BDF;
+        int rng = 0x2;
         int nextWord() {
           rng ^= (rng << 13) & 0xFFFFFFFF;
           rng ^= (rng >> 17) & 0xFFFFFFFF;

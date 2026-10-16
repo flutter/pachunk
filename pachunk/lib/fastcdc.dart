@@ -59,22 +59,26 @@ class FastCDC {
   static const int msfPageSize4k = 4096;
 
   /// Canonical 64-bit SplitMix64 seed used to generate [gearTable].
+  static const int defaultGearSeed = 0x853c_49e6_748f_ea9b;
+  static const int defaultShift = 16;
   static const String kGearSeedHex = '0x853c49e6748fea9b';
 
-  /// Canonical 256-element 64-bit Gear table with uniform bit entropy.
-  static final Uint64List gearTable = () {
+  /// Builds a 256-element 64-bit Gear table from [seed] using unsigned SplitMix64.
+  static Uint64List buildGearTable([int seed = defaultGearSeed]) {
     final table = Uint64List(256);
-    int state = 0x853c_49e6_748f_ea9b;
+    int state = seed;
     for (int i = 0; i < 256; i++) {
       state = (state + 0x9e37_79b9_7f4a_7c15) & 0xFFFFFFFFFFFFFFFF;
       int z = state;
-      z = ((z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9) & 0xFFFFFFFFFFFFFFFF;
-      z = ((z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb) & 0xFFFFFFFFFFFFFFFF;
-      z = (z ^ (z >> 31)) & 0xFFFFFFFFFFFFFFFF;
-      table[i] = z;
+      z = (z ^ (z >>> 30)) * 0xbf58_476d_1ce4_e5b9;
+      z = (z ^ (z >>> 27)) * 0x94d0_49bb_1331_11eb;
+      table[i] = z ^ (z >>> 31);
     }
     return table;
-  }();
+  }
+
+  /// Canonical 256-element 64-bit Gear table with uniform bit entropy.
+  static final Uint64List gearTable = buildGearTable(defaultGearSeed);
 
   @pragma('vm:prefer-inline')
   static int _findCutOffset(
@@ -86,20 +90,21 @@ class FastCDC {
     int end,
     int maskS,
     int maskL,
+    int shift,
   ) {
     int fp = 0;
     int i = start + minSize - 1;
     // Small phase: [start + minSize - 1, mid] with stricter maskS on entropy-mixed bits
     for (; i <= mid; i++) {
       fp = ((fp << 1) + table[data[i]]) & 0xFFFFFFFFFFFFFFFF;
-      if (((fp >> 16) & maskS) == 0) {
+      if (((fp >>> shift) & maskS) == 0) {
         return i;
       }
     }
     // Large phase: (mid, end) with looser maskL on entropy-mixed bits
     for (; i < end; i++) {
       fp = ((fp << 1) + table[data[i]]) & 0xFFFFFFFFFFFFFFFF;
-      if (((fp >> 16) & maskL) == 0) {
+      if (((fp >>> shift) & maskL) == 0) {
         return i;
       }
     }
@@ -115,6 +120,9 @@ class FastCDC {
     int maxSize = defaultMaxSize,
     int maskS = defaultMaskS,
     int maskL = defaultMaskL,
+    int gearSeed = defaultGearSeed,
+    int shift = defaultShift,
+    Uint64List? gearTable,
   }) {
     final int resolvedAvg =
         avgSize ??
@@ -127,11 +135,25 @@ class FastCDC {
         '(must satisfy 1 <= minSize <= avgSize <= maxSize)',
       );
     }
+    if (shift < 0 || shift >= 64) {
+      throw ArgumentError.value(shift, 'shift', 'must be in 0..63');
+    }
+    if (gearTable != null && gearTable.length < 256) {
+      throw ArgumentError.value(
+        gearTable.length,
+        'gearTable',
+        'must have 256 entries',
+      );
+    }
     final List<ChunkBoundary> offsets = [];
     final int length = data.length;
     if (length == 0) return offsets;
 
-    final table = gearTable;
+    final table =
+        gearTable ??
+        (gearSeed == defaultGearSeed
+            ? FastCDC.gearTable
+            : buildGearTable(gearSeed));
     int start = 0;
     while (start < length) {
       if (start + minSize >= length) {
@@ -149,6 +171,7 @@ class FastCDC {
         end,
         maskS,
         maskL,
+        shift,
       );
       offsets.add((start, cut));
       start = cut + 1;
@@ -222,8 +245,10 @@ class FastCDC {
     int maxSize = defaultMaxSize,
     int maskS = defaultMaskS,
     int maskL = defaultMaskL,
+    int gearSeed = defaultGearSeed,
+    int shift = defaultShift,
+    Uint64List? gearTable,
   }) {
-    if (data.isEmpty) return [];
     final boundaries = computeBoundaries(
       data,
       minSize: minSize,
@@ -231,7 +256,11 @@ class FastCDC {
       maxSize: maxSize,
       maskS: maskS,
       maskL: maskL,
+      gearSeed: gearSeed,
+      shift: shift,
+      gearTable: gearTable,
     );
+    if (boundaries.isEmpty) return [];
     return _hashBoundariesSync(data, boundaries);
   }
 
@@ -244,6 +273,9 @@ class FastCDC {
     int maxSize = defaultMaxSize,
     int maskS = defaultMaskS,
     int maskL = defaultMaskL,
+    int gearSeed = defaultGearSeed,
+    int shift = defaultShift,
+    Uint64List? gearTable,
   }) async {
     final file = File(filePath);
     if (!file.existsSync()) return [];
@@ -257,6 +289,9 @@ class FastCDC {
       maxSize: maxSize,
       maskS: maskS,
       maskL: maskL,
+      gearSeed: gearSeed,
+      shift: shift,
+      gearTable: gearTable,
     );
     return _hashBoundariesParallel(bytes, boundaries, cores: cores);
   }

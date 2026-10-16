@@ -427,12 +427,18 @@ class ManifestDiffer {
     File srcFile,
     File tgtFile, {
     bool evaluateZucchini = true,
+    FastCdcConfig fastCdcConfig = const FastCdcConfig(),
   }) async {
     final route = TriPathDispatcher.classifyRoutingType(tgtFile.path);
     if (route == 'archive' ||
         (ArchiveUtil.isArchive(srcFile.path) &&
             ArchiveUtil.isArchive(tgtFile.path))) {
-      await diffArchives(srcFile, tgtFile, evaluateZucchini: evaluateZucchini);
+      await diffArchives(
+        srcFile,
+        tgtFile,
+        evaluateZucchini: evaluateZucchini,
+        fastCdcConfig: fastCdcConfig,
+      );
       return;
     }
 
@@ -451,14 +457,22 @@ class ManifestDiffer {
     );
 
     if (evaluateZucchini && route == 'normalized_cdc') {
-      final norm = _tryNormalizedCdcDiff(srcBytes, tgtBytes);
+      final norm = _tryNormalizedCdcDiff(
+        srcBytes,
+        tgtBytes,
+        fastCdcConfig: fastCdcConfig,
+      );
       if (norm != null) {
         _printNormalizedSingleFileReport(norm, tgtBytes.length);
         return;
       }
     }
 
-    final cdc = _computeCdcDiff(srcBytes, tgtBytes);
+    final cdc = _computeCdcDiff(
+      srcBytes,
+      tgtBytes,
+      fastCdcConfig: fastCdcConfig,
+    );
     _printCdcSingleFileReport(cdc, tgtBytes.length);
   }
 
@@ -542,6 +556,7 @@ class ManifestDiffer {
     File srcFile,
     File tgtFile, {
     bool evaluateZucchini = true,
+    FastCdcConfig fastCdcConfig = const FastCdcConfig(),
   }) async {
     final srcBytes = srcFile.readAsBytesSync();
     final tgtBytes = tgtFile.readAsBytesSync();
@@ -568,6 +583,7 @@ class ManifestDiffer {
         tgtEntry: tgtEntry,
         srcData: srcEntryMap[tgtEntry.name],
         evaluateZucchini: evaluateZucchini,
+        fastCdcConfig: fastCdcConfig,
         accum: accum,
       );
     }
@@ -579,6 +595,7 @@ class ManifestDiffer {
     required ArchiveEntry tgtEntry,
     required Uint8List? srcData,
     required bool evaluateZucchini,
+    required FastCdcConfig fastCdcConfig,
     required _ArchiveDiffAccumulator accum,
   }) {
     final name = tgtEntry.name;
@@ -608,7 +625,11 @@ class ManifestDiffer {
     accum.modifiedMembers++;
     final memberRoute = TriPathDispatcher.classifyRoutingType(name);
     if (evaluateZucchini && memberRoute == 'normalized_cdc') {
-      final norm = _tryNormalizedCdcDiff(srcData, tgtData);
+      final norm = _tryNormalizedCdcDiff(
+        srcData,
+        tgtData,
+        fastCdcConfig: fastCdcConfig,
+      );
       if (norm != null) {
         accum.estimatedWire += norm.totalWireBytes;
         accum.totalReusedBytes += norm.totalReusedBytes;
@@ -617,7 +638,7 @@ class ManifestDiffer {
       }
     }
 
-    final cdc = _computeCdcDiff(srcData, tgtData);
+    final cdc = _computeCdcDiff(srcData, tgtData, fastCdcConfig: fastCdcConfig);
     accum.totalReusedBytes += cdc.reusedBytes;
     accum.estimatedWire += cdc.wireBytes;
     print('   • [~] $name (${_formatMb(tgtData.length)} MB) [CDC]:');
@@ -675,6 +696,7 @@ class ManifestDiffer {
     Directory srcDir,
     Directory tgtDir, {
     PathFilter? filter,
+    FastCdcConfig fastCdcConfig = const FastCdcConfig(),
   }) async {
     print('=' * 80);
     print('                 FASTCDC RECURSIVE DIRECTORY DIFF REPORT');
@@ -711,7 +733,12 @@ class ManifestDiffer {
       }
 
       modifiedFiles++;
-      final cdc = _computeCdcDiff(srcBytes, tgtBytes, computeWire: false);
+      final cdc = _computeCdcDiff(
+        srcBytes,
+        tgtBytes,
+        computeWire: false,
+        fastCdcConfig: fastCdcConfig,
+      );
       totalReusedBytes += cdc.reusedBytes;
     }
 
@@ -755,8 +782,9 @@ class ManifestDiffer {
   /// Shared Normalized-CDC simulation (`ZucchiniRunner.splitBytes` + FastCDC + Zstd wire size).
   static _NormalizedDiffStats? _tryNormalizedCdcDiff(
     Uint8List srcBytes,
-    Uint8List tgtBytes,
-  ) {
+    Uint8List tgtBytes, {
+    FastCdcConfig fastCdcConfig = const FastCdcConfig(),
+  }) {
     if (!TriPathDispatcher.hasExecutableMagic(tgtBytes)) return null;
     try {
       final srcSplit = ZucchiniRunner.splitBytes(srcBytes);
@@ -774,8 +802,12 @@ class ManifestDiffer {
         return null;
       }
       return _NormalizedDiffStats(
-        skeleton: _computeCdcDiff(srcSkel, tgtSkel),
-        refs: _computeCdcDiff(srcRefs, tgtRefs),
+        skeleton: _computeCdcDiff(
+          srcSkel,
+          tgtSkel,
+          fastCdcConfig: fastCdcConfig,
+        ),
+        refs: _computeCdcDiff(srcRefs, tgtRefs, fastCdcConfig: fastCdcConfig),
       );
     } catch (_) {
       return null;
@@ -787,9 +819,30 @@ class ManifestDiffer {
     Uint8List srcBytes,
     Uint8List tgtBytes, {
     bool computeWire = true,
+    FastCdcConfig fastCdcConfig = const FastCdcConfig(),
   }) {
-    final srcBoundaries = FastCDC.computeBoundaries(srcBytes);
-    final tgtBoundaries = FastCDC.computeBoundaries(tgtBytes);
+    final srcBoundaries = FastCDC.computeBoundaries(
+      srcBytes,
+      minSize: fastCdcConfig.minSize,
+      avgSize: fastCdcConfig.avgSize,
+      maxSize: fastCdcConfig.maxSize,
+      maskS: fastCdcConfig.maskS,
+      maskL: fastCdcConfig.maskL,
+      gearSeed: fastCdcConfig.gearSeed,
+      shift: fastCdcConfig.shift,
+      gearTable: fastCdcConfig.gearTable,
+    );
+    final tgtBoundaries = FastCDC.computeBoundaries(
+      tgtBytes,
+      minSize: fastCdcConfig.minSize,
+      avgSize: fastCdcConfig.avgSize,
+      maxSize: fastCdcConfig.maxSize,
+      maskS: fastCdcConfig.maskS,
+      maskL: fastCdcConfig.maskL,
+      gearSeed: fastCdcConfig.gearSeed,
+      shift: fastCdcConfig.shift,
+      gearTable: fastCdcConfig.gearTable,
+    );
 
     final srcChunks = <String>{
       for (final b in srcBoundaries)

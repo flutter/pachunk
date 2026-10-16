@@ -154,6 +154,7 @@ abstract final class ManifestPipelineCore {
     required bool recordTrace,
     required int zstdLevel,
     required String profileId,
+    FastCdcConfig fastCdcConfig = const FastCdcConfig(),
   }) {
     final jobs = <FileIngestJob>[];
     final directResults = <int, FileIngestResult>{};
@@ -220,6 +221,7 @@ abstract final class ManifestPipelineCore {
             hostOs: tag.hostOs,
             hostArch: tag.hostArch,
             profileId: profileId,
+            fastCdcConfig: fastCdcConfig,
           ),
         );
       }

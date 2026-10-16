@@ -168,6 +168,7 @@ class FileIngestJob {
   final String? hostOs;
   final String? hostArch;
   final String profileId;
+  final FastCdcConfig fastCdcConfig;
 
   FileIngestJob({
     required this.fileIndex,
@@ -184,6 +185,7 @@ class FileIngestJob {
     this.hostOs,
     this.hostArch,
     this.profileId = 'flutter',
+    this.fastCdcConfig = const FastCdcConfig(),
   });
 
   /// Creates a file ingestion job from an in-memory [OffHeapBuffer].
@@ -199,6 +201,7 @@ class FileIngestJob {
     String? hostOs,
     String? hostArch,
     String profileId = 'flutter',
+    FastCdcConfig fastCdcConfig = const FastCdcConfig(),
   }) {
     return FileIngestJob(
       fileIndex: fileIndex,
@@ -215,6 +218,7 @@ class FileIngestJob {
       hostOs: hostOs,
       hostArch: hostArch,
       profileId: profileId,
+      fastCdcConfig: fastCdcConfig,
     );
   }
 }
@@ -264,6 +268,7 @@ typedef _ArchiveMemberIngestTask = ({
   String? hostOs,
   String? hostArch,
   String profileId,
+  FastCdcConfig fastCdcConfig,
 });
 
 typedef _ArchiveMemberIngestResultMsg = ({
@@ -284,6 +289,7 @@ typedef _BinarySectionIngestTask = ({
   String path,
   Uint8List data,
   List<(int, int)>? boundaries,
+  FastCdcConfig fastCdcConfig,
 });
 
 typedef _BinarySectionIngestResultMsg = ({
@@ -557,10 +563,24 @@ extension IngestWorkerPool on WorkerPool {
     return chunks;
   }
 
-  static List<(int, int)> _computeCdcBoundaries(String path, Uint8List bytes) {
+  static List<(int, int)> _computeCdcBoundaries(
+    String path,
+    Uint8List bytes, [
+    FastCdcConfig cdc = const FastCdcConfig(),
+  ]) {
     return path.toLowerCase().endsWith('.pdb')
-        ? FastCDC.computeMsfPageBoundaries(bytes)
-        : FastCDC.computeBoundaries(bytes);
+        ? FastCDC.computeMsfPageBoundaries(bytes, pageSize: cdc.pdbPageSize)
+        : FastCDC.computeBoundaries(
+            bytes,
+            minSize: cdc.minSize,
+            avgSize: cdc.avgSize,
+            maxSize: cdc.maxSize,
+            maskS: cdc.maskS,
+            maskL: cdc.maskL,
+            gearSeed: cdc.gearSeed,
+            shift: cdc.shift,
+            gearTable: cdc.gearTable,
+          );
   }
 
   static ArtifactClassification _classifyJobTag({
@@ -617,6 +637,7 @@ extension IngestWorkerPool on WorkerPool {
     required String cdnBaseUrl,
     required String version,
     required int zstdLevel,
+    FastCdcConfig fastCdcConfig = const FastCdcConfig(),
   }) {
     final zLevel = rawRefsBytes.length > 50 * 1024 * 1024 ? 9 : zstdLevel;
     final compressedRefs = TriPathDispatcher.compressZstd(
@@ -630,7 +651,17 @@ extension IngestWorkerPool on WorkerPool {
     final refsChunks = rawRefsBytes.length > kRefsCdcThresholdBytes
         ? _sliceChunksFromBoundaries(
             rawRefsBytes,
-            FastCDC.computeBoundaries(rawRefsBytes),
+            FastCDC.computeBoundaries(
+              rawRefsBytes,
+              minSize: fastCdcConfig.minSize,
+              avgSize: fastCdcConfig.avgSize,
+              maxSize: fastCdcConfig.maxSize,
+              maskS: fastCdcConfig.maskS,
+              maskL: fastCdcConfig.maskL,
+              gearSeed: fastCdcConfig.gearSeed,
+              shift: fastCdcConfig.shift,
+              gearTable: fastCdcConfig.gearTable,
+            ),
           )
         : null;
     return (
@@ -735,6 +766,7 @@ extension IngestWorkerPool on WorkerPool {
         hostOs: job.hostOs,
         hostArch: job.hostArch,
         profileId: job.profileId,
+        fastCdcConfig: job.fastCdcConfig,
       );
       state.workUnits.add((
         task: task,
@@ -783,6 +815,7 @@ extension IngestWorkerPool on WorkerPool {
         path: job.relativePath,
         data: sliceData,
         boundaries: relBoundaries,
+        fastCdcConfig: job.fastCdcConfig,
       ));
       secIdx++;
     }
@@ -809,6 +842,7 @@ extension IngestWorkerPool on WorkerPool {
     final allBoundaries = _computeCdcBoundaries(
       job.relativePath,
       skeletonBytes,
+      job.fastCdcConfig,
     );
 
     if (allBoundaries.length <= 1) {
@@ -961,6 +995,7 @@ extension IngestWorkerPool on WorkerPool {
         cdnBaseUrl: info.job.cdnBaseUrl,
         version: info.job.version,
         zstdLevel: info.job.zstdLevel,
+        fastCdcConfig: info.job.fastCdcConfig,
       );
       final engineName = inferBinaryEngineName(
         info.job.relativePath,
@@ -1313,6 +1348,7 @@ extension IngestWorkerPool on WorkerPool {
         hostOs: job.hostOs,
         hostArch: job.hostArch,
         profileId: job.profileId,
+        fastCdcConfig: job.fastCdcConfig,
         tracer: tracer,
         tid: tid,
       );
@@ -1421,6 +1457,7 @@ extension IngestWorkerPool on WorkerPool {
         hostOs: job.hostOs,
         hostArch: job.hostArch,
         profileId: job.profileId,
+        fastCdcConfig: job.fastCdcConfig,
         tracer: tracer,
         tid: tid,
       );
@@ -1539,6 +1576,7 @@ extension IngestWorkerPool on WorkerPool {
     required int? offHeapAddress,
     required int? offHeapLength,
     required int zstdLevel,
+    required FastCdcConfig fastCdcConfig,
     required TraceRecorder? tracer,
     required int tid,
   }) {
@@ -1581,11 +1619,16 @@ extension IngestWorkerPool on WorkerPool {
         cdnBaseUrl: cdnBaseUrl,
         version: version,
         zstdLevel: zstdLevel,
+        fastCdcConfig: fastCdcConfig,
       );
       refsOffHeap?.free();
       refsOffHeap = null;
 
-      final skeletonBoundaries = _computeCdcBoundaries(path, skeletonBytes);
+      final skeletonBoundaries = _computeCdcBoundaries(
+        path,
+        skeletonBytes,
+        fastCdcConfig,
+      );
       final chunks = _sliceChunksFromBoundaries(
         skeletonBytes,
         skeletonBoundaries,
@@ -1627,18 +1670,19 @@ extension IngestWorkerPool on WorkerPool {
     required String finalHash,
     required int? mode,
     required ArtifactClassification tag,
+    required FastCdcConfig fastCdcConfig,
     required TraceRecorder? tracer,
     required int tid,
   }) {
     final boundaries = tracer != null
         ? tracer.traceSync(
             'fastcdc_chunk',
-            () => _computeCdcBoundaries(path, bytes),
+            () => _computeCdcBoundaries(path, bytes, fastCdcConfig),
             category: 'cdc',
             args: {'path': path, 'size': bytes.length},
             tid: tid,
           )
-        : _computeCdcBoundaries(path, bytes);
+        : _computeCdcBoundaries(path, bytes, fastCdcConfig);
     final chunks = _sliceChunksFromBoundaries(bytes, boundaries);
 
     return ProcessedArtifactPayload(
@@ -1722,6 +1766,7 @@ extension IngestWorkerPool on WorkerPool {
     String? hostOs,
     String? hostArch,
     String profileId = 'flutter',
+    FastCdcConfig fastCdcConfig = const FastCdcConfig(),
     TraceRecorder? tracer,
     int tid = 1,
   }) {
@@ -1749,6 +1794,7 @@ extension IngestWorkerPool on WorkerPool {
         offHeapAddress: offHeapAddress,
         offHeapLength: offHeapLength,
         zstdLevel: zstdLevel,
+        fastCdcConfig: fastCdcConfig,
         tracer: tracer,
         tid: tid,
       );
@@ -1764,6 +1810,7 @@ extension IngestWorkerPool on WorkerPool {
         finalHash: finalHash,
         mode: mode,
         tag: tag,
+        fastCdcConfig: fastCdcConfig,
         tracer: tracer,
         tid: tid,
       );
@@ -1849,6 +1896,7 @@ extension IngestWorkerPool on WorkerPool {
       hostOs: message.hostOs,
       hostArch: message.hostArch,
       profileId: message.profileId,
+      fastCdcConfig: message.fastCdcConfig,
       tid: workerId + 2,
     );
     return (
@@ -1871,7 +1919,11 @@ extension IngestWorkerPool on WorkerPool {
     final skeletonSlice = message.data;
     final boundaries =
         message.boundaries ??
-        _computeCdcBoundaries(message.path, skeletonSlice);
+        _computeCdcBoundaries(
+          message.path,
+          skeletonSlice,
+          message.fastCdcConfig,
+        );
     final chunks = _sliceChunksFromBoundaries(skeletonSlice, boundaries);
     return (
       workerId: workerId,

@@ -2,11 +2,13 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart' as crypto;
+import 'package:flat_buffers/flat_buffers.dart' as fb;
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
 import 'package:pachunk/client/zero_cas_engine.dart';
 import 'package:pachunk/common/archive_util.dart';
+import 'package:pachunk/common/manifest_flatbuffer.dart';
 import 'package:pachunk/common/schema.dart';
 import 'package:pachunk/fastcdc.dart';
 import 'package:pachunk/manifest_model.dart';
@@ -146,7 +148,7 @@ void main() {
       expect(invertedConfig.maxSize, equals(FastCDC.defaultMaxSize));
     });
 
-    test('FastCDC.computeBoundaries rejects invalid size bounds', () {
+    test('FastCDC.computeBoundaries rejects invalid size bounds and shift', () {
       final data = Uint8List(1024);
       expect(
         () => FastCDC.computeBoundaries(data, minSize: 0),
@@ -169,6 +171,124 @@ void main() {
           maxSize: 2048,
         ),
         throwsArgumentError,
+      );
+      expect(
+        () => FastCDC.computeBoundaries(data, shift: -1),
+        throwsArgumentError,
+      );
+      expect(
+        () => FastCDC.computeBoundaries(data, shift: 64),
+        throwsArgumentError,
+      );
+      expect(
+        () => FastCDC.computeBoundaries(data, gearTable: Uint64List(10)),
+        throwsArgumentError,
+      );
+      expect(() => FastCDC.chunkBytes(data, shift: -1), throwsArgumentError);
+      expect(() => FastCDC.chunkBytes(data, shift: 64), throwsArgumentError);
+    });
+
+    test('FastCDC.gearTable matches canonical unsigned 64-bit SplitMix64 golden values', () {
+      expect(FastCDC.gearTable[0], equals(0xae54d7f999835fc4));
+      expect(FastCDC.gearTable[255], equals(0x715991cd93d6b9ef));
+      expect(
+        FastCDC.buildGearTable(FastCDC.defaultGearSeed),
+        equals(FastCDC.gearTable),
+      );
+      final customTable = FastCDC.buildGearTable(0x123456789abcdef0);
+      expect(customTable, isNot(equals(FastCDC.gearTable)));
+    });
+
+    test('FastCdcConfig and ManifestFlatBuffer round-trip unsigned 64-bit gear_seed and custom shift', () {
+      expect(
+        parseFlexibleInt('0x853c49e6748fea9b'),
+        equals(FastCDC.defaultGearSeed),
+      );
+      expect(
+        parseFlexibleInt('9600629759793949339'),
+        equals(FastCDC.defaultGearSeed),
+      );
+      expect(parseFlexibleInt('0xffffffffffffffff'), equals(-1));
+      expect(parseFlexibleInt('18446744073709551615'), equals(-1));
+      expect(parseFlexibleInt('0x10000000000000000'), isNull);
+      expect(parseFlexibleInt('0x-1'), isNull);
+      expect(parseFlexibleInt('0x+1'), isNull);
+
+      final defaultInfo = BuildInfoBlock.createDefault();
+      final defaultCfg = FastCdcConfig.fromInfoBlock(defaultInfo);
+      expect(defaultCfg.isDefault, isTrue);
+      expect(defaultCfg.gearSeed, equals(FastCDC.defaultGearSeed));
+      expect(defaultCfg.shift, equals(FastCDC.defaultShift));
+      expect(identical(defaultCfg.gearTable, FastCDC.gearTable), isTrue);
+
+      const customSeed = 0xfeedfacecafebabe;
+      final customInfo = BuildInfoBlock.createDefault(
+        fastCdcGearSeed: '0xfeedfacecafebabe',
+        fastCdcShift: 24,
+      );
+      final manifest = ReleaseManifest(
+        manifestVersion: '2.0',
+        releaseId: '3.48.0-gear',
+        totalUncompressedSize: 16,
+        infoBlock: customInfo,
+        artifacts: const [],
+      );
+      final fbBytes = ManifestFlatBuffer.serialize(manifest);
+      final restored = ManifestFlatBuffer.deserialize(fbBytes);
+      expect(
+        restored.infoBlock[BuildInfoBlock.kFastCdcGearSeed],
+        equals('0xfeedfacecafebabe'),
+      );
+      expect(restored.infoBlock[BuildInfoBlock.kFastCdcShift], equals('24'));
+
+      final restoredCfg = FastCdcConfig.fromInfoBlock(restored.infoBlock);
+      expect(restoredCfg.gearSeed, equals(customSeed));
+      expect(restoredCfg.shift, equals(24));
+      expect(restoredCfg.isDefault, isFalse);
+      expect(identical(restoredCfg.gearTable, restoredCfg.gearTable), isTrue);
+      expect(restoredCfg.gearTable, equals(FastCDC.buildGearTable(customSeed)));
+      expect(
+        FastCdcConfig.fromJson(restoredCfg.toJson()).gearSeed,
+        equals(customSeed),
+      );
+      expect(FastCdcConfig.fromJson(restoredCfg.toJson()).shift, equals(24));
+
+      // Verify typed FastCdcConfigFb sub-table (without entries vector fallback)
+      // formats unsigned 64-bit hex with MSB=1 (0x853c49e6748fea9b) without a minus sign
+      final builder = fb.Builder(initialSize: 256);
+      builder.startTable(9);
+      builder.addUint64(1, FastCDC.defaultGearSeed);
+      builder.addUint32(7, 20);
+      final fastcdcOff = builder.endTable();
+      builder.startTable(9);
+      builder.addOffset(0, fastcdcOff);
+      final rootOff = builder.endTable();
+      builder.finish(rootOff, BuildMetadataFlatBuffer.fileIdentifier);
+      final subTableOnly = BuildMetadataFlatBuffer.deserialize(builder.buffer);
+      expect(
+        subTableOnly.infoBlock[BuildInfoBlock.kFastCdcGearSeed],
+        equals('0x853c49e6748fea9b'),
+      );
+      expect(
+        subTableOnly.infoBlock[BuildInfoBlock.kFastCdcShift],
+        equals('20'),
+      );
+      final subTableCfg = FastCdcConfig.fromInfoBlock(subTableOnly.infoBlock);
+      expect(subTableCfg.gearSeed, equals(FastCDC.defaultGearSeed));
+      expect(subTableCfg.shift, equals(20));
+
+      // Out-of-range shifts or shifts where shift + mask.bitLength > 64 fall back to defaultShift (16)
+      expect(
+        FastCdcConfig.fromInfoBlock({'fastcdc.shift': '64'}).shift,
+        equals(FastCDC.defaultShift),
+      );
+      expect(
+        FastCdcConfig.fromInfoBlock({'fastcdc.shift': '-5'}).shift,
+        equals(FastCDC.defaultShift),
+      );
+      expect(
+        FastCdcConfig.fromInfoBlock({'fastcdc.shift': '50'}).shift,
+        equals(FastCDC.defaultShift),
       );
     });
   });

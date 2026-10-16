@@ -19,6 +19,7 @@ class TriPathDispatcher {
   final Directory refsDir;
   final String cdnBaseUrl;
   final ProjectProfile profile;
+  final FastCdcConfig fastCdcConfig;
 
   TriPathDispatcher({
     required this.casPool,
@@ -26,6 +27,7 @@ class TriPathDispatcher {
     required this.refsDir,
     this.cdnBaseUrl = 'https://cdn.flutter.dev',
     this.profile = ProjectProfile.flutter,
+    this.fastCdcConfig = const FastCdcConfig(),
   }) {
     if (!blobDir.existsSync()) blobDir.createSync(recursive: true);
     if (!refsDir.existsSync()) refsDir.createSync(recursive: true);
@@ -82,9 +84,20 @@ class TriPathDispatcher {
     Uint8List bytes, {
     required bool isPdb,
   }) {
+    final cdc = fastCdcConfig;
     final boundaries = isPdb
-        ? FastCDC.computeMsfPageBoundaries(bytes)
-        : FastCDC.computeBoundaries(bytes);
+        ? FastCDC.computeMsfPageBoundaries(bytes, pageSize: cdc.pdbPageSize)
+        : FastCDC.computeBoundaries(
+            bytes,
+            minSize: cdc.minSize,
+            avgSize: cdc.avgSize,
+            maxSize: cdc.maxSize,
+            maskS: cdc.maskS,
+            maskL: cdc.maskL,
+            gearSeed: cdc.gearSeed,
+            shift: cdc.shift,
+            gearTable: cdc.gearTable,
+          );
     final chunks = <ManifestChunk>[];
     for (final b in boundaries) {
       final chunkSlice = Uint8List.sublistView(bytes, b.$1, b.$2 + 1);

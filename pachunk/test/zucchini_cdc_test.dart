@@ -106,8 +106,11 @@ void main() {
     });
 
     test('FastCDC resynchronizes boundaries after middle byte insertion', () {
-      // Create a 500KB deterministic dataset
-      final baseData = List.generate(500000, (i) => (i * 31 + (i % 17)) % 256);
+      // Create a 500KB deterministic dataset with non-repeating 64-byte windows
+      final baseData = List.generate(
+        500000,
+        (i) => (i * 31 + (i % 251) * 17 + (i % 17)) % 256,
+      );
       final v1 = Uint8List.fromList(baseData);
 
       // Insert 16 bytes right in the middle
@@ -157,6 +160,66 @@ void main() {
       }
       expect(msfChunks.last.size, equals(100));
     });
+
+    test(
+      'Custom gearSeed and shift deterministically control chunk boundaries',
+      () async {
+        final data = Uint8List.fromList(
+          List.generate(
+            200000,
+            (i) => (i * 31 + (i % 251) * 17 + (i % 17)) & 0xFF,
+          ),
+        );
+
+        final defaultBounds = FastCDC.computeBoundaries(data);
+        final customSeedBounds1 = FastCDC.computeBoundaries(
+          data,
+          gearSeed: 0x123456789abcdef0,
+        );
+        final customSeedBounds2 = FastCDC.computeBoundaries(
+          data,
+          gearSeed: 0x123456789abcdef0,
+        );
+        expect(customSeedBounds1, equals(customSeedBounds2));
+        expect(customSeedBounds1, isNot(equals(defaultBounds)));
+
+        final customShiftBounds = FastCDC.computeBoundaries(data, shift: 24);
+        expect(customShiftBounds, isNot(equals(defaultBounds)));
+
+        final customChunks = FastCDC.chunkBytes(
+          data,
+          gearSeed: 0x123456789abcdef0,
+          shift: 24,
+        );
+        final expectedBounds = FastCDC.computeBoundaries(
+          data,
+          gearSeed: 0x123456789abcdef0,
+          shift: 24,
+        );
+        expect(customChunks.length, equals(expectedBounds.length));
+        for (int i = 0; i < customChunks.length; i++) {
+          expect(
+            customChunks[i].size,
+            equals(expectedBounds[i].$2 - expectedBounds[i].$1 + 1),
+          );
+        }
+
+        final temp = Directory.systemTemp.createTempSync('custom_seed_shift_');
+        try {
+          final f = File(p.join(temp.path, 'payload.bin'))
+            ..writeAsBytesSync(data);
+          final parallelChunks = await FastCDC.chunkFileParallel(
+            f.path,
+            cores: 2,
+            gearSeed: 0x123456789abcdef0,
+            shift: 24,
+          );
+          expect(parallelChunks, equals(customChunks));
+        } finally {
+          temp.deleteSync(recursive: true);
+        }
+      },
+    );
   });
 
   group('Zucchini Split and Merge Core', () {

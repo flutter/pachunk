@@ -191,6 +191,9 @@ class _LocalIndexJobContext {
       maxSize: cdc.maxSize,
       maskS: cdc.maskS,
       maskL: cdc.maskL,
+      gearSeed: cdc.gearSeed,
+      shift: cdc.shift,
+      gearTable: cdc.gearTable,
     );
   }
 

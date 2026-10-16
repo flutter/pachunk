@@ -702,16 +702,25 @@ bool hasBinaryExecutableMagic(Uint8List bytes) {
       hasMsf70Magic(bytes);
 }
 
+final BigInt _kMaxUint64 = (BigInt.one << 64) - BigInt.one;
+
 /// Parses an optional decimal or `0x`-prefixed hexadecimal integer string,
 /// returning `null` if [raw] is null, blank, or unparseable.
 int? parseFlexibleInt(String? raw) {
-  if (raw == null) return null;
-  final trimmed = raw.trim();
-  if (trimmed.isEmpty) return null;
-  if (trimmed.startsWith('0x') || trimmed.startsWith('0X')) {
-    return int.tryParse(trimmed.substring(2), radix: 16);
+  final trimmed = raw?.trim();
+  if (trimmed == null || trimmed.isEmpty) return null;
+  final isHex = trimmed.startsWith('0x') || trimmed.startsWith('0X');
+  final digits = isHex ? trimmed.substring(2) : trimmed;
+  if (isHex && (digits.startsWith('-') || digits.startsWith('+'))) {
+    return null;
   }
-  return int.tryParse(trimmed);
+  final radix = isHex ? 16 : 10;
+  final parsed = int.tryParse(digits, radix: radix);
+  if (parsed != null) return parsed;
+  final big = BigInt.tryParse(digits, radix: radix);
+  return (big != null && big >= BigInt.zero && big <= _kMaxUint64)
+      ? big.toSigned(64).toInt()
+      : null;
 }
 
 /// Represents an upstream archive entry (e.g. `.zip` / `.tgz` downloaded by `flutter precache`)
@@ -836,13 +845,18 @@ class FastCdcConfig {
   static const int maxAllowedChunkSize = 64 * 1024 * 1024;
   static const int minAllowedPdbPageSize = 512;
   static const int maxAllowedPdbPageSize = 65536;
+  static const int minAllowedShift = 0;
+  static const int maxAllowedShift = 63;
 
   final int minSize;
   final int avgSize;
   final int maxSize;
   final int maskS;
   final int maskL;
+  final int gearSeed;
+  final int shift;
   final int pdbPageSize;
+  final Uint64List? _gearTable;
 
   const FastCdcConfig({
     this.minSize = FastCDC.defaultMinSize,
@@ -850,8 +864,29 @@ class FastCdcConfig {
     this.maxSize = FastCDC.defaultMaxSize,
     this.maskS = FastCDC.defaultMaskS,
     this.maskL = FastCDC.defaultMaskL,
+    this.gearSeed = FastCDC.defaultGearSeed,
+    this.shift = FastCDC.defaultShift,
     this.pdbPageSize = FastCDC.msfPageSize4k,
+  }) : _gearTable = null;
+
+  const FastCdcConfig._(
+    this._gearTable, {
+    required this.minSize,
+    required this.avgSize,
+    required this.maxSize,
+    required this.maskS,
+    required this.maskL,
+    required this.gearSeed,
+    required this.shift,
+    required this.pdbPageSize,
   });
+
+  /// Precomputed 256-entry 64-bit Gear lookup table for [gearSeed].
+  Uint64List get gearTable =>
+      _gearTable ??
+      (gearSeed == FastCDC.defaultGearSeed
+          ? FastCDC.gearTable
+          : FastCDC.buildGearTable(gearSeed));
 
   static bool _areValidChunkSizes(int minSize, int avgSize, int maxSize) =>
       minSize >= minAllowedChunkSize &&
@@ -863,6 +898,14 @@ class FastCdcConfig {
       pageSize >= minAllowedPdbPageSize &&
       pageSize <= maxAllowedPdbPageSize &&
       (pageSize & (pageSize - 1)) == 0;
+
+  static int _unsignedBitLength(int mask) => mask < 0 ? 64 : mask.bitLength;
+
+  static bool _isValidShift(int shift, int maskS, int maskL) =>
+      shift >= minAllowedShift &&
+      shift <= maxAllowedShift &&
+      shift + _unsignedBitLength(maskS) <= 64 &&
+      shift + _unsignedBitLength(maskL) <= 64;
 
   static (int minSize, int avgSize, int maxSize) _sanitizeChunkSizes(
     int rawMin,
@@ -881,6 +924,11 @@ class FastCdcConfig {
 
   static int _sanitizePdbPageSize(int rawPageSize) =>
       _isValidPdbPageSize(rawPageSize) ? rawPageSize : FastCDC.msfPageSize4k;
+
+  static int _sanitizeShift(int? rawShift, int maskS, int maskL) =>
+      (rawShift != null && _isValidShift(rawShift, maskS, maskL))
+      ? rawShift
+      : FastCDC.defaultShift;
 
   /// Parses FastCDC parameters from [infoBlock], falling back to canonical defaults
   /// when keys are absent or out of bounds.
@@ -933,12 +981,26 @@ class FastCdcConfig {
       canonicalDefault: FastCDC.defaultMaskL,
     );
 
-    return FastCdcConfig(
+    final int gearSeed =
+        parseFlexibleInt(infoBlock[BuildInfoBlock.kFastCdcGearSeed]) ??
+        FastCDC.defaultGearSeed;
+    final int shift = _sanitizeShift(
+      parseFlexibleInt(infoBlock[BuildInfoBlock.kFastCdcShift]),
+      maskS,
+      maskL,
+    );
+
+    return FastCdcConfig._(
+      gearSeed == FastCDC.defaultGearSeed
+          ? FastCDC.gearTable
+          : FastCDC.buildGearTable(gearSeed),
       minSize: minSize,
       avgSize: avgSize,
       maxSize: maxSize,
       maskS: maskS,
       maskL: maskL,
+      gearSeed: gearSeed,
+      shift: shift,
       pdbPageSize: pdbPageSize,
     );
   }
@@ -963,6 +1025,8 @@ class FastCdcConfig {
       maxSize == FastCDC.defaultMaxSize &&
       maskS == FastCDC.defaultMaskS &&
       maskL == FastCDC.defaultMaskL &&
+      gearSeed == FastCDC.defaultGearSeed &&
+      shift == FastCDC.defaultShift &&
       pdbPageSize == FastCDC.msfPageSize4k;
 
   Map<String, int> toJson() => {
@@ -971,6 +1035,8 @@ class FastCdcConfig {
     'maxSize': maxSize,
     'maskS': maskS,
     'maskL': maskL,
+    'gearSeed': gearSeed,
+    'shift': shift,
     'pdbPageSize': pdbPageSize,
   };
 
@@ -985,12 +1051,20 @@ class FastCdcConfig {
       rawMax,
     );
     final rawPdb = (json['pdbPageSize'] as int?) ?? FastCDC.msfPageSize4k;
-    return FastCdcConfig(
+    final maskS = (json['maskS'] as int?) ?? FastCDC.defaultMaskS;
+    final maskL = (json['maskL'] as int?) ?? FastCDC.defaultMaskL;
+    final gearSeed = (json['gearSeed'] as int?) ?? FastCDC.defaultGearSeed;
+    return FastCdcConfig._(
+      gearSeed == FastCDC.defaultGearSeed
+          ? FastCDC.gearTable
+          : FastCDC.buildGearTable(gearSeed),
       minSize: minSize,
       avgSize: avgSize,
       maxSize: maxSize,
-      maskS: (json['maskS'] as int?) ?? FastCDC.defaultMaskS,
-      maskL: (json['maskL'] as int?) ?? FastCDC.defaultMaskL,
+      maskS: maskS,
+      maskL: maskL,
+      gearSeed: gearSeed,
+      shift: _sanitizeShift(json['shift'] as int?, maskS, maskL),
       pdbPageSize: _sanitizePdbPageSize(rawPdb),
     );
   }
