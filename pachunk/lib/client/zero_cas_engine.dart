@@ -96,7 +96,8 @@ class InPlaceUpgradeResult {
   String toString() => telemetry.formatReport();
 }
 
-typedef _UpgradeLockHandle = ({File file, RandomAccessFile raf});
+typedef _SingleLockHandle = ({File file, RandomAccessFile raf});
+typedef _UpgradeLockHandle = ({List<_SingleLockHandle> locks});
 
 typedef _ManifestArtifactIndex = ({
   Map<String, List<ManifestArtifact>> archiveChildren,
@@ -150,33 +151,72 @@ class ZeroCasEngine {
     ArchiveUtil.atomicRenameWithTombstone(tmpFile, destFile);
   }
 
-  static _UpgradeLockHandle _acquireUpgradeLock(Directory targetDir) {
-    final lockFile = File(p.join(targetDir.path, _kUpgradeLockFileName));
-    final raf = lockFile.openSync(mode: FileMode.write);
+  _UpgradeLockHandle _acquireUpgradeLock(
+    Directory targetDir, {
+    ProjectProfile? profile,
+  }) {
+    final lockRelPaths = <String>{
+      _kUpgradeLockFileName,
+      ...(profile ?? this.profile).clientHooks.upgradeLockFileSet,
+    }.toList()..sort();
+    final acquired = <_SingleLockHandle>[];
     try {
-      raf.lockSync(FileLock.exclusive);
-      return (file: lockFile, raf: raf);
+      for (final relPath in lockRelPaths) {
+        acquired.add(_lockSingleUpgradeFile(targetDir, relPath));
+      }
+      return (locks: acquired);
     } catch (_) {
-      try {
-        raf.closeSync();
-      } catch (_) {}
+      _releaseUpgradeLock((locks: acquired));
       rethrow;
     }
   }
 
+  static _SingleLockHandle _lockSingleUpgradeFile(
+    Directory targetDir,
+    String relPath,
+  ) {
+    final lockFile = File(
+      sanitizeRelativePath(targetDir.path, relPath, symlinkTarget: '.'),
+    );
+    if (FileSystemEntity.isLinkSync(lockFile.path)) {
+      Link(lockFile.path).deleteSync();
+    }
+    lockFile.parent.createSync(recursive: true);
+    final raf = lockFile.openSync(mode: FileMode.append);
+    try {
+      raf.lockSync(FileLock.exclusive);
+      return (file: lockFile, raf: raf);
+    } on FileSystemException catch (e) {
+      _closeRafQuietly(raf);
+      throw FileSystemException(
+        'Upgrade lock ${lockFile.path} is held by another process (${e.message})',
+        lockFile.path,
+        e.osError,
+      );
+    } catch (_) {
+      _closeRafQuietly(raf);
+      rethrow;
+    }
+  }
+
+  static void _closeRafQuietly(RandomAccessFile raf) {
+    try {
+      raf.closeSync();
+    } catch (_) {}
+  }
+
+  static void _unlockAndCloseQuietly(RandomAccessFile raf) {
+    try {
+      raf.unlockSync();
+    } catch (_) {}
+    _closeRafQuietly(raf);
+  }
+
   static void _releaseUpgradeLock(_UpgradeLockHandle? lock) {
     if (lock == null) return;
-    try {
-      lock.raf.unlockSync();
-    } catch (_) {}
-    try {
-      lock.raf.closeSync();
-    } catch (_) {}
-    try {
-      if (lock.file.existsSync()) {
-        lock.file.deleteSync();
-      }
-    } catch (_) {}
+    for (final handle in lock.locks.reversed) {
+      _unlockAndCloseQuietly(handle.raf);
+    }
   }
 
   /// Upgrades [targetDir] in place to match [targetManifest].
@@ -550,7 +590,10 @@ class _UpgradeSession {
 
     _capturePriorReleaseState();
     _ensureTargetDirReady();
-    final lock = ZeroCasEngine._acquireUpgradeLock(targetDir);
+    final lock = engine._acquireUpgradeLock(
+      targetDir,
+      profile: effectiveProfile,
+    );
     try {
       fastCache = FastPathCache.loadFromFile(cacheFile);
       trace.traceSync(
@@ -687,6 +730,7 @@ class _UpgradeSession {
 
   bool _shouldIgnoreDiscoveredEntity(String rel, FileSystemEntity entity) =>
       rel == ZeroCasEngine._kUpgradeLockFileName ||
+      effectiveProfile.clientHooks.upgradeLockFileSet.contains(rel) ||
       ZeroCasEngine._hasTempOrTombstoneSegment(rel) ||
       internalMetadataNames.contains(rel) ||
       !diskFilter.isAllowed(rel, isDirectory: entity is Directory);
@@ -1450,7 +1494,8 @@ class _UpgradeSession {
       return true;
     }
     if (internalMetadataNames.contains(relPath) ||
-        relPath == ZeroCasEngine._kUpgradeLockFileName) {
+        relPath == ZeroCasEngine._kUpgradeLockFileName ||
+        effectiveProfile.clientHooks.upgradeLockFileSet.contains(relPath)) {
       return true;
     }
     return allTargetTopLevelPaths.contains(relPath);

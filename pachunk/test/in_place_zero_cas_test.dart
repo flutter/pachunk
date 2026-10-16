@@ -14,9 +14,11 @@ import 'package:pachunk/common/index_worker_pool.dart';
 import 'package:pachunk/common/manifest_converter.dart';
 import 'package:pachunk/common/manifest_flatbuffer.dart';
 import 'package:pachunk/common/progress_view_model.dart';
+import 'package:pachunk/common/project_profile.dart';
 import 'package:pachunk/common/sample_release_generator.dart';
 import 'package:pachunk/common/tracing.dart';
 import 'package:pachunk/common/worker_pool.dart';
+import 'package:pachunk/common/yaml_profile.dart';
 import 'package:pachunk/fastcdc.dart';
 import 'package:pachunk/manifest_model.dart';
 import 'package:pachunk/server/pack_server.dart';
@@ -1646,6 +1648,197 @@ void main() {
             'Corrupt local pack entries must fall through to serverUrl and complete upgrade cleanly: ${res.errors}',
       );
       expect(res.downloadedChunks, greaterThan(0));
+    });
+
+    test('25. FlutterProfile declarative upgrade_lock_files acquires .flutter_patch.lock and bin/cache/lockfile with FileMode.append and preserves lockfile inodes across cleanup and unlock', () async {
+      expect(
+        ProjectProfile.flutter.clientHooks.upgradeLockFiles,
+        equals(const ['.flutter_patch.lock', 'bin/cache/lockfile']),
+      );
+      expect(
+        ProjectProfile.flutter.clientHooks.upgradeLockFileSet,
+        equals(const {'.flutter_patch.lock', 'bin/cache/lockfile'}),
+      );
+
+      // Verify non-canonical lockfile paths in YAML are normalized via p.posix.normalize.
+      final customYamlProfile = YamlProjectProfile.fromYamlString('''
+id: lock_norm_test
+paths:
+  upgrade_lock_files:
+    - ./bin//cache/lockfile/
+    - .flutter_patch.lock
+''');
+      expect(
+        customYamlProfile.clientHooks.upgradeLockFileSet,
+        equals(const {'bin/cache/lockfile', '.flutter_patch.lock'}),
+      );
+
+      // Verify a pre-existing symlink at .flutter_patch.lock is unlinked before locking so external target is untouched.
+      final externalTarget = File(
+        p.join(tempDir.path, 'external_lock_target.txt'),
+      )..writeAsStringSync('external-untouched');
+      final patchLockPath = p.join(
+        upgradeTargetDir.path,
+        '.flutter_patch.lock',
+      );
+      Link(patchLockPath).createSync(externalTarget.path);
+      final patchLockFile = File(patchLockPath);
+      final flutterToolsLockFile =
+          File(p.join(upgradeTargetDir.path, 'bin', 'cache', 'lockfile'))
+            ..parent.createSync(recursive: true)
+            ..writeAsStringSync('flutter-tools-existing-lock-content');
+      final obsoleteCacheFile = File(
+        p.join(upgradeTargetDir.path, 'bin', 'cache', 'obsolete_orphan.bin'),
+      )..writeAsStringSync('delete-me');
+
+      final sourceManifest = ManifestConverter.load(manifestDbV1.path);
+      final targetManifest = ManifestConverter.load(manifestDbV2.path);
+      final engine = ZeroCasEngine(profile: ProjectProfile.flutter);
+
+      // Helper script run in a child process to test cross-process fcntl/LockFileEx contention on the exact file inode.
+      final probeScript = File(p.join(tempDir.path, 'probe_lock.dart'))
+        ..writeAsStringSync('''
+import 'dart:io';
+void main(List<String> args) {
+  final file = File(args.first);
+  final raf = file.openSync(mode: FileMode.append);
+  try {
+    raf.lockSync(FileLock.exclusive);
+    raf.unlockSync();
+    exit(0);
+  } on FileSystemException {
+    exit(42);
+  } finally {
+    raf.closeSync();
+  }
+}
+''');
+
+      var checkedMidUpgradeLocks = false;
+      final res = await engine.upgrade(
+        targetDir: upgradeTargetDir,
+        sourceManifest: sourceManifest,
+        targetManifest: targetManifest,
+        localPackFile: packFileV2,
+        profile: ProjectProfile.flutter,
+        allowArchiveSizeMismatch: true,
+        onStatus: (step, _) {
+          if (step == 'stat_scan' && !checkedMidUpgradeLocks) {
+            checkedMidUpgradeLocks = true;
+            // .flutter_patch.lock symlink must have been unlinked and replaced with a regular file.
+            expect(FileSystemEntity.isLinkSync(patchLockFile.path), isFalse);
+            expect(
+              externalTarget.readAsStringSync(),
+              equals('external-untouched'),
+            );
+            // bin/cache/lockfile must retain its pre-existing byte length (opened with FileMode.append, never truncated).
+            // Note: use stat/lengthSync here rather than readAsStringSync in the same process because POSIX fcntl
+            // locks are per-(pid, inode) and closing any fd for that inode in the same process would release the lock.
+            expect(
+              flutterToolsLockFile.lengthSync(),
+              equals('flutter-tools-existing-lock-content'.length),
+            );
+
+            // Both .flutter_patch.lock and bin/cache/lockfile must be exclusively locked during upgrade().
+            final probePatchLock = Process.runSync(
+              Platform.resolvedExecutable,
+              [probeScript.path, patchLockFile.path],
+            );
+            expect(
+              probePatchLock.exitCode,
+              equals(42),
+              reason: '.flutter_patch.lock must hold an exclusive lock during upgrade()',
+            );
+
+            final probeToolsLock = Process.runSync(
+              Platform.resolvedExecutable,
+              [probeScript.path, flutterToolsLockFile.path],
+            );
+            expect(
+              probeToolsLock.exitCode,
+              equals(42),
+              reason: 'bin/cache/lockfile must hold an exclusive lock during upgrade()',
+            );
+          }
+        },
+      );
+
+      expect(res.isSuccess, isTrue, reason: 'Upgrade failed: ${res.errors}');
+      expect(checkedMidUpgradeLocks, isTrue);
+
+      // Obsolete files in bin/cache are still pruned normally.
+      expect(obsoleteCacheFile.existsSync(), isFalse);
+
+      // Neither .flutter_patch.lock nor bin/cache/lockfile may be unlinked during cleanup or _releaseUpgradeLock.
+      expect(patchLockFile.existsSync(), isTrue);
+      expect(FileSystemEntity.isLinkSync(patchLockFile.path), isFalse);
+      expect(flutterToolsLockFile.existsSync(), isTrue);
+      expect(
+        flutterToolsLockFile.readAsStringSync(),
+        equals('flutter-tools-existing-lock-content'),
+      );
+
+      // Verify executeGeneratedArtifactRule sets FLUTTER_ALREADY_LOCKED=true so warmup subprocesses do not self-deadlock.
+      final envOutRel = 'bin/cache/env_check.out';
+      final envRule = YamlGeneratedArtifactRule(
+        name: 'check_flutter_already_locked_env',
+        outputPath: envOutRel,
+        run: 'printf "%s" "\$FLUTTER_ALREADY_LOCKED" > "\$PACHUNK_OUTPUT_PATH"',
+        runWindows: 'Set-Content -Path \$env:PACHUNK_OUTPUT_PATH -Value \$env:FLUTTER_ALREADY_LOCKED -NoNewline',
+      );
+      final warmed = await YamlClientHooks.executeGeneratedArtifactRule(
+        rule: envRule,
+        targetDir: upgradeTargetDir,
+      );
+      expect(warmed, isTrue);
+      expect(
+        File(p.join(upgradeTargetDir.path, envOutRel))
+            .readAsStringSync()
+            .trim(),
+        equals('true'),
+      );
+
+      // Holding an exclusive lock on the preserved bin/cache/lockfile in another handle must contend on the exact same file.
+      final holdScript = File(p.join(tempDir.path, 'hold_lock.dart'))
+        ..writeAsStringSync('''
+import 'dart:io';
+Future<void> main(List<String> args) async {
+  final raf = File(args.first).openSync(mode: FileMode.append);
+  raf.lockSync(FileLock.exclusive);
+  stdout.writeln('LOCKED');
+  await stdout.flush();
+  await stdin.first;
+  raf.unlockSync();
+  raf.closeSync();
+}
+''');
+      final externalHolder = await Process.start(Platform.resolvedExecutable, [
+        holdScript.path,
+        flutterToolsLockFile.path,
+      ]);
+      try {
+        final readyLine = await externalHolder.stdout
+            .transform(utf8.decoder)
+            .transform(const LineSplitter())
+            .first;
+        expect(readyLine, equals('LOCKED'));
+
+        // Attempting ZeroCasEngine.upgrade while bin/cache/lockfile is exclusively held by externalHolder throws FileSystemException.
+        await expectLater(
+          () => engine.upgrade(
+            targetDir: upgradeTargetDir,
+            sourceManifest: targetManifest,
+            targetManifest: targetManifest,
+            localPackFile: packFileV2,
+            profile: ProjectProfile.flutter,
+            allowArchiveSizeMismatch: true,
+          ),
+          throwsA(isA<FileSystemException>()),
+        );
+      } finally {
+        externalHolder.stdin.writeln('RELEASE');
+        await externalHolder.exitCode;
+      }
     });
   });
 }

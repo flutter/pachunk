@@ -31,6 +31,9 @@ paths:
   sentinel_suffixes: [.stamp, /engine_stamp.json]
   internal_metadata_files:
     [.version_manifest.fb, .version_manifest.fb.zst, .fast_cache.fb, .fast_cache.json, .version, .flutter_components.json]
+  upgrade_lock_files:
+    - .flutter_patch.lock
+    - bin/cache/lockfile
 
 routing:
   archive_extensions: [.jar, .zip]
@@ -595,7 +598,7 @@ generated_artifacts:
           exit 1
         fi
       fi
-      FLUTTER_ROOT="$PACHUNK_TARGET_DIR" "$DART_EXE" \
+      FLUTTER_ALREADY_LOCKED=true FLUTTER_ROOT="$PACHUNK_TARGET_DIR" "$DART_EXE" \
         --snapshot-kind=app-jit \
         --snapshot="$OUT" \
         "$DILL" --help >/dev/null 2>&1
@@ -606,7 +609,6 @@ generated_artifacts:
       if (-not (Test-Path $dill)) { exit 1 }
       if (Test-Path $out) { Remove-Item $out -Force }
       New-Item -ItemType Directory -Force -Path (Join-Path $env:PACHUNK_TARGET_DIR "bin\cache") | Out-Null
-      New-Item -ItemType File -Force -Path (Join-Path $env:PACHUNK_TARGET_DIR "bin\cache\lockfile") | Out-Null
       $dartExe = $env:PACHUNK_DART_EXE_OVERRIDE
       if (-not $dartExe) {
         foreach ($rel in @("bin\cache\dart-sdk\bin\dart.exe", "bin\cache\dart-sdk\bin\dart.bat", "bin\dart.exe", "bin\dart.bat")) {
@@ -615,6 +617,7 @@ generated_artifacts:
         }
       }
       if (-not $dartExe) { exit 1 }
+      $env:FLUTTER_ALREADY_LOCKED = "true"
       $env:FLUTTER_ROOT = $env:PACHUNK_TARGET_DIR
       & $dartExe "--snapshot-kind=app-jit" "--snapshot=$out" $dill "--help" >$null 2>$null
       if (-not ((Test-Path $out) -and ((Get-Item $out).Length -gt 0))) { exit 1 }

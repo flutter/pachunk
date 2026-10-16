@@ -604,6 +604,7 @@ YamlPathsSection _$YamlPathsSectionFromJson(Map json) => $checkedCreate(
         'sentinel_exact',
         'sentinel_suffixes',
         'internal_metadata_files',
+        'upgrade_lock_files',
       ],
     );
     final val = YamlPathsSection(
@@ -629,6 +630,10 @@ YamlPathsSection _$YamlPathsSectionFromJson(Map json) => $checkedCreate(
         'internal_metadata_files',
         (v) => (v as List<dynamic>?)?.map((e) => e as String).toList(),
       ),
+      upgradeLockFiles: $checkedConvert(
+        'upgrade_lock_files',
+        (v) => (v as List<dynamic>?)?.map((e) => e as String).toList(),
+      ),
     );
     return val;
   },
@@ -638,6 +643,7 @@ YamlPathsSection _$YamlPathsSectionFromJson(Map json) => $checkedCreate(
     'sentinelExact': 'sentinel_exact',
     'sentinelSuffixes': 'sentinel_suffixes',
     'internalMetadataFiles': 'internal_metadata_files',
+    'upgradeLockFiles': 'upgrade_lock_files',
   },
 );
 
@@ -648,6 +654,7 @@ Map<String, dynamic> _$YamlPathsSectionToJson(YamlPathsSection instance) =>
       'sentinel_exact': instance.sentinelExact,
       'sentinel_suffixes': instance.sentinelSuffixes,
       'internal_metadata_files': instance.internalMetadataFiles,
+      'upgrade_lock_files': instance.upgradeLockFiles,
     };
 
 YamlRoutingSection _$YamlRoutingSectionFromJson(Map json) => $checkedCreate(
@@ -1148,6 +1155,11 @@ const _$YamlProfileSpecJsonSchema = {
           'type': 'array',
           'items': {'type': 'string'},
           'description': 'Internal metadata filenames in the installation root preserved across Zero-CAS orphan cleanup.',
+        },
+        'upgrade_lock_files': {
+          'type': 'array',
+          'items': {'type': 'string'},
+          'description': 'Relative file paths of upgrade lockfiles acquired in order with FileMode.append and preserved across cleanup.',
         },
       },
     },

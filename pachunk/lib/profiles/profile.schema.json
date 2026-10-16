@@ -157,6 +157,13 @@
             "type": "string"
           },
           "description": "Internal metadata filenames in the installation root preserved across Zero-CAS orphan cleanup."
+        },
+        "upgrade_lock_files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Relative file paths of upgrade lockfiles acquired in order with FileMode.append and preserved across cleanup."
         }
       }
     },

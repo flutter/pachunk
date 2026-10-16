@@ -207,6 +207,21 @@ abstract interface class ClientHooks {
   /// Internal state filenames in `targetDir` that should never be treated as user/payload files.
   Set<String> get internalMetadataFilenames;
 
+  /// Relative file paths of upgrade lockfiles acquired in order with FileMode.append and preserved across cleanup.
+  List<String> get upgradeLockFiles => const ['.flutter_patch.lock'];
+
+  /// Normalized set of relative upgrade lockfile paths preserved across Zero-CAS cleanup.
+  Set<String> get upgradeLockFileSet => upgradeLockFiles
+      .map(
+        (s) => p.posix
+            .normalize(s.replaceAll('\\', '/'))
+            .replaceAll(RegExp(r'/+$'), ''),
+      )
+      .where(
+        (s) => s.isNotEmpty && s != '.' && !s.startsWith('../') && s != '..',
+      )
+      .toSet();
+
   /// Default client-side [PathFilter] protecting `.git`, temporary files, and local metadata during Zero-CAS upgrades.
   PathFilter get defaultPathFilter;
 
@@ -1190,6 +1205,12 @@ class PachunkClientHooks implements ClientHooks {
     '.version',
     '.flutter_components.json',
   };
+
+  @override
+  List<String> get upgradeLockFiles => const ['.flutter_patch.lock'];
+
+  @override
+  Set<String> get upgradeLockFileSet => const {'.flutter_patch.lock'};
 
   @override
   PathFilter get defaultPathFilter => kDefaultClientFilter;

@@ -651,6 +651,9 @@ class YamlPathsSection {
   /// Internal metadata filenames in the installation root preserved across Zero-CAS orphan cleanup.
   final List<String> internalMetadataFiles;
 
+  /// Relative file paths of upgrade lockfiles acquired in order with FileMode.append and preserved across cleanup.
+  final List<String> upgradeLockFiles;
+
   @JsonKey(includeFromJson: false, includeToJson: false)
   final Set<String> extraScanDirSet;
 
@@ -660,12 +663,16 @@ class YamlPathsSection {
   @JsonKey(includeFromJson: false, includeToJson: false)
   final Set<String> internalMetadataFileSet;
 
+  @JsonKey(includeFromJson: false, includeToJson: false)
+  final Set<String> upgradeLockFileSet;
+
   YamlPathsSection({
     List<String>? cacheRoots,
     this.extraScanDirs = const [],
     this.sentinelExact = const [],
     List<String>? sentinelSuffixes,
     List<String>? internalMetadataFiles,
+    List<String>? upgradeLockFiles,
   }) : cacheRoots = cacheRoots ?? const ['cache'],
        sentinelSuffixes = sentinelSuffixes ?? const ['.stamp'],
        internalMetadataFiles =
@@ -678,6 +685,7 @@ class YamlPathsSection {
              '.version',
              '.flutter_components.json',
            ],
+       upgradeLockFiles = upgradeLockFiles ?? const ['.flutter_patch.lock'],
        extraScanDirSet = extraScanDirs.toSet(),
        sentinelExactSet = sentinelExact.toSet(),
        internalMetadataFileSet =
@@ -691,7 +699,18 @@ class YamlPathsSection {
                      '.flutter_components.json',
                    ])
                .map((s) => s.replaceAll(RegExp(r'/+$'), ''))
-               .toSet();
+               .toSet(),
+       upgradeLockFileSet = (upgradeLockFiles ?? const ['.flutter_patch.lock'])
+           .map(
+             (s) => p.posix
+                 .normalize(s.replaceAll('\\', '/'))
+                 .replaceAll(RegExp(r'/+$'), ''),
+           )
+           .where(
+             (s) =>
+                 s.isNotEmpty && s != '.' && !s.startsWith('../') && s != '..',
+           )
+           .toSet();
 
   factory YamlPathsSection.fromJson(Map<dynamic, dynamic> json) =>
       _$YamlPathsSectionFromJson(json);
@@ -1816,6 +1835,12 @@ class YamlClientHooks implements ClientHooks {
       spec.paths.internalMetadataFileSet;
 
   @override
+  List<String> get upgradeLockFiles => spec.paths.upgradeLockFiles;
+
+  @override
+  Set<String> get upgradeLockFileSet => spec.paths.upgradeLockFileSet;
+
+  @override
   PathFilter get defaultPathFilter => spec.filters.clientDefaultFilter;
 
   @override
@@ -2093,6 +2118,7 @@ class YamlClientHooks implements ClientHooks {
           'TARGET_DIR': absTargetDir.path,
           'OUTPUT_PATH': outFile.path,
           'OUTPUT_FILE': outFile.path,
+          'FLUTTER_ALREADY_LOCKED': 'true',
           ...?extraEnv,
         },
       );
