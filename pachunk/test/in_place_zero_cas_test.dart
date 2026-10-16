@@ -1840,5 +1840,326 @@ Future<void> main(List<String> args) async {
         await externalHolder.exitCode;
       }
     });
+
+    test('26. TamperPolicy.keep (--on-tamper=keep) preserves locally modified files, symlinks, obsolete modified files, and newly introduced paths while persisting source manifest entries', () async {
+      final baseSourceManifest = ManifestConverter.load(manifestDbV1.path);
+      final baseTargetManifest = ManifestConverter.load(manifestDbV2.path);
+
+      // 1. Tamper with a file that ALSO changes between v1 and v2 (flutter_tools.snapshot)
+      const changedRelPath = 'bin/cache/flutter_tools.snapshot';
+      final changedFile = File(p.join(upgradeTargetDir.path, changedRelPath));
+      final changedOrigBytes = changedFile.readAsBytesSync();
+      final changedTamperedBytes = Uint8List.fromList(changedOrigBytes);
+      changedTamperedBytes[0] ^= 0xFF;
+      changedTamperedBytes[1] ^= 0xAA;
+      changedFile.writeAsBytesSync(changedTamperedBytes, flush: true);
+
+      // 2. Tamper with a file that is UNCHANGED between v1 and v2 (colors.dart)
+      const unchangedRelPath = 'packages/flutter/lib/src/material/colors.dart';
+      final unchangedFile = File(
+        p.join(upgradeTargetDir.path, unchangedRelPath),
+      );
+      final unchangedTamperedBytes = Uint8List.fromList([
+        ...unchangedFile.readAsBytesSync(),
+        ...utf8.encode('\n// User local modification\n'),
+      ]);
+      unchangedFile.writeAsBytesSync(unchangedTamperedBytes, flush: true);
+
+      // 3. Tamper with a symlink and an obsolete v1 file, and pre-create a user file at a newly introduced v2 path
+      const symlinkRelPath = 'bin/custom_tool_link';
+      final linkOnDisk = Link(p.join(upgradeTargetDir.path, symlinkRelPath))
+        ..parent.createSync(recursive: true)
+        ..createSync('user_custom_target');
+
+      const obsoleteModifiedRelPath = 'bin/cache/obsolete_user_edited.txt';
+      final v1ObsoleteCleanBytes = Uint8List.fromList(utf8.encode('v1 clean'));
+      final v1ObsoleteHash = 'xxh128:${xxh3_128(v1ObsoleteCleanBytes).toHex()}';
+      final obsoleteModifiedFile =
+          File(p.join(upgradeTargetDir.path, obsoleteModifiedRelPath))
+            ..parent.createSync(recursive: true)
+            ..writeAsStringSync('user edited obsolete file');
+
+      const newInV2RelPath = 'bin/cache/flutter_tools_clean_copy.snapshot';
+      const userCreatedNewPathRel = 'bin/cache/user_preexisting_at_new_v2.txt';
+      final userPreexistingFile =
+          File(p.join(upgradeTargetDir.path, userCreatedNewPathRel))
+            ..parent.createSync(recursive: true)
+            ..writeAsStringSync('user preexisting content');
+
+      final sourceSnapshotArt = baseSourceManifest.artifacts.firstWhere(
+        (a) => a.path == changedRelPath,
+      );
+      final targetSnapshotArt = baseTargetManifest.artifacts.firstWhere(
+        (a) => a.path == changedRelPath,
+      );
+
+      final sourceManifest = ReleaseManifest(
+        manifestVersion: baseSourceManifest.manifestVersion,
+        releaseId: baseSourceManifest.releaseId,
+        totalUncompressedSize: baseSourceManifest.totalUncompressedSize,
+        artifacts: [
+          ...baseSourceManifest.artifacts,
+          ManifestArtifact(
+            path: symlinkRelPath,
+            routingType: 'symlink',
+            finalSize: 'v1_link_target'.length,
+            finalHash: 'symlink:v1_link_target',
+          ),
+          ManifestArtifact(
+            path: obsoleteModifiedRelPath,
+            routingType: 'blob',
+            finalSize: v1ObsoleteCleanBytes.length,
+            finalHash: v1ObsoleteHash,
+          ),
+        ],
+        dictHash: baseSourceManifest.dictHash,
+        dictSize: baseSourceManifest.dictSize,
+        dictOffset: baseSourceManifest.dictOffset,
+        dictLength: baseSourceManifest.dictLength,
+        packUrl: baseSourceManifest.packUrl,
+        engineRevision: baseSourceManifest.engineRevision,
+        upstreamArtifacts: baseSourceManifest.upstreamArtifacts,
+        sourcePackages: baseSourceManifest.sourcePackages,
+        infoBlock: baseSourceManifest.infoBlock,
+      );
+
+      final targetManifest = ReleaseManifest(
+        manifestVersion: baseTargetManifest.manifestVersion,
+        releaseId: baseTargetManifest.releaseId,
+        totalUncompressedSize:
+            baseTargetManifest.totalUncompressedSize +
+            targetSnapshotArt.finalSize,
+        artifacts: [
+          ...baseTargetManifest.artifacts,
+          targetSnapshotArt.copyWith(path: newInV2RelPath),
+          targetSnapshotArt.copyWith(path: userCreatedNewPathRel),
+          ManifestArtifact(
+            path: symlinkRelPath,
+            routingType: 'symlink',
+            finalSize: 'v2_link_target'.length,
+            finalHash: 'symlink:v2_link_target',
+          ),
+        ],
+        dictHash: baseTargetManifest.dictHash,
+        dictSize: baseTargetManifest.dictSize,
+        dictOffset: baseTargetManifest.dictOffset,
+        dictLength: baseTargetManifest.dictLength,
+        packUrl: baseTargetManifest.packUrl,
+        engineRevision: baseTargetManifest.engineRevision,
+        upstreamArtifacts: baseTargetManifest.upstreamArtifacts,
+        sourcePackages: baseTargetManifest.sourcePackages,
+        infoBlock: baseTargetManifest.infoBlock,
+      );
+
+      final engine = ZeroCasEngine();
+      final result = await engine.upgrade(
+        targetDir: upgradeTargetDir,
+        sourceManifest: sourceManifest,
+        targetManifest: targetManifest,
+        localPackFile: packFileV2,
+        tamperPolicy: TamperPolicy.keep,
+        allowArchiveSizeMismatch: true,
+      );
+
+      expect(
+        result.isSuccess,
+        isTrue,
+        reason: 'Upgrade with TamperPolicy.keep failed: ${result.errors}',
+      );
+      for (final keptDiskPath in [
+        changedFile.path,
+        unchangedFile.path,
+        linkOnDisk.path,
+        obsoleteModifiedFile.path,
+        userPreexistingFile.path,
+      ]) {
+        expect(
+          result.warnings.any(
+            (w) =>
+                w.contains(keptDiskPath) &&
+                w.contains('keeping local modifications (--on-tamper=keep)'),
+          ),
+          isTrue,
+          reason:
+              'Expected --on-tamper=keep warning for $keptDiskPath, got: ${result.warnings}',
+        );
+      }
+      expect(
+        result.warnings.any(
+          (w) => w.contains('fetching clean chunk delta from CDN'),
+        ),
+        isFalse,
+        reason:
+            'Must not emit duplicate fetching clean chunk delta from CDN warning for kept files: ${result.warnings}',
+      );
+
+      // Verify all tampered entities on disk retained the user's local modifications
+      expect(changedFile.readAsBytesSync(), equals(changedTamperedBytes));
+      expect(unchangedFile.readAsBytesSync(), equals(unchangedTamperedBytes));
+      expect(linkOnDisk.targetSync(), equals('user_custom_target'));
+      expect(
+        obsoleteModifiedFile.readAsStringSync(),
+        equals('user edited obsolete file'),
+      );
+      expect(
+        userPreexistingFile.readAsStringSync(),
+        equals('user preexisting content'),
+      );
+
+      // Verify persisted .version_manifest.fb.zst retains the v1 source artifact metadata for tamperedKeptPaths
+      final persistedFbZst = File(
+        p.join(upgradeTargetDir.path, '.version_manifest.fb.zst'),
+      );
+      final persistedManifest = ManifestFlatBuffer.deserialize(
+        TriPathDispatcher.decompressZstd(persistedFbZst.readAsBytesSync()),
+      );
+      final persistedSnapshotArt = persistedManifest.artifacts.firstWhere(
+        (a) => a.path == changedRelPath,
+      );
+      expect(
+        persistedSnapshotArt.finalHash,
+        equals(sourceSnapshotArt.finalHash),
+        reason: 'Persisted manifest must retain source (v1) artifact entry for tamperedKeptPaths',
+      );
+
+      // Verify the artifact sharing chunks with the tampered file assembled cleanly to v2 without corruption
+      final expectedV2SnapshotBytes = File(
+        p.join(sdkV2Dir.path, changedRelPath),
+      ).readAsBytesSync();
+      final copyFile = File(p.join(upgradeTargetDir.path, newInV2RelPath));
+      expect(copyFile.existsSync(), isTrue);
+      expect(copyFile.readAsBytesSync(), equals(expectedV2SnapshotBytes));
+
+      // Verify all other non-tampered files upgraded to v2 bit-exactly
+      for (final entity in sdkV2Dir.listSync(recursive: true)) {
+        if (entity is File) {
+          final rel = p.relative(entity.path, from: sdkV2Dir.path);
+          if (p.basename(rel).startsWith('.')) continue;
+          if (rel == changedRelPath || rel == unchangedRelPath) continue;
+          final installedFile = File(p.join(upgradeTargetDir.path, rel));
+          expect(
+            installedFile.existsSync(),
+            isTrue,
+            reason: 'Missing installed file: $rel',
+          );
+          if (!rel.endsWith('.jar') && !rel.endsWith('.zip')) {
+            expect(
+              TriPathDispatcher.computeSha256File(installedFile.path),
+              equals(TriPathDispatcher.computeSha256File(entity.path)),
+              reason: 'File content mismatch on $rel',
+            );
+          }
+        }
+      }
+    });
+
+    test('27. Unverified tampered CDC source donor slice (isClean: false) does not shadow clean archive or sibling donor in _isHashSatisfied', () async {
+      final chunkBytes = Uint8List.fromList(
+        List<int>.generate(16384, (i) => (i * 37 + 11) & 0xFF),
+      );
+      final chunkHash = 'xxh128:${xxh3_128(chunkBytes).toHex()}';
+      final chunkSha256 = TriPathDispatcher.computeSha256(chunkBytes);
+
+      final jarBytes = ArchiveUtil.createDeterministicZip([
+        ArchiveEntry(
+          name: 'classes/SharedDonor.class',
+          data: chunkBytes,
+          mode: 0x1A4,
+        ),
+      ], level: 9);
+      final jarSha256 = TriPathDispatcher.computeSha256(jarBytes);
+
+      final donorDir = Directory(p.join(tempDir.path, 'shadow_target'))
+        ..createSync(recursive: true);
+
+      // First source donor is a CDC file that is TAMPERED on disk
+      const tamperedCdcRel = 'bin/cache/a_tampered_donor.bin';
+      final tamperedOnDisk = Uint8List.fromList(chunkBytes)..[0] ^= 0xFF;
+      File(p.join(donorDir.path, tamperedCdcRel))
+        ..parent.createSync(recursive: true)
+        ..writeAsBytesSync(tamperedOnDisk, flush: true);
+
+      // Second source donor is a CLEAN archive containing the exact same chunk
+      const cleanJarRel = 'bin/cache/artifacts/engine/android-arm64/clean.jar';
+      File(p.join(donorDir.path, cleanJarRel))
+        ..parent.createSync(recursive: true)
+        ..writeAsBytesSync(jarBytes, flush: true);
+
+      const targetConsumerRel = 'bin/cache/consumer_v2.bin';
+      final sourceManifest = ReleaseManifest(
+        releaseId: '1.0.0',
+        totalUncompressedSize: chunkBytes.length + jarBytes.length,
+        artifacts: [
+          ManifestArtifact(
+            path: tamperedCdcRel,
+            routingType: 'cdc',
+            finalSize: chunkBytes.length,
+            finalHash: chunkSha256,
+            chunks: [ManifestChunk(hash: chunkHash, size: chunkBytes.length)],
+          ),
+          ManifestArtifact(
+            path: cleanJarRel,
+            routingType: 'archive',
+            finalSize: jarBytes.length,
+            finalHash: jarSha256,
+          ),
+          ManifestArtifact(
+            path: '$cleanJarRel\x1Fclasses/SharedDonor.class',
+            routingType: 'cdc',
+            finalSize: chunkBytes.length,
+            finalHash: chunkHash,
+            chunks: [ManifestChunk(hash: chunkHash, size: chunkBytes.length)],
+          ),
+        ],
+      );
+
+      final targetManifest = ReleaseManifest(
+        releaseId: '2.0.0',
+        totalUncompressedSize: chunkBytes.length + jarBytes.length,
+        artifacts: [
+          ManifestArtifact(
+            path: cleanJarRel,
+            routingType: 'archive',
+            finalSize: jarBytes.length,
+            finalHash: jarSha256,
+          ),
+          ManifestArtifact(
+            path: '$cleanJarRel\x1Fclasses/SharedDonor.class',
+            routingType: 'cdc',
+            finalSize: chunkBytes.length,
+            finalHash: chunkHash,
+            chunks: [ManifestChunk(hash: chunkHash, size: chunkBytes.length)],
+          ),
+          ManifestArtifact(
+            path: targetConsumerRel,
+            routingType: 'cdc',
+            finalSize: chunkBytes.length,
+            finalHash: chunkSha256,
+            chunks: [ManifestChunk(hash: chunkHash, size: chunkBytes.length)],
+          ),
+        ],
+      );
+
+      // Run upgrade with NO localPackFile and NO serverUrl: must harvest chunkBytes from clean.jar
+      final res = await ZeroCasEngine().upgrade(
+        targetDir: donorDir,
+        sourceManifest: sourceManifest,
+        targetManifest: targetManifest,
+        tamperPolicy: TamperPolicy.keep,
+        allowArchiveSizeMismatch: true,
+      );
+
+      expect(
+        res.isSuccess,
+        isTrue,
+        reason:
+            'Tampered CDC donor (isClean: false) must not shadow clean archive donor in _isHashSatisfied: ${res.errors}',
+      );
+      expect(res.downloadedChunks, equals(0));
+      expect(
+        File(p.join(donorDir.path, targetConsumerRel)).readAsBytesSync(),
+        equals(chunkBytes),
+      );
+    });
   });
 }

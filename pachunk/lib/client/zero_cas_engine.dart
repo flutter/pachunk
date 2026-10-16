@@ -349,8 +349,10 @@ class ZeroCasEngine {
     Map<String, OffHeapChunkRef>? localOffHeapChunks,
     Map<String, Uint8List>? preloadedChunks,
     required List<String> warnings,
+    Set<String>? warningSet,
     FastPathCache? fastCache,
     Set<String>? preservedPaths,
+    Set<String>? tamperedKeptPaths,
     ArtifactClassifier? classifier,
     ProgressViewModel? progress,
   }) {
@@ -366,8 +368,10 @@ class ZeroCasEngine {
           : null,
       preloadedChunks: CanonicalHashMap<Uint8List>.from(preloadedChunks),
       warnings: warnings,
+      warningSet: warningSet,
       fastCache: fastCache,
       preservedPaths: preservedPaths,
+      tamperedKeptPaths: tamperedKeptPaths,
       classifier: classifier ?? profile.classifier,
       progress: progress,
       tracer: tracer,
@@ -501,11 +505,22 @@ class _UpgradeSession {
 
   final Stopwatch sw = clock.stopwatch()..start();
   final List<String> warnings = <String>[];
+  final Set<String> _warningSet = <String>{};
   final List<String> errors = <String>[];
   final Map<String, FileSystemEntity> existingEntities = {};
   final Map<String, File> existingFiles = {};
   final Set<String> preservedPaths = <String>{};
+  final Set<String> tamperedKeptPaths = <String>{};
+  final Set<String> tamperedKeptFilePaths = <String>{};
   final List<ManifestArtifact> artifactsToUpdate = <ManifestArtifact>[];
+  late final _ManifestArtifactIndex sourceIndex = _indexManifestByPath(
+    effectiveSourceManifest,
+  );
+  late final _ManifestArtifactIndex targetIndex = _indexManifestByPath(
+    effectiveTargetManifest,
+  );
+  late final Map<String, ManifestArtifact> sourceTopLevelByPath =
+      sourceIndex.topLevelByPath;
   late final List<ManifestArtifact> topLevelArtifacts = effectiveTargetManifest
       .artifacts
       .where((a) => !isArchivePath(a.path))
@@ -745,6 +760,7 @@ class _UpgradeSession {
       for (final artifact in topLevelArtifacts) {
         _scanSingleArtifact(artifact);
       }
+      _scanObsoleteTamperedEntities();
     }, category: 'scan');
 
     final msg =
@@ -804,24 +820,135 @@ class _UpgradeSession {
     vm?.incrementItems(1, 0, artifact.path);
   }
 
+  void _addWarning(String msg) {
+    if (_warningSet.add(msg)) {
+      warnings.add(msg);
+      vm?.log(msg);
+    }
+  }
+
+  void _keepTamperedArtifact(String relPath, String diskPath) {
+    _addWarning(
+      '⚠️ Local file $diskPath modified; keeping local modifications (--on-tamper=keep)',
+    );
+    preservedPaths.add(relPath);
+    tamperedKeptPaths.add(relPath);
+    tamperedKeptFilePaths.add(diskPath);
+  }
+
+  void _keepTamperedObsoleteEntity(String relPath, String diskPath) {
+    _addWarning(
+      '⚠️ Local file $diskPath modified; keeping local modifications (--on-tamper=keep)',
+    );
+    tamperedKeptPaths.add(relPath);
+    tamperedKeptFilePaths.add(diskPath);
+  }
+
+  void _scanObsoleteTamperedEntities() {
+    if (tamperPolicy != TamperPolicy.keep || effectiveSourceManifest == null) {
+      return;
+    }
+    final isCacheOnly = effectiveFilter?.cacheOnly == true;
+    for (final entry in existingEntities.entries) {
+      if (_shouldKeepExistingEntity(entry.key, isCacheOnly)) continue;
+      if (_isObsoleteEntityTamperedAgainstSource(entry.key, entry.value)) {
+        _keepTamperedObsoleteEntity(entry.key, entry.value.path);
+      }
+    }
+  }
+
   void _scanSymlinkArtifact(
     ManifestArtifact artifact,
     String linkPath,
     String expectedTarget,
   ) {
-    bool preserved = false;
-    if (FileSystemEntity.isLinkSync(linkPath)) {
-      try {
-        if (Link(linkPath).targetSync() == expectedTarget) {
-          preservedPaths.add(artifact.path);
-          preserved = true;
-        }
-      } catch (_) {}
-    }
-    if (!preserved) {
+    final currentTarget = _readLinkTargetOrNull(linkPath);
+    if (currentTarget == expectedTarget) {
+      preservedPaths.add(artifact.path);
+    } else if (tamperPolicy == TamperPolicy.keep &&
+        _isSymlinkTamperedAgainstSource(
+          artifact.path,
+          linkPath,
+          currentTarget,
+        )) {
+      _keepTamperedArtifact(artifact.path, linkPath);
+    } else {
       artifactsToUpdate.add(artifact);
     }
     vm?.incrementItems(1, expectedTarget.length, artifact.path);
+  }
+
+  static String? _readLinkTargetOrNull(String linkPath) {
+    if (!FileSystemEntity.isLinkSync(linkPath)) return null;
+    try {
+      return Link(linkPath).targetSync();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  bool _isSymlinkTamperedAgainstSource(
+    String relPath,
+    String linkPath,
+    String? currentTarget,
+  ) {
+    if (FileSystemEntity.typeSync(linkPath, followLinks: false) ==
+        FileSystemEntityType.notFound) {
+      return false;
+    }
+    final sourceArt = sourceTopLevelByPath[relPath];
+    if (sourceArt == null) return effectiveSourceManifest != null;
+    if (sourceArt.route != RoutingType.symlink) {
+      final file = existingFiles[relPath];
+      return file == null ||
+          _isFileTamperedAgainstSourceArtifact(sourceArt, file);
+    }
+    final sourceTarget = resolveSymlinkTarget(
+      path: sourceArt.path,
+      finalHash: sourceArt.finalHash,
+      blobHash: sourceArt.blob?.blobHash,
+    );
+    return currentTarget != sourceTarget;
+  }
+
+  bool _isFileTamperedAgainstSourceArtifact(
+    ManifestArtifact sourceArt,
+    File existing,
+  ) {
+    if (sourceArt.route == RoutingType.archive) {
+      return !ZeroCasEngine.isLocalArchiveCleanForPassthrough(
+        existing: existing,
+        sourceArt: sourceArt,
+        fastCache: fastCache,
+      );
+    }
+    return !fastCache.isFileUnchanged(
+      relativePath: sourceArt.path,
+      expectedSize: sourceArt.finalSize,
+      expectedHash: sourceArt.finalHash,
+      file: existing,
+    );
+  }
+
+  bool _isLocallyTamperedAgainstSource(
+    ManifestArtifact targetArt,
+    File existing,
+  ) {
+    final sourceArt = sourceTopLevelByPath[targetArt.path];
+    if (sourceArt == null) return effectiveSourceManifest != null;
+    if (sourceArt.route == RoutingType.symlink) return true;
+    return _isFileTamperedAgainstSourceArtifact(sourceArt, existing);
+  }
+
+  bool _isRegularTargetTamperedOnDisk(
+    ManifestArtifact artifact,
+    File? existing,
+  ) {
+    if (existing != null) {
+      return _isLocallyTamperedAgainstSource(artifact, existing);
+    }
+    final entity = existingEntities[artifact.path];
+    return entity is Link && effectiveSourceManifest != null;
   }
 
   void _scanRegularFileArtifact(ManifestArtifact artifact) {
@@ -838,6 +965,10 @@ class _UpgradeSession {
       if (artifact.mode != null && !Platform.isWindows) {
         PosixFfi.chmod(existing.path, artifact.mode! & 0x1FF);
       }
+    } else if (tamperPolicy == TamperPolicy.keep &&
+        _isRegularTargetTamperedOnDisk(artifact, existing)) {
+      final diskPath = existing?.path ?? existingEntities[artifact.path]!.path;
+      _keepTamperedArtifact(artifact.path, diskPath);
     } else {
       artifactsToUpdate.add(artifact);
     }
@@ -879,8 +1010,10 @@ class _UpgradeSession {
         localOffHeapChunks: localOffHeapChunks,
         preloadedChunks: preloadedChunks,
         warnings: warnings,
+        warningSet: _warningSet,
         fastCache: fastCache,
-        preservedPaths: preservedPaths,
+        preservedPaths: preservedPaths.difference(tamperedKeptPaths),
+        tamperedKeptPaths: tamperedKeptPaths,
         classifier: classifier,
         progress: vm,
       ),
@@ -891,8 +1024,6 @@ class _UpgradeSession {
   void _runDeltaResolutionStep() {
     vm?.startPhase('Delta Resolution', totalItems: artifactsToUpdate.length);
     onStatus?.call('delta_resolution', 'Resolving delta requirements...');
-    final sourceIndex = _indexManifestByPath(effectiveSourceManifest);
-    final targetIndex = _indexManifestByPath(effectiveTargetManifest);
 
     trace.traceSync('delta_resolution', () {
       for (final artifact in artifactsToUpdate) {
@@ -1030,11 +1161,10 @@ class _UpgradeSession {
     if (_matchesChunkDigest(bytes, chunkHashHex)) {
       return bytes;
     }
-    final warnMsg =
-        '⚠️ Local file ${sliceInfo.filePath} modified; fetching clean chunk delta from CDN';
-    if (!warnings.contains(warnMsg)) {
-      warnings.add(warnMsg);
-      vm?.log(warnMsg);
+    if (!tamperedKeptFilePaths.contains(sliceInfo.filePath)) {
+      _addWarning(
+        '⚠️ Local file ${sliceInfo.filePath} modified; fetching clean chunk delta from CDN',
+      );
     }
     return null;
   }
@@ -1483,7 +1613,27 @@ class _UpgradeSession {
     }, category: 'cleanup');
   }
 
+  bool _isObsoleteEntityTamperedAgainstSource(
+    String relPath,
+    FileSystemEntity entity,
+  ) {
+    final sourceArt = sourceTopLevelByPath[relPath];
+    if (sourceArt == null || sourceArt.route == RoutingType.dir) return false;
+    if (sourceArt.route == RoutingType.symlink) {
+      final currentTarget = _readLinkTargetOrNull(entity.path);
+      final sourceTarget = resolveSymlinkTarget(
+        path: sourceArt.path,
+        finalHash: sourceArt.finalHash,
+        blobHash: sourceArt.blob?.blobHash,
+      );
+      return currentTarget != sourceTarget;
+    }
+    if (entity is! File) return true;
+    return _isFileTamperedAgainstSourceArtifact(sourceArt, entity);
+  }
+
   bool _shouldKeepExistingEntity(String relPath, bool isCacheOnly) {
+    if (tamperedKeptPaths.contains(relPath)) return true;
     if (isCacheOnly && !classifier.isCachePath(relPath)) return true;
     if (clientHooks.shouldPreserveGeneratedFile(
       relativePath: relPath,
@@ -1572,7 +1722,10 @@ class _UpgradeSession {
   }
 
   Future<void> _finalizeAndPersistMetadata() async {
-    final allowedCachePaths = <String>{...allTargetTopLevelPaths};
+    final allowedCachePaths = <String>{
+      ...allTargetTopLevelPaths,
+      ...tamperedKeptPaths,
+    };
     if (errors.isEmpty) {
       await clientHooks.onPostSentinelCommit(
         targetDir: targetDir,
@@ -1626,21 +1779,41 @@ class _UpgradeSession {
     } catch (_) {}
   }
 
+  ManifestArtifact? _resolvePersistedArtifactOverride(ManifestArtifact art) {
+    if (tamperedKeptPaths.contains(art.path)) {
+      return sourceTopLevelByPath[art.path];
+    }
+    final override = assembledArtifactOverrides[art.path];
+    if (override == null) return null;
+    final newHash = (override.sha256 != null && override.sha256!.isNotEmpty)
+        ? override.sha256!
+        : art.finalHash;
+    if (override.size == art.finalSize && newHash == art.finalHash) {
+      return null;
+    }
+    return art.copyWith(finalSize: override.size, finalHash: newHash);
+  }
+
   ReleaseManifest _buildPersistedTargetManifest() {
-    if (assembledArtifactOverrides.isEmpty) return effectiveTargetManifest;
+    if (assembledArtifactOverrides.isEmpty && tamperedKeptPaths.isEmpty) {
+      return effectiveTargetManifest;
+    }
     bool changed = false;
     final updatedArtifacts = effectiveTargetManifest.artifacts.map((art) {
-      final override = assembledArtifactOverrides[art.path];
-      if (override == null) return art;
-      final newHash = (override.sha256 != null && override.sha256!.isNotEmpty)
-          ? override.sha256!
-          : art.finalHash;
-      if (override.size == art.finalSize && newHash == art.finalHash) {
-        return art;
-      }
+      final updated = _resolvePersistedArtifactOverride(art);
+      if (updated == null) return art;
       changed = true;
-      return art.copyWith(finalSize: override.size, finalHash: newHash);
+      return updated;
     }).toList();
+    for (final keptPath in tamperedKeptPaths) {
+      if (!allTargetTopLevelPaths.contains(keptPath)) {
+        final sourceArt = sourceTopLevelByPath[keptPath];
+        if (sourceArt != null) {
+          updatedArtifacts.add(sourceArt);
+          changed = true;
+        }
+      }
+    }
     if (!changed) return effectiveTargetManifest;
     return ReleaseManifest(
       manifestVersion: effectiveTargetManifest.manifestVersion,
@@ -1670,8 +1843,9 @@ class _UpgradeSession {
   }
 
   Future<InPlaceUpgradeResult> _buildUpgradeResult() async {
+    final cleanPreservedPaths = preservedPaths.difference(tamperedKeptPaths);
     final preservedFilesBytes = topLevelArtifacts
-        .where((a) => preservedPaths.contains(a.path))
+        .where((a) => cleanPreservedPaths.contains(a.path))
         .fold<int>(0, (sum, a) => sum + a.finalSize);
     final targetSdkTotalSize = topLevelArtifacts.fold<int>(
       0,
@@ -1704,7 +1878,7 @@ class _UpgradeSession {
       targetSdkTotalSize: targetSdkTotalSize,
       targetSdkTotalFiles: topLevelArtifacts.length,
       targetSdkTotalChunks: targetSdkTotalChunks,
-      preservedFilesCount: preservedPaths.length,
+      preservedFilesCount: cleanPreservedPaths.length,
       preservedFilesBytes: preservedFilesBytes,
       localSlicesReusedCount: localSlicesUsed,
       localSlicesReusedBytes: localSlicesReusedBytes,
@@ -1737,7 +1911,7 @@ class _UpgradeSession {
     return InPlaceUpgradeResult(
       version: effectiveTargetManifest.releaseId,
       totalFiles: topLevelArtifacts.length,
-      preservedFiles: preservedPaths.length,
+      preservedFiles: cleanPreservedPaths.length,
       updatedFiles: updatedCount,
       deletedFiles: deletedCount,
       downloadedChunks: downloadedChunksCount,
@@ -1776,8 +1950,10 @@ class _LocalDonorIndexer {
   final CanonicalHashMap<OffHeapChunkRef>? localOffHeapChunks;
   final CanonicalHashMap<Uint8List> preloadedChunks;
   final List<String> warnings;
+  final Set<String> warningSet;
   final FastPathCache? fastCache;
   final Set<String>? preservedPaths;
+  final Set<String>? tamperedKeptPaths;
   final ArtifactClassifier classifier;
   final ProgressViewModel? progress;
   final TraceRecorder? tracer;
@@ -1806,12 +1982,14 @@ class _LocalDonorIndexer {
     required this.localOffHeapChunks,
     required this.preloadedChunks,
     required this.warnings,
+    Set<String>? warningSet,
     required this.fastCache,
     required this.preservedPaths,
+    this.tamperedKeptPaths,
     required this.classifier,
     required this.progress,
     required this.tracer,
-  });
+  }) : warningSet = warningSet ?? warnings.toSet();
 
   Future<void> buildIndex() async {
     if (sourceManifest != null) {
@@ -1894,11 +2072,12 @@ class _LocalDonorIndexer {
     final clean = cleanHashPrefix(hash);
     if (clean.isEmpty) return true;
     if (filterByNeededHashes && !neededHashes.contains(clean)) return true;
+    final slice = localChunkIndex.getCanonical(clean);
     return claimedHashes.contains(clean) ||
         localMemoryChunks.containsCanonical(clean) ||
         (localOffHeapChunks?.containsCanonical(clean) ?? false) ||
         preloadedChunks.containsCanonical(clean) ||
-        localChunkIndex.containsCanonical(clean);
+        (slice != null && slice.isClean);
   }
 
   List<ManifestChunk>? _effectiveRefsChunks(
@@ -1975,23 +2154,15 @@ class _LocalDonorIndexer {
     final targetArt = targetIndex.topLevelByPath[artifact.path];
 
     final bool? archiveClean = artifact.route == RoutingType.archive
-        ? (preservedPaths?.contains(artifact.path) == true ||
-              ZeroCasEngine.isLocalArchiveCleanForPassthrough(
-                existing: existing,
-                sourceArt: artifact,
-                fastCache: fastCache,
-              ))
+        ? _isSourceArchiveDonorClean(artifact, existing)
         : null;
+    final sourceClean =
+        archiveClean ?? _isSourceArtifactClean(artifact, existing, targetArt);
 
-    if (!(archiveClean ??
-        _isSourceArtifactClean(artifact, existing, targetArt))) {
-      final warnMsg =
-          '⚠️ Local file ${existing.path} modified; fetching clean chunk delta from CDN';
-      if (!warnings.contains(warnMsg)) {
-        warnings.add(warnMsg);
-        progress?.log(warnMsg);
-      }
-      if (artifact.route != RoutingType.archive) {
+    if (!sourceClean) {
+      _recordSourceTamperWarningIfNeeded(artifact, existing);
+      if (artifact.route != RoutingType.archive &&
+          artifact.route != RoutingType.cdc) {
         progress?.incrementItems(1, 0, artifact.path);
         return;
       }
@@ -2004,7 +2175,7 @@ class _LocalDonorIndexer {
 
     switch (artifact.route) {
       case RoutingType.cdc:
-        _indexCdcSourceArtifact(artifact, existing);
+        _indexCdcSourceArtifact(artifact, existing, isClean: sourceClean);
       case RoutingType.normalizedCdc:
         _indexNormalizedSourceArtifact(artifact, existing, targetArt);
       case RoutingType.archive:
@@ -2019,12 +2190,36 @@ class _LocalDonorIndexer {
     }
   }
 
+  bool _isSourceArchiveDonorClean(ManifestArtifact artifact, File existing) {
+    if (preservedPaths?.contains(artifact.path) ?? false) return true;
+    if (tamperedKeptPaths?.contains(artifact.path) ?? false) return false;
+    return ZeroCasEngine.isLocalArchiveCleanForPassthrough(
+      existing: existing,
+      sourceArt: artifact,
+      fastCache: fastCache,
+    );
+  }
+
+  void _recordSourceTamperWarningIfNeeded(
+    ManifestArtifact artifact,
+    File existing,
+  ) {
+    if (tamperedKeptPaths?.contains(artifact.path) ?? false) return;
+    final warnMsg =
+        '⚠️ Local file ${existing.path} modified; fetching clean chunk delta from CDN';
+    if (warningSet.add(warnMsg)) {
+      warnings.add(warnMsg);
+      progress?.log(warnMsg);
+    }
+  }
+
   bool _isSourceArtifactClean(
     ManifestArtifact artifact,
     File existing,
     ManifestArtifact? targetArt,
   ) {
-    final isPreserved = preservedPaths?.contains(artifact.path) == true;
+    if (tamperedKeptPaths?.contains(artifact.path) ?? false) return false;
+    final isPreserved = preservedPaths?.contains(artifact.path) ?? false;
     if (isPreserved || artifact.route == RoutingType.archive) return true;
     final isSameAsTarget =
         targetArt != null &&
@@ -2074,27 +2269,46 @@ class _LocalDonorIndexer {
       chunks != null &&
       chunks.any((c) => neededHashes.contains(cleanHashPrefix(c.hash)));
 
-  void _indexCdcSourceArtifact(ManifestArtifact artifact, File existing) {
+  void _indexCdcSourceArtifact(
+    ManifestArtifact artifact,
+    File existing, {
+    required bool isClean,
+  }) {
     if (artifact.chunks != null) {
       int offset = 0;
       for (final c in artifact.chunks!) {
         final clean = cleanHashPrefix(c.hash);
         if (!filterByNeededHashes || neededHashes.contains(clean)) {
-          localChunkIndex.putCanonical(
-            c.hash,
-            LocalChunkSlice(
-              filePath: existing.path,
-              offset: offset,
-              size: c.size,
-              hash: c.hash,
-            ),
-          );
-          claimedHashes.add(clean);
+          _registerCdcChunkSlice(existing, c, offset, isClean: isClean);
         }
         offset += c.size;
       }
     }
     progress?.incrementItems(1, 0, artifact.path);
+  }
+
+  void _registerCdcChunkSlice(
+    File existing,
+    ManifestChunk c,
+    int offset, {
+    required bool isClean,
+  }) {
+    final current = localChunkIndex.getCanonical(c.hash);
+    if (isClean || current == null || !current.isClean) {
+      localChunkIndex.putCanonical(
+        c.hash,
+        LocalChunkSlice(
+          filePath: existing.path,
+          offset: offset,
+          size: c.size,
+          hash: c.hash,
+          isClean: isClean,
+        ),
+      );
+    }
+    if (isClean) {
+      claimedHashes.add(cleanHashPrefix(c.hash));
+    }
   }
 
   void _indexNormalizedSourceArtifact(

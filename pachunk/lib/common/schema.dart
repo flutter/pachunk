@@ -392,12 +392,14 @@ class LocalChunkSlice {
   final int offset;
   final int size;
   final String hash;
+  final bool isClean;
 
   LocalChunkSlice({
     required this.filePath,
     required this.offset,
     required this.size,
     required this.hash,
+    this.isClean = true,
   });
 }
 
