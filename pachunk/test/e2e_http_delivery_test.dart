@@ -1,7 +1,10 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:http2/http2.dart' as h2;
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
@@ -356,6 +359,193 @@ void main() {
       );
       expect(verifyReport.isSuccess, isTrue);
       assertDirectoriesIdentical(freshVerifyDir, srcDir3448, '3.44.8');
+    });
+
+    test('Multiplexed HTTP/2 Range Transport reconstructs 3.44.9 over a single TCP connection', () async {
+      int connectionCount = 0;
+      int streamCount = 0;
+      int rangeStreamCount = 0;
+      final serverConnections = <h2.ServerTransportConnection>[];
+      final serverSockets = <Socket>[];
+
+      final h2ServerSocket = await ServerSocket.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      final serverSub = h2ServerSocket.listen((Socket socket) {
+        connectionCount++;
+        serverSockets.add(socket);
+        final conn = h2.ServerTransportConnection.viaSocket(socket);
+        serverConnections.add(conn);
+        conn.incomingStreams.listen((h2.ServerTransportStream stream) async {
+          streamCount++;
+          String reqPath = '/';
+          String? rangeHeader;
+          await for (final msg in stream.incomingMessages) {
+            if (msg is h2.HeadersStreamMessage) {
+              for (final header in msg.headers) {
+                final name = ascii
+                    .decode(header.name, allowInvalid: true)
+                    .toLowerCase();
+                final value = ascii
+                    .decode(header.value, allowInvalid: true)
+                    .trim();
+                if (name == ':path') {
+                  reqPath = value.split('?').first;
+                } else if (name == 'range') {
+                  rangeHeader = value;
+                }
+              }
+            }
+          }
+
+          final cleanRel = reqPath.replaceFirst(RegExp(r'^/+'), '');
+          final candidates = <File>[
+            File(p.join(serverDir.path, cleanRel)),
+            File(p.join(serverDir.path, 'packs', cleanRel)),
+            File(p.join(serverDir.path, 'manifests', cleanRel)),
+          ];
+          File? resolvedFile;
+          for (final candidate in candidates) {
+            if (candidate.existsSync()) {
+              resolvedFile = candidate;
+              break;
+            }
+          }
+
+          if (resolvedFile == null) {
+            stream.sendHeaders([
+              h2.Header.ascii(':status', '404'),
+            ], endStream: true);
+            return;
+          }
+
+          final fileBytes = resolvedFile.readAsBytesSync();
+          if (rangeHeader != null && rangeHeader.startsWith('bytes=')) {
+            rangeStreamCount++;
+            final spec = rangeHeader.substring('bytes='.length).trim();
+            final parts = spec.split('-');
+            final start = int.parse(parts[0]);
+            final rawEnd = int.parse(parts[1]);
+            final end = rawEnd >= fileBytes.length
+                ? fileBytes.length - 1
+                : rawEnd;
+            final slice = Uint8List.sublistView(fileBytes, start, end + 1);
+            stream.sendHeaders([
+              h2.Header.ascii(':status', '206'),
+              h2.Header.ascii('accept-ranges', 'bytes'),
+              h2.Header.ascii(
+                'content-range',
+                'bytes $start-$end/${fileBytes.length}',
+              ),
+              h2.Header.ascii('content-length', '${slice.length}'),
+            ]);
+            stream.sendData(slice);
+            await stream.outgoingMessages.close();
+          } else {
+            stream.sendHeaders([
+              h2.Header.ascii(':status', '200'),
+              h2.Header.ascii('accept-ranges', 'bytes'),
+              h2.Header.ascii('content-length', '${fileBytes.length}'),
+            ]);
+            stream.sendData(fileBytes);
+            await stream.outgoingMessages.close();
+          }
+        });
+      });
+
+      final clientSockets = <Socket>[];
+      final h2Downloader = PackDownloader(
+        tracer: tracer,
+        h2ConnectionFactory: (Uri uri) async {
+          final socket = await Socket.connect(uri.host, uri.port);
+          socket.setOption(SocketOption.tcpNoDelay, true);
+          clientSockets.add(socket);
+          return h2.ClientTransportConnection.viaSocket(
+            socket,
+            settings: PackDownloader.defaultH2ClientSettings,
+          );
+        },
+      );
+
+      try {
+        // Seed local CAS with 3.44.7 first so 3.44.9 fetches non-contiguous delta ranges
+        final seedReport = await downloader.downloadRelease(
+          serverUrl: server.url,
+          version: '3.44.7',
+          clientDb: clientDb,
+          outputDir: clientInstallDir,
+        );
+        expect(seedReport.isSuccess, isTrue);
+
+        final h2ServerUrl = Uri.parse(
+          'https://127.0.0.1:${h2ServerSocket.port}',
+        );
+        final manifest3449File = File(
+          p.join(tempDir.path, 'h2_manifest_3.44.9.db'),
+        );
+        await h2Downloader.fetchManifest(
+          serverUrl: h2ServerUrl,
+          version: '3.44.9',
+          destinationFile: manifest3449File,
+        );
+        clientDb.importManifestDb(manifest3449File.path);
+
+        final missingChunks3449 = clientDb.getMissingChunks('3.44.9');
+        expect(missingChunks3449.length, greaterThan(1));
+
+        final downloadStats = await h2Downloader.downloadMissingChunks(
+          serverUrl: h2ServerUrl,
+          version: '3.44.9',
+          missingChunks: missingChunks3449,
+          clientDb: clientDb,
+          packUrl: '/packs/3.44.9.pack',
+          maxConcurrentRequests: 8,
+          coalesceGapThreshold: 0,
+        );
+
+        expect(downloadStats.totalChunks, equals(missingChunks3449.length));
+        expect(downloadStats.httpRequests, greaterThan(1));
+        expect(
+          connectionCount,
+          equals(1),
+          reason: 'All HTTP/2 Range streams must be multiplexed over a single TCP connection',
+        );
+        expect(
+          streamCount,
+          greaterThan(1),
+          reason:
+              'Multiple HTTP/2 streams must be multiplexed over the connection',
+        );
+        expect(
+          rangeStreamCount,
+          greaterThan(1),
+          reason: 'Multiple concurrent Range requests must be served over HTTP/2 streams',
+        );
+
+        final h2InstallDir = Directory(
+          p.join(tempDir.path, 'h2_installed_3.44.9'),
+        )..createSync(recursive: true);
+        final report3449 = await clientDb.reconstructVersion(
+          '3.44.9',
+          h2InstallDir,
+        );
+        expect(report3449.isSuccess, isTrue);
+        expect(report3449.failed, equals(0));
+        assertDirectoriesIdentical(h2InstallDir, srcDir3449, '3.44.9');
+      } finally {
+        h2Downloader.close();
+        await serverSub.cancel();
+        for (final conn in serverConnections) {
+          unawaited(conn.terminate().catchError((_) {}));
+        }
+        for (final s in [...serverSockets, ...clientSockets]) {
+          try {
+            s.destroy();
+          } catch (_) {}
+        }
+        await h2ServerSocket.close();
+      }
     });
 
     test(

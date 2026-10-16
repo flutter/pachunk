@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:clock/clock.dart';
+import 'package:http2/http2.dart' as h2;
 import 'package:path/path.dart' as p;
 
 import '../ci/flutter_precacher.dart';
@@ -21,6 +22,16 @@ import '../src/ffi/crypto_ffi.dart';
 import '../src/ffi/libdeflate_ffi.dart';
 import '../tri_path_dispatcher.dart';
 import 'client_cas_db.dart';
+
+typedef H2ConnectionFactory = Future<h2.ClientTransportConnection?> Function(
+  Uri uri,
+);
+
+typedef BadCertificateHandler = bool Function(
+  X509Certificate cert,
+  String host,
+  int port,
+);
 
 typedef _DownloadedChunk = ({
   Uint8List hashBlob,
@@ -102,11 +113,35 @@ class PackDownloader {
   static const int kMaxPackHeaderBytes =
       kPackHeaderFixedSize + kMaxPackHeaderSectionBytes * 2;
 
+  /// Default HTTP/2 per-stream flow-control window size (64 MiB).
+  static const int kDefaultH2StreamWindowSize = 64 * 1024 * 1024;
+
+  /// Default HTTP/2 connection-level flow-control window size (64 MiB).
+  static const int kDefaultH2ConnectionWindowSize = 64 * 1024 * 1024;
+
+  /// Default HTTP/2 maximum inbound frame payload size (1 MiB).
+  static const int kDefaultH2MaxFrameSize = 1024 * 1024;
+
+  /// Default HTTP/2 client settings for high-BDP multiplexed range transport.
+  static const h2.ClientSettings defaultH2ClientSettings = h2.ClientSettings(
+    streamWindowSize: kDefaultH2StreamWindowSize,
+    connectionWindowSize: kDefaultH2ConnectionWindowSize,
+    maxFrameSize: kDefaultH2MaxFrameSize,
+  );
+
   final HttpClient httpClient;
   final TraceRecorder? tracer;
   final WorkerPool workerPool;
   final bool allowCrossOriginPackUrl;
   final int maxRetries;
+  final SecurityContext? securityContext;
+  final BadCertificateHandler? onBadCertificate;
+  final H2ConnectionFactory? h2ConnectionFactory;
+  final Duration connectionTimeout;
+  final Map<String, _PooledH2Connection> _h2Pool = {};
+  final Map<String, Future<_PooledH2Connection?>> _h2Connecting = {};
+  final Set<String> _h1FallbackOrigins = {};
+  bool _isClosed = false;
   int lastManifestWireBytes = 0;
   List<SourcePackageEntry> lastPackHeaderSourcePackages = const [];
   Map<String, String> lastPackHeaderInfoBlock = const {};
@@ -117,17 +152,298 @@ class PackDownloader {
     WorkerPool? workerPool,
     this.allowCrossOriginPackUrl = false,
     this.maxRetries = 3,
-  }) : httpClient = httpClient ?? _createDefaultHttpClient(),
+    this.securityContext,
+    this.onBadCertificate,
+    this.h2ConnectionFactory,
+    this.connectionTimeout = const Duration(seconds: 30),
+  }) : httpClient =
+           httpClient ??
+           _createDefaultHttpClient(
+             securityContext: securityContext,
+             onBadCertificate: onBadCertificate,
+             connectionTimeout: connectionTimeout,
+           ),
        workerPool = workerPool ?? WorkerPool();
 
-  static HttpClient _createDefaultHttpClient() => HttpClient()
-    ..maxConnectionsPerHost = 64
-    ..connectionTimeout = const Duration(seconds: 30)
-    ..idleTimeout = const Duration(seconds: 15);
+  static HttpClient _createDefaultHttpClient({
+    SecurityContext? securityContext,
+    BadCertificateHandler? onBadCertificate,
+    Duration connectionTimeout = const Duration(seconds: 30),
+  }) {
+    final client = HttpClient(context: securityContext)
+      ..maxConnectionsPerHost = 64
+      ..connectionTimeout = connectionTimeout
+      ..idleTimeout = const Duration(seconds: 15);
+    if (onBadCertificate != null) {
+      client.badCertificateCallback = onBadCertificate;
+    }
+    return client;
+  }
 
-  /// Closes underlying HTTP client resources.
+  /// Closes underlying HTTP client and pooled HTTP/2 transport resources.
   void close() {
+    _isClosed = true;
+    final pooledConnections = _h2Pool.values.toList();
+    _h2Pool.clear();
+    _h2Connecting.clear();
+    _h1FallbackOrigins.clear();
+    for (final pooled in pooledConnections) {
+      pooled.dispose();
+    }
     httpClient.close(force: true);
+  }
+
+  static const int _kMaxRedirects = 5;
+
+  static String _originKey(Uri uri) =>
+      '${uri.scheme.toLowerCase()}://${uri.host.toLowerCase()}:${uri.port}';
+
+  bool _shouldAttemptH2(Uri uri) =>
+      !_isClosed &&
+      (h2ConnectionFactory != null || uri.scheme.toLowerCase() == 'https');
+
+  Future<_PooledH2Connection?> _getOrConnectH2(Uri uri) async {
+    if (!_shouldAttemptH2(uri)) return null;
+    final key = _originKey(uri);
+    if (_h1FallbackOrigins.contains(key)) return null;
+
+    final existing = _h2Pool[key];
+    if (existing != null) {
+      if (!existing.isDead) return existing;
+      _evictH2Connection(key, existing);
+    }
+
+    final pending = _h2Connecting[key];
+    if (pending != null) {
+      return _awaitPendingH2(pending);
+    }
+
+    final connectFuture = _h2Connecting[key] = _establishH2Connection(key, uri);
+    try {
+      return await connectFuture;
+    } finally {
+      if (identical(_h2Connecting[key], connectFuture)) {
+        unawaited(_h2Connecting.remove(key));
+      }
+    }
+  }
+
+  static Future<_PooledH2Connection?> _awaitPendingH2(
+    Future<_PooledH2Connection?> pending,
+  ) async {
+    final joined = await pending;
+    return (joined != null && !joined.isDead) ? joined : null;
+  }
+
+  Future<_PooledH2Connection?> _establishH2Connection(
+    String key,
+    Uri uri,
+  ) async {
+    if (_isClosed) return null;
+    if (h2ConnectionFactory != null) {
+      return _establishFactoryH2Connection(key, uri);
+    }
+    return _establishTlsH2Connection(key, uri);
+  }
+
+  Future<_PooledH2Connection?> _establishFactoryH2Connection(
+    String key,
+    Uri uri,
+  ) async {
+    final conn = await h2ConnectionFactory!(uri);
+    if (conn == null) {
+      if (!_isClosed) _h1FallbackOrigins.add(key);
+      return null;
+    }
+    final pooled = _PooledH2Connection(connection: conn, socket: null);
+    return _registerEstablishedH2Connection(key, pooled);
+  }
+
+  Future<_PooledH2Connection?> _establishTlsH2Connection(
+    String key,
+    Uri uri,
+  ) async {
+    SecureSocket? socket;
+    try {
+      socket = await SecureSocket.connect(
+        uri.host,
+        uri.port,
+        context: securityContext,
+        supportedProtocols: const ['h2', 'http/1.1'],
+        onBadCertificate: onBadCertificate != null
+            ? (cert) => onBadCertificate!(cert, uri.host, uri.port)
+            : null,
+        timeout: connectionTimeout,
+      );
+      if (_isClosed || socket.selectedProtocol != 'h2') {
+        if (!_isClosed) _h1FallbackOrigins.add(key);
+        _PooledH2Connection.destroySocketQuietly(socket);
+        return null;
+      }
+      _configureTcpNoDelay(socket);
+      final conn = h2.ClientTransportConnection.viaSocket(
+        socket,
+        settings: defaultH2ClientSettings,
+      );
+      final pooled = _PooledH2Connection(connection: conn, socket: socket);
+      return _registerEstablishedH2Connection(key, pooled);
+    } on TlsException {
+      return _fallbackToH1OnConnectError(key, socket);
+    } on SocketException {
+      return _fallbackToH1OnConnectError(key, socket);
+    } catch (_) {
+      _PooledH2Connection.destroySocketQuietly(socket);
+      rethrow;
+    }
+  }
+
+  _PooledH2Connection? _fallbackToH1OnConnectError(String key, Socket? socket) {
+    _PooledH2Connection.destroySocketQuietly(socket);
+    if (!_isClosed) _h1FallbackOrigins.add(key);
+    return null;
+  }
+
+  static void _configureTcpNoDelay(Socket socket) {
+    try {
+      socket.setOption(SocketOption.tcpNoDelay, true);
+    } catch (_) {}
+  }
+
+  _PooledH2Connection? _registerEstablishedH2Connection(
+    String key,
+    _PooledH2Connection candidate,
+  ) {
+    if (_isClosed || _h1FallbackOrigins.contains(key)) {
+      candidate.dispose();
+      return null;
+    }
+    final existing = _h2Pool[key];
+    if (existing != null && !existing.isDead) {
+      if (!identical(existing, candidate)) {
+        candidate.dispose();
+      }
+      return existing;
+    }
+    if (existing != null && !identical(existing, candidate)) {
+      existing.dispose();
+    }
+    _h2Pool[key] = candidate;
+    return candidate;
+  }
+
+  void _evictH2Connection(String key, _PooledH2Connection pooled) {
+    if (identical(_h2Pool[key], pooled)) {
+      _h2Pool.remove(key);
+    }
+    pooled.dispose();
+  }
+
+  static bool _isRedirectStatus(int statusCode) =>
+      statusCode == HttpStatus.movedPermanently ||
+      statusCode == HttpStatus.found ||
+      statusCode == HttpStatus.seeOther ||
+      statusCode == HttpStatus.temporaryRedirect ||
+      statusCode == HttpStatus.permanentRedirect;
+
+  Future<_HttpStreamResponse> _openGetStream(
+    Uri uri, {
+    String? rangeHeader,
+  }) async {
+    var currentUri = uri;
+    for (int redirects = 0; redirects <= _kMaxRedirects; redirects++) {
+      final res = await _openSingleGetStream(
+        currentUri,
+        rangeHeader: rangeHeader,
+      );
+      final loc = res.location;
+      if (!_isRedirectStatus(res.statusCode) || loc == null || loc.isEmpty) {
+        return res;
+      }
+      await res.abort();
+      if (redirects == _kMaxRedirects) {
+        throw RedirectException(
+          'Redirect limit exceeded ($_kMaxRedirects)',
+          const [],
+        );
+      }
+      currentUri = currentUri.resolve(loc);
+    }
+    throw StateError('Unreachable');
+  }
+
+  Future<_HttpStreamResponse> _openSingleGetStream(
+    Uri uri, {
+    String? rangeHeader,
+  }) async {
+    final headers = _H2StreamExchange.buildRequestHeaders(
+      uri,
+      rangeHeader: rangeHeader,
+    );
+    var pooled = await _getOrConnectH2(uri);
+    if (pooled == null) {
+      return _openH1GetStream(uri, rangeHeader: rangeHeader);
+    }
+    var stream = await _acquireH2StreamOrEvict(uri, pooled, headers);
+    if (stream == null) {
+      pooled = await _getOrConnectH2(uri);
+      if (pooled == null) {
+        return _openH1GetStream(uri, rangeHeader: rangeHeader);
+      }
+      stream = await _acquireH2StreamOrEvict(uri, pooled, headers);
+      if (stream == null) {
+        throw h2.TransportException(
+          'HTTP/2 connection to ${_originKey(uri)} is not open',
+        );
+      }
+    }
+    final activePooled = pooled;
+    final exchange = _H2StreamExchange(
+      uri: uri,
+      stream: stream,
+      pooled: activePooled,
+      onTransportError: () => _evictH2Connection(_originKey(uri), activePooled),
+    );
+    return exchange.openAndReadHeaders();
+  }
+
+  Future<h2.ClientTransportStream?> _acquireH2StreamOrEvict(
+    Uri uri,
+    _PooledH2Connection pooled,
+    List<h2.Header> headers,
+  ) async {
+    try {
+      final stream = await pooled.acquireStream(headers, endStream: true);
+      if (stream == null) {
+        _evictH2Connection(_originKey(uri), pooled);
+      }
+      return stream;
+    } catch (_) {
+      _evictH2Connection(_originKey(uri), pooled);
+      rethrow;
+    }
+  }
+
+  Future<_HttpStreamResponse> _openH1GetStream(
+    Uri uri, {
+    String? rangeHeader,
+  }) async {
+    final req = await httpClient.getUrl(uri);
+    if (rangeHeader != null) {
+      req.headers.set(HttpHeaders.rangeHeader, rangeHeader);
+    }
+    final res = await req.close();
+    return _HttpStreamResponse(
+      statusCode: res.statusCode,
+      contentLength: res.contentLength,
+      body: res,
+      abort: () async {
+        try {
+          await res.drain<void>();
+        } on StateError {
+          // Response stream was already listened to.
+        }
+      },
+    );
   }
 
   /// Extracts the expected `manifest_sha256` (or manifest `sha256`) for any of
@@ -307,10 +623,9 @@ class PackDownloader {
     List<String> versionsToTry,
   ) async {
     try {
-      final req = await httpClient.getUrl(uri);
-      final res = await req.close();
+      final res = await _openGetStream(uri);
       if (res.statusCode != HttpStatus.ok) {
-        await res.drain<void>();
+        await res.abort();
         return null;
       }
       final bytes = await _readResponseBytesBounded(
@@ -351,8 +666,7 @@ class PackDownloader {
   ) async {
     for (final uri in candidateUris) {
       try {
-        final req = await httpClient.getUrl(uri);
-        final res = await req.close();
+        final res = await _openGetStream(uri);
         if (res.statusCode == HttpStatus.ok) {
           final bytes = await _readResponseBytesBounded(
             res,
@@ -361,7 +675,7 @@ class PackDownloader {
           );
           return (bytes, uri);
         }
-        await res.drain<void>();
+        await res.abort();
       } on StateError {
         rethrow;
       } catch (_) {}
@@ -458,22 +772,22 @@ class PackDownloader {
       : payload.decompressedBytes;
 
   static Future<Uint8List> _readResponseBytesBounded(
-    HttpClientResponse response,
+    _HttpStreamResponse response,
     int maxBytes,
     String label,
   ) async {
     if (response.contentLength > maxBytes) {
-      await response.drain<void>();
+      await response.abort();
       throw StateError(
         '$label response content-length (${response.contentLength}) exceeds maximum allowed $maxBytes bytes',
       );
     }
     final bb = BytesBuilder(copy: false);
     int total = 0;
-    await for (final chunk in response) {
+    await for (final chunk in response.body) {
       total += chunk.length;
       if (total > maxBytes) {
-        await response.drain<void>();
+        await response.abort();
         throw StateError(
           '$label response stream exceeded maximum allowed $maxBytes bytes',
         );
@@ -627,9 +941,7 @@ class PackDownloader {
   ) async {
     for (final uri in targetUris) {
       try {
-        final req = await httpClient.getUrl(uri);
-        req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-65535');
-        final res = await req.close();
+        final res = await _openGetStream(uri, rangeHeader: 'bytes=0-65535');
         if (res.statusCode == HttpStatus.partialContent ||
             res.statusCode == HttpStatus.ok) {
           final bytes = await _readResponseBytesBounded(
@@ -639,7 +951,7 @@ class PackDownloader {
           );
           return (bytes, uri);
         }
-        await res.drain<void>();
+        await res.abort();
       } on StateError {
         rethrow;
       } catch (_) {}
@@ -660,21 +972,19 @@ class PackDownloader {
         'Packfile header size $expectedHeaderSize exceeds maximum allowed $kMaxPackHeaderBytes bytes',
       );
     }
-    final req2 = await httpClient.getUrl(matchedUri);
-    req2.headers.set(
-      HttpHeaders.rangeHeader,
-      'bytes=${initialBytes.length}-${expectedHeaderSize - 1}',
+    final res2 = await _openGetStream(
+      matchedUri,
+      rangeHeader: 'bytes=${initialBytes.length}-${expectedHeaderSize - 1}',
     );
-    final res2 = await req2.close();
 
     if (res2.statusCode == HttpStatus.ok) {
-      await res2.drain<void>();
+      await res2.abort();
       throw StateError(
         'Server returned HTTP 200 OK instead of 206 Partial Content for non-zero pack header range [${initialBytes.length}..${expectedHeaderSize - 1}] from $matchedUri',
       );
     }
     if (res2.statusCode != HttpStatus.partialContent) {
-      await res2.drain<void>();
+      await res2.abort();
       throw HttpException(
         'Failed to fetch packfile TOC from $matchedUri (HTTP ${res2.statusCode})',
         uri: matchedUri,
@@ -1093,13 +1403,15 @@ class PackDownloader {
   Future<Uri> _probeWorkingPackUri(List<Uri> targetUris) async {
     for (final uri in targetUris) {
       try {
-        final testReq = await httpClient.getUrl(uri);
-        testReq.headers.set(HttpHeaders.rangeHeader, 'bytes=0-0');
-        final testRes = await testReq.close();
+        final testRes = await _openGetStream(uri, rangeHeader: 'bytes=0-0');
         final ok =
             testRes.statusCode == HttpStatus.partialContent ||
             testRes.statusCode == HttpStatus.ok;
-        await testRes.drain<void>();
+        if (testRes.statusCode == HttpStatus.partialContent) {
+          await testRes.body.drain<void>();
+        } else {
+          await testRes.abort();
+        }
         if (ok) return uri;
       } catch (_) {}
     }
@@ -1313,7 +1625,8 @@ class PackDownloader {
     return error is SocketException ||
         error is TimeoutException ||
         error is HandshakeException ||
-        error is HttpException;
+        error is HttpException ||
+        error is h2.TransportException;
   }
 
   Future<List<_DownloadedChunk>> _downloadRangeOnce(
@@ -1326,12 +1639,10 @@ class PackDownloader {
       throw StateError('Invalid byte range [${group.start}..${group.end}]');
     }
     final expectedRangeLen = group.end - group.start + 1;
-    final req = await httpClient.getUrl(targetUri);
-    req.headers.set(
-      HttpHeaders.rangeHeader,
-      'bytes=${group.start}-${group.end}',
+    final res = await _openGetStream(
+      targetUri,
+      rangeHeader: 'bytes=${group.start}-${group.end}',
     );
-    final res = await req.close();
     await _validateRangeResponseStatus(res, targetUri, group);
 
     final (rangeOffHeap, rangeBytesLen) = await _readRangeIntoOffHeap(
@@ -1362,12 +1673,12 @@ class PackDownloader {
   }
 
   static Future<void> _validateRangeResponseStatus(
-    HttpClientResponse res,
+    _HttpStreamResponse res,
     Uri targetUri,
     _CoalescedRange group,
   ) async {
     if (res.statusCode == HttpStatus.ok && group.start > 0) {
-      await res.drain<void>();
+      await res.abort();
       throw StateError(
         'Server returned HTTP 200 OK instead of 206 Partial Content for non-zero range [${group.start}..${group.end}]',
       );
@@ -1377,7 +1688,7 @@ class PackDownloader {
       return;
     }
     final status = res.statusCode;
-    await res.drain<void>();
+    await res.abort();
     final msg =
         'Failed range request [${group.start}..${group.end}] from $targetUri (HTTP $status)';
     if (status >= 400 && status < 500 && status != 408 && status != 429) {
@@ -1387,13 +1698,13 @@ class PackDownloader {
   }
 
   static Future<(OffHeapBuffer, int)> _readRangeIntoOffHeap(
-    HttpClientResponse res,
+    _HttpStreamResponse res,
     Uri targetUri,
     int expectedRangeLen,
   ) async {
     final isPartial = res.statusCode == HttpStatus.partialContent;
     if (isPartial && res.contentLength > expectedRangeLen) {
-      await res.drain<void>();
+      await res.abort();
       throw StateError(
         'Range response content-length (${res.contentLength}) exceeded requested range length $expectedRangeLen from $targetUri',
       );
@@ -1406,16 +1717,16 @@ class PackDownloader {
     int rangeBytesLen = 0;
 
     try {
-      await for (final chunk in res) {
+      await for (final chunk in res.body) {
         if (isPartial && rangeBytesLen + chunk.length > expectedRangeLen) {
-          await res.drain<void>();
+          await res.abort();
           throw StateError(
             'Streamed bytes exceeded expected range length $expectedRangeLen from $targetUri',
           );
         }
         final remaining = expectedRangeLen - rangeBytesLen;
         if (remaining <= 0) {
-          await res.drain<void>();
+          await res.abort();
           break;
         }
         final copyLen = math.min(chunk.length, remaining);
@@ -1432,7 +1743,7 @@ class PackDownloader {
         );
         rangeBytesLen += copyLen;
         if (!isPartial && rangeBytesLen >= expectedRangeLen) {
-          await res.drain<void>();
+          await res.abort();
           break;
         }
       }
@@ -1831,6 +2142,303 @@ class _DbChunkAccumulator {
       metadata: MetadataDownloadStats(
         tocWireBytes: header != null ? header.compressedTocSize + 16 : 0,
       ),
+    );
+  }
+}
+
+class _HttpStreamResponse {
+  final int statusCode;
+  final int contentLength;
+  final String? location;
+  final Stream<List<int>> body;
+  final Future<void> Function() abort;
+
+  _HttpStreamResponse({
+    required this.statusCode,
+    required this.contentLength,
+    this.location,
+    required this.body,
+    required this.abort,
+  });
+}
+
+class _PooledH2Connection {
+  final h2.ClientTransportConnection connection;
+  final Socket? socket;
+  final List<Completer<void>> _streamSlotWaiters = [];
+  int activeStreams = 0;
+  bool isEvicted = false;
+
+  _PooledH2Connection({required this.connection, required this.socket});
+
+  bool get isDead => isEvicted || (!connection.isOpen && activeStreams <= 0);
+
+  Future<h2.ClientTransportStream?> acquireStream(
+    List<h2.Header> headers, {
+    bool endStream = true,
+  }) async {
+    while (!isEvicted && !isDead) {
+      if (connection.isOpen) {
+        return _makeStreamWithReservedSlot(headers, endStream: endStream);
+      }
+      final waiter = Completer<void>();
+      _streamSlotWaiters.add(waiter);
+      await waiter.future;
+    }
+    return null;
+  }
+
+  h2.ClientTransportStream _makeStreamWithReservedSlot(
+    List<h2.Header> headers, {
+    required bool endStream,
+  }) {
+    activeStreams++;
+    try {
+      final stream = connection.makeRequest(headers, endStream: endStream);
+      if (connection.isOpen && _streamSlotWaiters.isNotEmpty) {
+        _wakeOneWaiter();
+      }
+      return stream;
+    } catch (e) {
+      if (activeStreams > 0) activeStreams--;
+      if (isDead || isEvicted) {
+        _wakeAllWaiters();
+      }
+      if (e is StateError) {
+        throw h2.TransportException(e.message);
+      }
+      rethrow;
+    }
+  }
+
+  void _wakeOneWaiter() {
+    while (_streamSlotWaiters.isNotEmpty) {
+      final next = _streamSlotWaiters.removeAt(0);
+      if (!next.isCompleted) {
+        next.complete();
+        return;
+      }
+    }
+  }
+
+  void _wakeAllWaiters() {
+    while (_streamSlotWaiters.isNotEmpty) {
+      final next = _streamSlotWaiters.removeAt(0);
+      if (!next.isCompleted) {
+        next.complete();
+      }
+    }
+  }
+
+  void releaseStreamSlot() {
+    if (activeStreams > 0) {
+      activeStreams--;
+    }
+    if (isDead || isEvicted) {
+      _wakeAllWaiters();
+    } else if (connection.isOpen && _streamSlotWaiters.isNotEmpty) {
+      scheduleMicrotask(_wakeAfterRelease);
+    }
+  }
+
+  void _wakeAfterRelease() {
+    if (isDead || isEvicted) {
+      _wakeAllWaiters();
+    } else if (connection.isOpen) {
+      _wakeOneWaiter();
+    }
+  }
+
+  void dispose() {
+    if (isEvicted) return;
+    isEvicted = true;
+    _wakeAllWaiters();
+    final closeFuture = activeStreams == 0
+        ? connection.finish()
+        : connection.terminate();
+    unawaited(
+      closeFuture.catchError((_) {}).whenComplete(() {
+        destroySocketQuietly(socket);
+      }),
+    );
+  }
+
+  static void destroySocketQuietly(Socket? socket) {
+    if (socket == null) return;
+    try {
+      socket.destroy();
+    } catch (_) {}
+  }
+}
+
+class _H2StreamExchange {
+  final Uri uri;
+  final h2.ClientTransportStream stream;
+  final _PooledH2Connection pooled;
+  final void Function() onTransportError;
+
+  final Completer<({int statusCode, int contentLength, String? location})>
+  _headersCompleter =
+      Completer<({int statusCode, int contentLength, String? location})>();
+  late final StreamController<List<int>> _bodyController =
+      StreamController<List<int>>(
+        onPause: () => _subscription?.pause(),
+        onResume: () => _subscription?.resume(),
+        onCancel: _abort,
+      );
+  StreamSubscription<h2.StreamMessage>? _subscription;
+  bool _cleanedUp = false;
+
+  _H2StreamExchange({
+    required this.uri,
+    required this.stream,
+    required this.pooled,
+    required this.onTransportError,
+  });
+
+  Future<_HttpStreamResponse> openAndReadHeaders() async {
+    try {
+      _subscription = stream.incomingMessages.listen(
+        _onMessage,
+        onError: _onError,
+        onDone: _onDone,
+        cancelOnError: true,
+      );
+      final parsed = await _headersCompleter.future;
+      return _HttpStreamResponse(
+        statusCode: parsed.statusCode,
+        contentLength: parsed.contentLength,
+        location: parsed.location,
+        body: _bodyController.stream,
+        abort: _abort,
+      );
+    } catch (e) {
+      await _cleanup(terminateStream: true);
+      if (!pooled.connection.isOpen || e is! h2.StreamTransportException) {
+        onTransportError();
+      }
+      if (e is StateError) {
+        throw h2.TransportException(e.message);
+      }
+      rethrow;
+    }
+  }
+
+  void _onMessage(h2.StreamMessage msg) {
+    if (msg is h2.HeadersStreamMessage) {
+      if (_headersCompleter.isCompleted) return;
+      final extracted = _extractStatusAndLength(msg.headers);
+      final status = extracted.statusCode;
+      if (status != null && (status < 100 || status >= 200)) {
+        _headersCompleter.complete((
+          statusCode: status,
+          contentLength: extracted.contentLength,
+          location: extracted.location,
+        ));
+      }
+    } else if (msg is h2.DataStreamMessage) {
+      if (msg.bytes.isNotEmpty && !_bodyController.isClosed) {
+        _bodyController.add(msg.bytes);
+      }
+    }
+  }
+
+  void _onError(Object error, StackTrace stackTrace) {
+    if (!pooled.connection.isOpen || error is! h2.StreamTransportException) {
+      onTransportError();
+    }
+    final wrapped = error is StateError
+        ? h2.TransportException(error.message)
+        : error;
+    if (!_headersCompleter.isCompleted) {
+      _headersCompleter.completeError(wrapped, stackTrace);
+    } else if (!_bodyController.isClosed) {
+      _bodyController.addError(wrapped, stackTrace);
+    }
+    unawaited(_cleanup(terminateStream: false));
+  }
+
+  void _onDone() {
+    if (!_headersCompleter.isCompleted) {
+      onTransportError();
+      _headersCompleter.completeError(
+        h2.TransportException(
+          'HTTP/2 stream closed without response status headers from $uri',
+        ),
+      );
+    }
+    unawaited(_cleanup(terminateStream: false));
+  }
+
+  Future<void> _abort() => _cleanup(terminateStream: true);
+
+  Future<void> _cleanup({required bool terminateStream}) async {
+    if (_cleanedUp) return;
+    _cleanedUp = true;
+    if (terminateStream) {
+      _terminateStreamQuietly(stream);
+    }
+    final sub = _subscription;
+    _subscription = null;
+    if (!_bodyController.isClosed) {
+      unawaited(_bodyController.close());
+    }
+    pooled.releaseStreamSlot();
+    if (sub != null) {
+      try {
+        await sub.cancel();
+      } catch (_) {}
+    }
+  }
+
+  static void _terminateStreamQuietly(h2.ClientTransportStream? stream) {
+    if (stream == null) return;
+    try {
+      stream.terminate();
+    } catch (_) {}
+  }
+
+  static List<h2.Header> buildRequestHeaders(
+    Uri targetUri, {
+    String? rangeHeader,
+  }) {
+    final path = targetUri.path.isEmpty ? '/' : targetUri.path;
+    final pathWithQuery = targetUri.hasQuery
+        ? '$path?${targetUri.query}'
+        : path;
+    final authority = targetUri.authority.isNotEmpty
+        ? targetUri.authority
+        : targetUri.host;
+    return <h2.Header>[
+      h2.Header.ascii(':method', 'GET'),
+      h2.Header.ascii(':path', pathWithQuery),
+      h2.Header.ascii(':scheme', targetUri.scheme.toLowerCase()),
+      h2.Header.ascii(':authority', authority),
+      if (rangeHeader != null) h2.Header.ascii('range', rangeHeader),
+      h2.Header.ascii('accept-encoding', 'identity'),
+    ];
+  }
+
+  static ({int? statusCode, int contentLength, String? location})
+  _extractStatusAndLength(List<h2.Header> headers) {
+    int? statusCode;
+    int contentLength = -1;
+    String? location;
+    for (final header in headers) {
+      final name = ascii.decode(header.name, allowInvalid: true).toLowerCase();
+      final value = ascii.decode(header.value, allowInvalid: true).trim();
+      if (name == ':status') {
+        statusCode = int.tryParse(value);
+      } else if (name == 'content-length') {
+        contentLength = int.tryParse(value) ?? -1;
+      } else if (name == 'location' && value.isNotEmpty) {
+        location = value;
+      }
+    }
+    return (
+      statusCode: statusCode,
+      contentLength: contentLength,
+      location: location,
     );
   }
 }

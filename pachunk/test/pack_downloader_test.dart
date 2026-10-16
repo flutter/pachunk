@@ -1,6 +1,9 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:http2/http2.dart' as h2;
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
@@ -15,6 +18,8 @@ import 'package:pachunk/common/packfile.dart';
 import 'package:pachunk/common/schema.dart';
 import 'package:pachunk/manifest_model.dart';
 import 'package:pachunk/server/pack_server.dart';
+import 'package:pachunk/src/ffi/zstd_ffi.dart';
+import 'package:pachunk/xxh3_128.dart';
 
 void main() {
   group('PackDownloader Unit Tests', () {
@@ -622,6 +627,471 @@ void main() {
         throwsA(isA<ManifestVerificationException>()),
       );
       expect(destFile.existsSync(), isFalse);
+    });
+
+    test('HTTP/2 transport falls back to HTTP/1.1 when h2ConnectionFactory returns null and reconnects on mid-flight GOAWAY/503', () async {
+      // 1. Fallback to HTTP/1.1 when h2ConnectionFactory returns null
+      int factoryCalls = 0;
+      final fallbackDownloader = PackDownloader(
+        h2ConnectionFactory: (_) async {
+          factoryCalls++;
+          return null;
+        },
+      );
+      addTearDown(fallbackDownloader.close);
+
+      final fallbackOut = Directory(p.join(tempDir.path, 'fallback_out'))
+        ..createSync();
+      final fallbackReport = await fallbackDownloader.downloadRelease(
+        serverUrl: server.url,
+        version: '1.0.0',
+        clientDb: clientDb,
+        outputDir: fallbackOut,
+      );
+      expect(fallbackReport.isSuccess, isTrue);
+      expect(
+        factoryCalls,
+        equals(1),
+        reason: 'Origin fallback to HTTP/1.1 should be cached after first negotiation',
+      );
+
+      // 2. Reconnects and retries when HTTP/2 stream returns 503 or connection terminates
+      final packBytes = File(p.join(serverDir.path, '1.0.0.pack'))
+          .readAsBytesSync();
+      final header = PackfileReader.parseHeader(packBytes);
+      final entry = header.entries.first;
+
+      int h2ConnCount = 0;
+      int rangeAttempts = 0;
+      final serverConns = <h2.ServerTransportConnection>[];
+      final sockets = <Socket>[];
+      final h2Server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() async {
+        for (final c in serverConns) {
+          unawaited(c.terminate().catchError((_) {}));
+        }
+        for (final s in sockets) {
+          try {
+            s.destroy();
+          } catch (_) {}
+        }
+        await h2Server.close();
+      });
+
+      h2Server.listen((Socket socket) {
+        h2ConnCount++;
+        sockets.add(socket);
+        final conn = h2.ServerTransportConnection.viaSocket(socket);
+        serverConns.add(conn);
+        conn.incomingStreams.listen((h2.ServerTransportStream stream) async {
+          String? rangeHeader;
+          await for (final msg in stream.incomingMessages) {
+            if (msg is h2.HeadersStreamMessage) {
+              for (final hdr in msg.headers) {
+                final name = ascii
+                    .decode(hdr.name, allowInvalid: true)
+                    .toLowerCase();
+                if (name == 'range') {
+                  rangeHeader = ascii
+                      .decode(hdr.value, allowInvalid: true)
+                      .trim();
+                }
+              }
+              break;
+            }
+          }
+          if (rangeHeader == 'bytes=0-0') {
+            stream.sendHeaders([
+              h2.Header.ascii(':status', '206'),
+              h2.Header.ascii('content-length', '1'),
+            ]);
+            stream.sendData([packBytes[0]], endStream: true);
+            return;
+          }
+          if (rangeHeader != null && rangeAttempts == 0) {
+            rangeAttempts++;
+            // Simulate transient 503 + GOAWAY on first range attempt
+            stream.sendHeaders([
+              h2.Header.ascii(':status', '503'),
+            ], endStream: true);
+            unawaited(conn.finish().catchError((_) {}));
+            return;
+          }
+          if (rangeHeader != null && rangeHeader.startsWith('bytes=')) {
+            rangeAttempts++;
+            final parts = rangeHeader.substring(6).split('-');
+            final start = int.parse(parts[0]);
+            final end = int.parse(parts[1]);
+            final slice = Uint8List.sublistView(packBytes, start, end + 1);
+            stream.sendHeaders([
+              h2.Header.ascii(':status', '206'),
+              h2.Header.ascii('content-length', '${slice.length}'),
+            ]);
+            stream.sendData(slice, endStream: true);
+          }
+        });
+      });
+
+      final retryDownloader = PackDownloader(
+        h2ConnectionFactory: (uri) async {
+          final s = await Socket.connect(uri.host, uri.port);
+          sockets.add(s);
+          return h2.ClientTransportConnection.viaSocket(s);
+        },
+      );
+      addTearDown(retryDownloader.close);
+
+      final h2Url = Uri.parse('https://127.0.0.1:${h2Server.port}');
+      final chunks = await retryDownloader.downloadMissingChunksToMemory(
+        serverUrl: h2Url,
+        version: '1.0.0',
+        packUrl: '/1.0.0.pack',
+        missingHashes: {entry.hashHex},
+        chunkEntries: {entry.hashHex: entry},
+      );
+      expect(chunks.containsKey(entry.hashHex), isTrue);
+      expect(h2ConnCount, equals(2));
+      expect(rangeAttempts, equals(2));
+    });
+
+    test('HTTP/2 transport follows 302 redirects, queues on SETTINGS_MAX_CONCURRENT_STREAMS, and survives single-stream RST_STREAM without connection eviction', () async {
+      final packBytes = File(p.join(serverDir.path, '1.0.0.pack'))
+          .readAsBytesSync();
+      final header = PackfileReader.parseHeader(packBytes);
+      final testEntries = header.entries.take(4).toList();
+      expect(testEntries.length, greaterThanOrEqualTo(2));
+
+      int h2ConnCount = 0;
+      int redirectCount = 0;
+      bool rstInjected = false;
+      final serverConns = <h2.ServerTransportConnection>[];
+      final sockets = <Socket>[];
+      final h2Server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() async {
+        for (final c in serverConns) {
+          unawaited(c.terminate().catchError((_) {}));
+        }
+        for (final s in sockets) {
+          try {
+            s.destroy();
+          } catch (_) {}
+        }
+        await h2Server.close();
+      });
+
+      h2Server.listen((Socket socket) {
+        h2ConnCount++;
+        sockets.add(socket);
+        final conn = h2.ServerTransportConnection.viaSocket(
+          socket,
+          settings: const h2.ServerSettings(concurrentStreamLimit: 2),
+        );
+        serverConns.add(conn);
+        conn.incomingStreams.listen((h2.ServerTransportStream stream) async {
+          String reqPath = '/';
+          String? rangeHeader;
+          await for (final msg in stream.incomingMessages) {
+            if (msg is h2.HeadersStreamMessage) {
+              for (final hdr in msg.headers) {
+                final name = ascii
+                    .decode(hdr.name, allowInvalid: true)
+                    .toLowerCase();
+                final val = ascii.decode(hdr.value, allowInvalid: true).trim();
+                if (name == ':path') reqPath = val;
+                if (name == 'range') rangeHeader = val;
+              }
+              break;
+            }
+          }
+          if (reqPath == '/redirect.pack') {
+            redirectCount++;
+            stream.sendHeaders([
+              h2.Header.ascii(':status', '302'),
+              h2.Header.ascii('location', '/real.pack'),
+            ], endStream: true);
+            return;
+          }
+          if (rangeHeader == 'bytes=0-0') {
+            stream.sendHeaders([
+              h2.Header.ascii(':status', '206'),
+              h2.Header.ascii('content-length', '1'),
+            ]);
+            stream.sendData([packBytes[0]], endStream: true);
+            return;
+          }
+          if (rangeHeader != null && !rstInjected) {
+            rstInjected = true;
+            stream.terminate();
+            return;
+          }
+          if (rangeHeader != null && rangeHeader.startsWith('bytes=')) {
+            final parts = rangeHeader.substring(6).split('-');
+            final start = int.parse(parts[0]);
+            final end = int.parse(parts[1]);
+            final slice = Uint8List.sublistView(packBytes, start, end + 1);
+            stream.sendHeaders([
+              h2.Header.ascii(':status', '206'),
+              h2.Header.ascii('content-length', '${slice.length}'),
+            ]);
+            stream.sendData(slice);
+            await stream.outgoingMessages.close();
+          }
+        });
+      });
+
+      final h2Downloader = PackDownloader(
+        h2ConnectionFactory: (uri) async {
+          final s = await Socket.connect(uri.host, uri.port);
+          sockets.add(s);
+          return h2.ClientTransportConnection.viaSocket(
+            s,
+            settings: PackDownloader.defaultH2ClientSettings,
+          );
+        },
+      );
+      addTearDown(h2Downloader.close);
+
+      final h2Url = Uri.parse('https://127.0.0.1:${h2Server.port}');
+      final entryMap = {for (final e in testEntries) e.hashHex: e};
+      final chunks = await h2Downloader.downloadMissingChunksToMemory(
+        serverUrl: h2Url,
+        version: '1.0.0',
+        packUrl: '/redirect.pack',
+        dictHash: header.hasZdict ? header.entries.first.hashHex : null,
+        missingHashes: entryMap.keys.toSet(),
+        chunkEntries: entryMap,
+        maxConcurrentRequests: 4,
+        coalesceGapThreshold: 0,
+      );
+      for (final e in testEntries) {
+        expect(chunks.containsKey(e.hashHex), isTrue);
+      }
+      expect(redirectCount, greaterThan(0));
+      expect(rstInjected, isTrue);
+      expect(
+        h2ConnCount,
+        equals(1),
+        reason: 'Single-stream RST_STREAM and concurrentStreamLimit: 2 queueing must not evict or duplicate the H2 connection',
+      );
+    });
+
+    test('HTTP/2 defaultH2ClientSettings sends stream-0 WINDOW_UPDATE and transfers >64 KiB burst without connection-window stall', () async {
+      // 1. Inspect raw wire frames produced by defaultH2ClientSettings
+      final rawServer = await ServerSocket.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      final clientFrames =
+          <({int type, int flags, int streamId, Uint8List payload})>[];
+      final windowUpdateSeen = Completer<void>();
+      Socket? rawServerSocket;
+      Socket? rawClientSocket;
+      h2.ClientTransportConnection? rawClientConn;
+
+      addTearDown(() async {
+        if (rawClientConn != null) {
+          unawaited(rawClientConn.terminate().catchError((_) {}));
+        }
+        rawClientSocket?.destroy();
+        rawServerSocket?.destroy();
+        await rawServer.close();
+      });
+
+      rawServer.listen((Socket socket) {
+        rawServerSocket = socket;
+        final buffer = BytesBuilder(copy: false);
+        var prefaceSeen = false;
+        socket.listen((List<int> chunk) {
+          buffer.add(chunk);
+          var bytes = buffer.takeBytes();
+          if (!prefaceSeen) {
+            if (bytes.length < 24) {
+              buffer.add(bytes);
+              return;
+            }
+            bytes = Uint8List.sublistView(bytes, 24);
+            prefaceSeen = true;
+          }
+          var offset = 0;
+          while (bytes.length - offset >= 9) {
+            final length =
+                (bytes[offset] << 16) |
+                (bytes[offset + 1] << 8) |
+                bytes[offset + 2];
+            if (bytes.length - offset < 9 + length) break;
+            final type = bytes[offset + 3];
+            final flags = bytes[offset + 4];
+            final streamId =
+                ByteData.sublistView(
+                  bytes,
+                  offset + 5,
+                  offset + 9,
+                ).getUint32(0) &
+                0x7fffffff;
+            final payload = Uint8List.fromList(
+              Uint8List.sublistView(bytes, offset + 9, offset + 9 + length),
+            );
+            clientFrames.add((
+              type: type,
+              flags: flags,
+              streamId: streamId,
+              payload: payload,
+            ));
+            if (type == 0x8 && streamId == 0 && !windowUpdateSeen.isCompleted) {
+              windowUpdateSeen.complete();
+            }
+            offset += 9 + length;
+          }
+          if (offset < bytes.length) {
+            buffer.add(Uint8List.sublistView(bytes, offset));
+          }
+        });
+      });
+
+      rawClientSocket = await Socket.connect(
+        InternetAddress.loopbackIPv4,
+        rawServer.port,
+      );
+      rawClientConn = h2.ClientTransportConnection.viaSocket(
+        rawClientSocket,
+        settings: PackDownloader.defaultH2ClientSettings,
+      );
+      await windowUpdateSeen.future.timeout(const Duration(seconds: 5));
+
+      expect(clientFrames.length, greaterThanOrEqualTo(2));
+      final settingsFrame = clientFrames[0];
+      expect(settingsFrame.type, equals(0x4));
+      expect(settingsFrame.streamId, equals(0));
+      final settingsMap = <int, int>{};
+      final settingsView = ByteData.sublistView(settingsFrame.payload);
+      for (var i = 0; i + 6 <= settingsFrame.payload.length; i += 6) {
+        settingsMap[settingsView.getUint16(i)] = settingsView.getUint32(i + 2);
+      }
+      // SETTINGS_INITIAL_WINDOW_SIZE (0x4) and SETTINGS_MAX_FRAME_SIZE (0x5)
+      expect(
+        settingsMap[0x4],
+        equals(PackDownloader.kDefaultH2StreamWindowSize),
+      );
+      expect(settingsMap[0x5], equals(PackDownloader.kDefaultH2MaxFrameSize));
+
+      final windowUpdateFrame = clientFrames[1];
+      expect(windowUpdateFrame.type, equals(0x8));
+      expect(windowUpdateFrame.streamId, equals(0));
+      final increment =
+          ByteData.sublistView(windowUpdateFrame.payload).getUint32(0) &
+          0x7fffffff;
+      expect(
+        increment,
+        equals(PackDownloader.kDefaultH2ConnectionWindowSize - 65535),
+      );
+
+      // 2. Verify end-to-end PackDownloader transfer of > 65,535 bytes on a single H2 connection
+      var rng = 0x12345678;
+      final rawBigChunk = Uint8List(100000);
+      for (var i = 0; i < rawBigChunk.length; i++) {
+        rng ^= (rng << 13) & 0xffffffff;
+        rng ^= (rng >>> 17) & 0xffffffff;
+        rng ^= (rng << 5) & 0xffffffff;
+        rawBigChunk[i] = rng & 0xff;
+      }
+      final bigDigest = xxh3_128(rawBigChunk);
+      final compressedBig = ZstdFfi.compress(rawBigChunk, level: 1);
+      final packBytes = Uint8List(64 + compressedBig.length);
+      packBytes.setRange(0, 4, kPackMagic);
+      packBytes.setRange(64, 64 + compressedBig.length, compressedBig);
+      expect(
+        compressedBig.length,
+        greaterThan(65535),
+        reason: 'Compressed chunk wire size must exceed the 65,535-byte default HTTP/2 connection window',
+      );
+      final bigEntry = PackEntry(
+        hashBlob: bigDigest.toBytes(),
+        offset: 64,
+        length: compressedBig.length,
+      );
+      final allEntries = <String, PackEntry>{bigEntry.hashHex: bigEntry};
+
+      final h2Server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final sockets = <Socket>[];
+      final serverConns = <h2.ServerTransportConnection>[];
+      addTearDown(() async {
+        for (final c in serverConns) {
+          unawaited(c.terminate().catchError((_) {}));
+        }
+        for (final s in sockets) {
+          try {
+            s.destroy();
+          } catch (_) {}
+        }
+        await h2Server.close();
+      });
+
+      h2Server.listen((Socket socket) {
+        sockets.add(socket);
+        final conn = h2.ServerTransportConnection.viaSocket(socket);
+        serverConns.add(conn);
+        conn.incomingStreams.listen((h2.ServerTransportStream stream) async {
+          String? rangeHeader;
+          await for (final msg in stream.incomingMessages) {
+            if (msg is h2.HeadersStreamMessage) {
+              for (final hdr in msg.headers) {
+                final name = ascii
+                    .decode(hdr.name, allowInvalid: true)
+                    .toLowerCase();
+                if (name == 'range') {
+                  rangeHeader = ascii
+                      .decode(hdr.value, allowInvalid: true)
+                      .trim();
+                }
+              }
+              break;
+            }
+          }
+          if (rangeHeader == 'bytes=0-0') {
+            stream.sendHeaders([
+              h2.Header.ascii(':status', '206'),
+              h2.Header.ascii('content-length', '1'),
+            ]);
+            stream.sendData([packBytes[0]], endStream: true);
+            return;
+          }
+          if (rangeHeader != null && rangeHeader.startsWith('bytes=')) {
+            final parts = rangeHeader.substring(6).split('-');
+            final start = int.parse(parts[0]);
+            final end = int.parse(parts[1]);
+            final slice = Uint8List.sublistView(packBytes, start, end + 1);
+            stream.sendHeaders([
+              h2.Header.ascii(':status', '206'),
+              h2.Header.ascii('content-length', '${slice.length}'),
+            ]);
+            stream.sendData(slice, endStream: true);
+          }
+        });
+      });
+
+      final h2WindowDownloader = PackDownloader(
+        h2ConnectionFactory: (uri) async {
+          final s = await Socket.connect(uri.host, uri.port);
+          sockets.add(s);
+          return h2.ClientTransportConnection.viaSocket(
+            s,
+            settings: PackDownloader.defaultH2ClientSettings,
+          );
+        },
+      );
+      addTearDown(h2WindowDownloader.close);
+
+      final h2Url = Uri.parse('https://127.0.0.1:${h2Server.port}');
+      final downloaded = await h2WindowDownloader.downloadMissingChunksToMemory(
+        serverUrl: h2Url,
+        version: '1.0.0',
+        packUrl: '/1.0.0.pack',
+        missingHashes: allEntries.keys.toSet(),
+        chunkEntries: allEntries,
+        coalesceGapThreshold: 1024 * 1024,
+      );
+      expect(downloaded.containsKey(bigEntry.hashHex), isTrue);
+      expect(downloaded[bigEntry.hashHex], equals(rawBigChunk));
     });
   });
 }
