@@ -1,0 +1,92 @@
+# Copyright 2026 The Flutter Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
+load("@rules_dart//dart:defs.bzl", "dart_binary", "dart_library", "dart_package_metadata")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["pubspec.lock"])
+
+dart_package_metadata(
+    name = "pkg",
+    language_version = "3.13",
+    package_name = "pachunk",
+)
+
+NATIVE_FFI_LIBS = select({
+    "@platforms//os:macos": [
+        "//third_party/libdeflate:libdeflate.dylib",
+        "//third_party/zstd:libzstd.dylib",
+        "//zucchini:libzucchini.dylib",
+    ],
+    "@platforms//os:windows": [
+        "//third_party/libdeflate:libdeflate.dll",
+        "//third_party/zstd:zstd.dll",
+        "//zucchini:zucchini.dll",
+    ],
+    "//conditions:default": [
+        "//third_party/libdeflate:libdeflate.so",
+        "//third_party/zstd:libzstd.so",
+        "//zucchini:libzucchini.so",
+    ],
+})
+
+dart_library(
+    name = "pachunk_lib",
+    srcs = glob(["lib/**/*.dart"]),
+    package = ":pkg",
+    deps = [
+        "@http2//:http2",
+        "@pub_deps//:args",
+        "@pub_deps//:checked_yaml",
+        "@pub_deps//:clock",
+        "@pub_deps//:crypto",
+        "@pub_deps//:ffi",
+        "@pub_deps//:flat_buffers",
+        "@pub_deps//:json_annotation",
+        "@pub_deps//:path",
+        "@pub_deps//:yaml",
+    ],
+)
+
+dart_binary(
+    name = "pachunk",
+    data = NATIVE_FFI_LIBS,
+    main = "bin/pachunk.dart",
+    package = ":pkg",
+    deps = [":pachunk_lib"],
+)
+
+dart_binary(
+    name = "pachunk_pack",
+    data = NATIVE_FFI_LIBS,
+    main = "bin/pachunk_pack.dart",
+    package = ":pkg",
+    deps = [":pachunk_lib"],
+)
+
+dart_binary(
+    name = "pachunk_patch",
+    data = NATIVE_FFI_LIBS,
+    main = "bin/pachunk_patch.dart",
+    package = ":pkg",
+    deps = [":pachunk_lib"],
+)
+
+copy_to_directory(
+    name = "bundle",
+    srcs = [
+        ":pachunk",
+        ":pachunk_pack",
+        ":pachunk_patch",
+    ] + NATIVE_FFI_LIBS,
+    replace_prefixes = {
+        "pachunk/": "bin/",
+        "third_party/libdeflate/": "lib/",
+        "third_party/zstd/": "lib/",
+        "zucchini/": "lib/",
+    },
+    root_paths = [],
+)

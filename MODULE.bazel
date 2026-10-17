@@ -3,10 +3,57 @@ module(
     version = "0.1.0",
 )
 
-bazel_dep(name = "rules_cc", version = "0.2.17")
+bazel_dep(name = "bazel_lib", version = "3.7.2")
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "rules_cc", version = "0.2.26")
 bazel_dep(name = "rules_shell", version = "0.6.1")
+bazel_dep(name = "rules_dart", version = "0.0.0")
+archive_override(
+    module_name = "rules_dart",
+    sha256 = "b0180ef7ca8b8d467fbe43a1683205ad209cdca8105033c37d934b70e6c3076b",
+    strip_prefix = "rules_dart-e9dce51ae1de34f1f37f2daafabaff5ba5f3099e",
+    urls = ["https://github.com/aran/rules_dart/archive/e9dce51ae1de34f1f37f2daafabaff5ba5f3099e.tar.gz"],
+)
+
+dart = use_extension("@rules_dart//dart:extensions.bzl", "dart")
+dart.toolchain(dart_version = "3.13.5")
+use_repo(dart, "dart_toolchains")
+
+register_toolchains("@dart_toolchains//:all")
+
+pub = use_extension("@rules_dart//dart/pub:extensions.bzl", "pub")
+pub.from_lock(
+    name = "pub_deps",
+    lock = "//pachunk:pubspec.lock",
+    on_version_conflict = "upgrade",
+)
+use_repo(pub, "pub_deps")
 
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_archive(
+    name = "http2",
+    build_file_content = """
+load("@rules_dart//dart:defs.bzl", "dart_library")
+
+dart_library(
+    name = "http2",
+    srcs = glob(["lib/**/*.dart"]),
+    language_version = "3.7",
+    package_name = "http2",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@pub_deps//:collection",
+        "@pub_deps//:http",
+        "@pub_deps//:meta",
+        "@pub_deps//:pool",
+    ],
+)
+""",
+    sha256 = "78255ac32cec41a475801bcd2aaea49fc1e4ea20188959b644c19521b7508dfc",
+    strip_prefix = "http-cb8113b65b2bc24ef57ee34376eb0a41aaaaf6a5/pkgs/http2",
+    urls = ["https://github.com/dart-lang/http/archive/cb8113b65b2bc24ef57ee34376eb0a41aaaaf6a5.tar.gz"],
+)
 
 http_archive(
     name = "zstd",

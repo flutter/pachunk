@@ -81,7 +81,8 @@ List<String> _candidateDirectories(String bazelSubdir) {
   final workspace = env['BUILD_WORKSPACE_DIRECTORY'];
   final pkgRoot = _packageRoot();
   final repoRoot = pkgRoot == null ? null : p.dirname(pkgRoot);
-  final exeDir = p.dirname(Platform.resolvedExecutable);
+  final exePath = Platform.resolvedExecutable;
+  final exeDir = p.dirname(exePath);
   final platformDir = _platformDirName();
 
   return <String>[
@@ -91,6 +92,8 @@ List<String> _candidateDirectories(String bazelSubdir) {
     if (repoRoot != null) p.join(repoRoot, 'bazel-bin', bazelSubdir),
     if (repoRoot != null) p.join(repoRoot, 'build', 'native', platformDir),
     if (pkgRoot != null) p.join(pkgRoot, 'build', 'native', platformDir),
+    p.join('$exePath.runfiles', '_main', bazelSubdir),
+    p.join(exeDir, '..', bazelSubdir),
     exeDir,
     p.join(exeDir, 'lib'),
     p.join(exeDir, '..', 'lib'),
