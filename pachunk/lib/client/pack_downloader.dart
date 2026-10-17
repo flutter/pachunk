@@ -141,6 +141,7 @@ class PackDownloader {
   final Map<String, _PooledH2Connection> _h2Pool = {};
   final Map<String, Future<_PooledH2Connection?>> _h2Connecting = {};
   final Set<String> _h1FallbackOrigins = {};
+  final Set<String> _h2ConfirmedOrigins = {};
   bool _isClosed = false;
   int lastManifestWireBytes = 0;
   List<SourcePackageEntry> lastPackHeaderSourcePackages = const [];
@@ -187,20 +188,33 @@ class PackDownloader {
     _h2Pool.clear();
     _h2Connecting.clear();
     _h1FallbackOrigins.clear();
+    _h2ConfirmedOrigins.clear();
     for (final pooled in pooledConnections) {
       pooled.dispose();
     }
     httpClient.close(force: true);
   }
 
+  /// Returns `true` if [uri]'s origin fell back to HTTP/1.1 after rejecting
+  /// HTTP/2 negotiation.
+  bool isOriginFallbackHttp1(Uri uri) =>
+      _h1FallbackOrigins.contains(_originKey(uri));
+
+  /// Returns `true` if [uri]'s origin completed an HTTP/2 `SETTINGS` handshake.
+  bool isOriginConfirmedHttp2(Uri uri) =>
+      _h2ConfirmedOrigins.contains(_originKey(uri));
+
   static const int _kMaxRedirects = 5;
+  static const Duration _kH2cPrefaceTimeout = Duration(seconds: 2);
 
   static String _originKey(Uri uri) =>
       '${uri.scheme.toLowerCase()}://${uri.host.toLowerCase()}:${uri.port}';
 
   bool _shouldAttemptH2(Uri uri) =>
       !_isClosed &&
-      (h2ConnectionFactory != null || uri.scheme.toLowerCase() == 'https');
+      (h2ConnectionFactory != null ||
+          uri.isScheme('https') ||
+          uri.isScheme('http'));
 
   Future<_PooledH2Connection?> _getOrConnectH2(Uri uri) async {
     if (!_shouldAttemptH2(uri)) return null;
@@ -243,7 +257,60 @@ class PackDownloader {
     if (h2ConnectionFactory != null) {
       return _establishFactoryH2Connection(key, uri);
     }
+    if (uri.scheme.toLowerCase() == 'http') {
+      return _establishCleartextH2Connection(key, uri);
+    }
     return _establishTlsH2Connection(key, uri);
+  }
+
+  Future<_PooledH2Connection?> _establishCleartextH2Connection(
+    String key,
+    Uri uri,
+  ) async {
+    final socket = await Socket.connect(
+      uri.host,
+      uri.port,
+      timeout: connectionTimeout,
+    );
+    if (_isClosed) {
+      _PooledH2Connection.destroySocketQuietly(socket);
+      return null;
+    }
+    _configureTcpNoDelay(socket);
+    return _negotiateCleartextH2Socket(key, socket);
+  }
+
+  Future<_PooledH2Connection?> _negotiateCleartextH2Socket(
+    String key,
+    Socket socket,
+  ) async {
+    final conn = h2.ClientTransportConnection.viaSocket(
+      socket,
+      settings: defaultH2ClientSettings,
+    );
+    try {
+      await _verifyCleartextH2Preface(conn);
+      _h2ConfirmedOrigins.add(key);
+      final pooled = _PooledH2Connection(connection: conn, socket: socket);
+      return _registerEstablishedH2Connection(key, pooled);
+    } catch (_) {
+      unawaited(conn.terminate().catchError((_) {}));
+      _PooledH2Connection.destroySocketQuietly(socket);
+      if (_h2ConfirmedOrigins.contains(key)) rethrow;
+      if (!_isClosed) _h1FallbackOrigins.add(key);
+      return null;
+    }
+  }
+
+  static Future<void> _verifyCleartextH2Preface(
+    h2.ClientTransportConnection conn,
+  ) async {
+    final pingFuture = conn.ping();
+    pingFuture.ignore();
+    await Future.any<void>([
+      conn.onInitialPeerSettingsReceived,
+      pingFuture,
+    ]).timeout(_kH2cPrefaceTimeout);
   }
 
   Future<_PooledH2Connection?> _establishFactoryH2Connection(
@@ -397,11 +464,12 @@ class PackDownloader {
       }
     }
     final activePooled = pooled;
+    final key = _originKey(uri);
     final exchange = _H2StreamExchange(
       uri: uri,
       stream: stream,
       pooled: activePooled,
-      onTransportError: () => _evictH2Connection(_originKey(uri), activePooled),
+      onTransportError: () => _evictH2Connection(key, activePooled),
     );
     return exchange.openAndReadHeaders();
   }
@@ -411,14 +479,15 @@ class PackDownloader {
     _PooledH2Connection pooled,
     List<h2.Header> headers,
   ) async {
+    final key = _originKey(uri);
     try {
       final stream = await pooled.acquireStream(headers, endStream: true);
       if (stream == null) {
-        _evictH2Connection(_originKey(uri), pooled);
+        _evictH2Connection(key, pooled);
       }
       return stream;
     } catch (_) {
-      _evictH2Connection(_originKey(uri), pooled);
+      _evictH2Connection(key, pooled);
       rethrow;
     }
   }

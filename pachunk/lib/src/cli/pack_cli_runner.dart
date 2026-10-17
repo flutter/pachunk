@@ -890,7 +890,12 @@ class ServeCommand extends Command<void> {
         help: 'Port to listen on',
         defaultsTo: '8080',
       )
-      ..addOption('host', help: 'Host to bind to', defaultsTo: '127.0.0.1');
+      ..addOption('host', help: 'Host to bind to', defaultsTo: '127.0.0.1')
+      ..addFlag(
+        'http2',
+        help: 'Serve multiplexed HTTP/2 (h2c) instead of HTTP/1.1',
+        defaultsTo: true,
+      );
   }
 
   @override
@@ -903,6 +908,7 @@ class ServeCommand extends Command<void> {
               '.');
     final port = int.tryParse(argResults?['port'] as String? ?? '8080') ?? 8080;
     final host = argResults?['host'] as String? ?? '127.0.0.1';
+    final useHttp2 = argResults?['http2'] as bool? ?? true;
 
     final rootDir = Directory(dirPath);
     if (!rootDir.existsSync()) {
@@ -916,8 +922,11 @@ class ServeCommand extends Command<void> {
       rootDir: rootDir,
       host: host,
       port: port,
+      useHttp2: useHttp2,
     );
-    print('🌐 Flutter Artifact HTTP Server listening at: ${server.url}');
+    print(
+      '🌐 Flutter Artifact HTTP Server (${useHttp2 ? "h2c" : "HTTP/1.1"}) listening at: ${server.url}',
+    );
     print('   Serving directory: ${rootDir.absolute.path}');
     print('   Endpoints:');
     print('     - GET /manifests/<version>.fb.zst');

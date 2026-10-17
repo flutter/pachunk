@@ -1,14 +1,16 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:http2/http2.dart' as h2;
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
 import 'package:pachunk/server/pack_server.dart';
 
 void main() {
-  group('PackServer HTTP Delivery & Range Requests Unit Tests', () {
+  group('PackServer HTTP/1.1 Delivery & Range Requests Unit Tests', () {
     late Directory tempDir;
     late PackServer server;
     late HttpClient httpClient;
@@ -24,7 +26,11 @@ void main() {
         ..parent.createSync(recursive: true);
       testFile.writeAsBytesSync(testData);
 
-      server = await PackServer.startServer(rootDir: tempDir, port: 0);
+      server = await PackServer.startServer(
+        rootDir: tempDir,
+        port: 0,
+        useHttp2: false,
+      );
       httpClient = HttpClient();
     });
 
@@ -299,6 +305,116 @@ void main() {
       );
       final res = await req.close();
       expect(res.statusCode, equals(HttpStatus.notFound));
+    });
+  });
+
+  group('PackServer HTTP/2 (h2c default) Unit Tests', () {
+    late Directory tempDir;
+    late PackServer server;
+    late Socket socket;
+    late h2.ClientTransportConnection clientConn;
+    late Uint8List testData;
+
+    setUp(() async {
+      tempDir = Directory.systemTemp.createTempSync('pack_server_h2_test_');
+      testData = Uint8List.fromList(
+        List.generate(1000, (i) => (i * 7 + 3) & 0xFF),
+      );
+      final testFile = File(p.join(tempDir.path, 'packs', 'test.pack'))
+        ..parent.createSync(recursive: true);
+      testFile.writeAsBytesSync(testData);
+
+      server = await PackServer.startServer(rootDir: tempDir, port: 0);
+      socket = await Socket.connect(server.host, server.port);
+      clientConn = h2.ClientTransportConnection.viaSocket(socket);
+    });
+
+    tearDown(() async {
+      try {
+        await clientConn.finish();
+      } catch (_) {}
+      socket.destroy();
+      await server.stop();
+      if (tempDir.existsSync()) {
+        tempDir.deleteSync(recursive: true);
+      }
+    });
+
+    test('HEAD /status and HEAD /packs/test.pack emit zero DATA frames', () async {
+      for (final path in ['/status', '/packs/test.pack', '/missing.pack']) {
+        final stream = clientConn.makeRequest([
+          h2.Header.ascii(':method', 'HEAD'),
+          h2.Header.ascii(':path', path),
+          h2.Header.ascii(':scheme', 'http'),
+          h2.Header.ascii(':authority', '${server.host}:${server.port}'),
+        ], endStream: true);
+
+        var dataFrames = 0;
+        int? statusCode;
+        await for (final msg in stream.incomingMessages) {
+          if (msg is h2.HeadersStreamMessage) {
+            for (final header in msg.headers) {
+              if (ascii.decode(header.name) == ':status') {
+                statusCode = int.tryParse(ascii.decode(header.value));
+              }
+            }
+          } else if (msg is h2.DataStreamMessage && msg.bytes.isNotEmpty) {
+            dataFrames++;
+          }
+        }
+        expect(statusCode, isNotNull);
+        expect(dataFrames, equals(0), reason: 'HEAD $path must not send DATA');
+      }
+    });
+
+    test('Malformed request missing :method or :path is terminated with RST_STREAM', () async {
+      final stream = clientConn.makeRequest([
+        h2.Header.ascii(':scheme', 'http'),
+      ], endStream: true);
+
+      await expectLater(
+        stream.incomingMessages.toList(),
+        throwsA(isA<h2.StreamTransportException>()),
+      );
+    });
+
+    test('Backpressure pauses disk stream until client resumes reading', () async {
+      final largeBytes = Uint8List.fromList(
+        List.generate(512 * 1024, (i) => (i * 13 + 7) & 0xFF),
+      );
+      File(p.join(tempDir.path, 'packs', 'large.pack'))
+          .writeAsBytesSync(largeBytes);
+
+      final stream = clientConn.makeRequest([
+        h2.Header.ascii(':method', 'GET'),
+        h2.Header.ascii(':path', '/packs/large.pack'),
+        h2.Header.ascii(':scheme', 'http'),
+        h2.Header.ascii(':authority', '${server.host}:${server.port}'),
+      ], endStream: true);
+
+      final received = BytesBuilder(copy: false);
+      final done = Completer<void>();
+      late final StreamSubscription<h2.StreamMessage> sub;
+      var pausedOnce = false;
+
+      sub = stream.incomingMessages.listen(
+        (msg) {
+          if (msg is h2.DataStreamMessage) {
+            received.add(msg.bytes);
+            if (!pausedOnce && received.length >= 32 * 1024) {
+              pausedOnce = true;
+              sub.pause();
+              Future<void>.delayed(const Duration(milliseconds: 50), sub.resume);
+            }
+          }
+        },
+        onDone: done.complete,
+        onError: done.completeError,
+      );
+
+      await done.future;
+      expect(pausedOnce, isTrue);
+      expect(received.takeBytes(), equals(largeBytes));
     });
   });
 }

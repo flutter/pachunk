@@ -630,7 +630,13 @@ void main() {
     });
 
     test('HTTP/2 transport falls back to HTTP/1.1 when h2ConnectionFactory returns null and reconnects on mid-flight GOAWAY/503', () async {
-      // 1. Fallback to HTTP/1.1 when h2ConnectionFactory returns null
+      final h1Server = await PackServer.startServer(
+        rootDir: serverDir,
+        useHttp2: false,
+      );
+      addTearDown(h1Server.stop);
+
+      // 1a. Fallback to HTTP/1.1 when h2ConnectionFactory returns null
       int factoryCalls = 0;
       final fallbackDownloader = PackDownloader(
         h2ConnectionFactory: (_) async {
@@ -643,7 +649,7 @@ void main() {
       final fallbackOut = Directory(p.join(tempDir.path, 'fallback_out'))
         ..createSync();
       final fallbackReport = await fallbackDownloader.downloadRelease(
-        serverUrl: server.url,
+        serverUrl: h1Server.url,
         version: '1.0.0',
         clientDb: clientDb,
         outputDir: fallbackOut,
@@ -654,6 +660,28 @@ void main() {
         equals(1),
         reason: 'Origin fallback to HTTP/1.1 should be cached after first negotiation',
       );
+
+      // 1b. Automatic cleartext h2c -> HTTP/1.1 fallback when PackServer has useHttp2: false
+      final autoFallbackDownloader = PackDownloader();
+      addTearDown(autoFallbackDownloader.close);
+      final autoFallbackOut = Directory(
+        p.join(tempDir.path, 'auto_fallback_out'),
+      )..createSync();
+      final autoFallbackDb = ClientCasDb.open(
+        p.join(tempDir.path, 'auto_fallback_cas.db'),
+      );
+      addTearDown(autoFallbackDb.dispose);
+      final autoReport = await autoFallbackDownloader.downloadRelease(
+        serverUrl: h1Server.url,
+        version: '1.0.0',
+        clientDb: autoFallbackDb,
+        outputDir: autoFallbackOut,
+      );
+      expect(autoReport.isSuccess, isTrue);
+      expect(autoFallbackDownloader.isOriginFallbackHttp1(h1Server.url), isTrue);
+      expect(autoFallbackDownloader.isOriginConfirmedHttp2(h1Server.url), isFalse);
+      expect(h1Server.h2ConnectionsCount, equals(0));
+      expect(h1Server.requestsServed, greaterThan(0));
 
       // 2. Reconnects and retries when HTTP/2 stream returns 503 or connection terminates
       final packBytes = File(p.join(serverDir.path, '1.0.0.pack'))
@@ -1092,6 +1120,138 @@ void main() {
       );
       expect(downloaded.containsKey(bigEntry.hashHex), isTrue);
       expect(downloaded[bigEntry.hashHex], equals(rawBigChunk));
+    });
+
+    test('PackServer (useHttp2: true) serves status, single-range, multi-range, HEAD, OPTIONS, 404, and 416 over h2c', () async {
+      final h2PackServer = await PackServer.startServer(
+        rootDir: serverDir,
+        useHttp2: true,
+      );
+      addTearDown(h2PackServer.stop);
+
+      final defaultDownloader = PackDownloader();
+      addTearDown(defaultDownloader.close);
+      final h2OutDir = Directory(p.join(tempDir.path, 'h2c_pack_server_out'))
+        ..createSync();
+      final h2CasDb = ClientCasDb.open(p.join(tempDir.path, 'h2c_cas.db'));
+      addTearDown(h2CasDb.dispose);
+
+      final report = await defaultDownloader.downloadRelease(
+        serverUrl: h2PackServer.url,
+        version: '1.0.0',
+        clientDb: h2CasDb,
+        outputDir: h2OutDir,
+      );
+      expect(report.isSuccess, isTrue);
+      expect(
+        defaultDownloader.isOriginConfirmedHttp2(h2PackServer.url),
+        isTrue,
+      );
+      expect(
+        defaultDownloader.isOriginFallbackHttp1(h2PackServer.url),
+        isFalse,
+      );
+      expect(h2PackServer.h2ConnectionsCount, equals(1));
+      expect(h2PackServer.h2StreamsServed, greaterThan(1));
+      expect(h2PackServer.rangeRequestsServed, greaterThan(0));
+
+      // Verify transient TCP ECONNREFUSED on an unstarted port does NOT pin origin to HTTP/1.1
+      final probeSocket = await ServerSocket.bind('127.0.0.1', 0);
+      final closedPort = probeSocket.port;
+      await probeSocket.close();
+      final unreachableUri = Uri.parse('http://127.0.0.1:$closedPort');
+      await expectLater(
+        defaultDownloader.downloadMissingChunksToMemory(
+          serverUrl: unreachableUri,
+          version: '1.0.0',
+          missingHashes: const {
+            '0000000000000000000000000000000000000000000000000000000000000000',
+          },
+        ),
+        throwsA(anything),
+      );
+      expect(
+        defaultDownloader.isOriginFallbackHttp1(unreachableUri),
+        isFalse,
+        reason: 'TCP connect failure must not permanently pin origin to HTTP/1.1',
+      );
+
+      // Verify /status, multi-range, HEAD, OPTIONS, 404, and 416 over raw h2c stream
+      final socket = await Socket.connect(h2PackServer.host, h2PackServer.port);
+      addTearDown(socket.destroy);
+      final conn = h2.ClientTransportConnection.viaSocket(
+        socket,
+        settings: PackDownloader.defaultH2ClientSettings,
+      );
+      addTearDown(conn.terminate);
+
+      Future<({int status, Map<String, String> headers, Uint8List body})>
+      requestH2(String method, String path, {String? range}) async {
+        final stream = conn.makeRequest([
+          h2.Header.ascii(':method', method),
+          h2.Header.ascii(':path', path),
+          h2.Header.ascii(':scheme', 'http'),
+          h2.Header.ascii(
+            ':authority',
+            '${h2PackServer.host}:${h2PackServer.port}',
+          ),
+          if (range != null) h2.Header.ascii('range', range),
+        ], endStream: true);
+        int status = 0;
+        final headers = <String, String>{};
+        final body = BytesBuilder(copy: false);
+        await for (final msg in stream.incomingMessages) {
+          if (msg is h2.HeadersStreamMessage) {
+            for (final h in msg.headers) {
+              final k = ascii.decode(h.name, allowInvalid: true).toLowerCase();
+              final v = ascii.decode(h.value, allowInvalid: true);
+              if (k == ':status') {
+                status = int.parse(v);
+              } else {
+                headers[k] = v;
+              }
+            }
+          } else if (msg is h2.DataStreamMessage) {
+            body.add(msg.bytes);
+          }
+        }
+        return (status: status, headers: headers, body: body.takeBytes());
+      }
+
+      final statusRes = await requestH2('GET', '/status');
+      expect(statusRes.status, equals(HttpStatus.ok));
+      final statusJson =
+          jsonDecode(utf8.decode(statusRes.body)) as Map<String, dynamic>;
+      expect(statusJson['protocol'], equals('h2c'));
+      expect(statusJson['h2Connections'], equals(2));
+
+      final multiRes = await requestH2(
+        'GET',
+        '/1.0.0.pack',
+        range: 'bytes=0-3,4-7',
+      );
+      expect(multiRes.status, equals(HttpStatus.partialContent));
+      expect(
+        multiRes.headers['content-type'],
+        startsWith('multipart/byteranges; boundary='),
+      );
+
+      final headRes = await requestH2('HEAD', '/1.0.0.pack');
+      expect(headRes.status, equals(HttpStatus.ok));
+      expect(headRes.body, isEmpty);
+
+      final optionsRes = await requestH2('OPTIONS', '/1.0.0.pack');
+      expect(optionsRes.status, equals(HttpStatus.ok));
+
+      final notFoundRes = await requestH2('GET', '/nonexistent.pack');
+      expect(notFoundRes.status, equals(HttpStatus.notFound));
+
+      final unsatRes = await requestH2(
+        'GET',
+        '/1.0.0.pack',
+        range: 'bytes=999999999-999999999',
+      );
+      expect(unsatRes.status, equals(HttpStatus.requestedRangeNotSatisfiable));
     });
   });
 }
