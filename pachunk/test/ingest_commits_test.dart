@@ -782,5 +782,34 @@ void main() {
         expect(pFile.readAsStringSync(), equals('pack-$c1'));
       }
     });
+
+    test('32. --cas-pool (--cas), --keep-cas-pool, and -j/--concurrency flags are validated and forwarded', () async {
+      for (final bad in [
+        ['-j', '0'],
+        ['--concurrency=-2'],
+        ['--concurrency=abc'],
+      ]) {
+        final badRes = await runExample(bad);
+        expect(badRes.exitCode, equals(1));
+        expect(
+          badRes.stderr,
+          contains('--concurrency must be a positive integer'),
+        );
+      }
+
+      final capturedCalls = <List<String>>[];
+      final res = await runExample(
+        ['--cas=/srv/tmp/cas_custom', '--keep-cas-pool', '-j', '4', '3.44.8'],
+        includeDryRun: false,
+        packRunner: (packArgs) async {
+          capturedCalls.add(packArgs);
+        },
+      );
+      expect(res.exitCode, equals(0), reason: 'stderr: ${res.stderr}');
+      expect(capturedCalls, hasLength(1));
+      expect(capturedCalls.single, contains('--cas-pool=/srv/tmp/cas_custom'));
+      expect(capturedCalls.single, contains('--keep-cas-pool'));
+      expect(capturedCalls.single, contains('--concurrency=4'));
+    });
   });
 }

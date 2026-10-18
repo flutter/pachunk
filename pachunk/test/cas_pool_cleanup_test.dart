@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:args/command_runner.dart';
@@ -135,7 +136,7 @@ void main() {
       }
     });
 
-    test('BuildCommand cleans up temporary CAS directory by default', () async {
+    test('BuildCommand cleans up temporary CAS subfolder by default while preserving parent directory', () async {
       final casDir = Directory(p.join(tempDir.path, 'temp_cas_pool'));
       final outDb = p.join(tempDir.path, 'out.db');
       final outPack = p.join(tempDir.path, 'out.pack');
@@ -156,15 +157,19 @@ void main() {
 
       expect(File(outDb).existsSync(), isTrue);
       expect(File(outPack).existsSync(), isTrue);
-      // Verify casDir was deleted upon exit
       expect(
         casDir.existsSync(),
-        isFalse,
-        reason: 'Temporary CAS pool should be cleaned up on exit by default',
+        isTrue,
+        reason: 'Parent directory passed to --cas-pool must never be deleted',
+      );
+      expect(
+        casDir.listSync(),
+        isEmpty,
+        reason: 'Temporary cas_pool_* subfolder should be cleaned up on exit by default',
       );
     });
 
-    test('BuildCommand preserves temporary CAS directory when --keep-cas-pool is passed', () async {
+    test('BuildCommand preserves temporary CAS subfolder when --keep-cas-pool is passed', () async {
       final casDir = Directory(p.join(tempDir.path, 'temp_cas_pool'));
       final outDb = p.join(tempDir.path, 'out.db');
       final outPack = p.join(tempDir.path, 'out.pack');
@@ -186,20 +191,22 @@ void main() {
 
       expect(File(outDb).existsSync(), isTrue);
       expect(File(outPack).existsSync(), isTrue);
-      // Verify casDir was preserved
       expect(
         casDir.existsSync(),
         isTrue,
-        reason: 'CAS pool should be kept when --keep-cas-pool is provided',
+        reason:
+            'Parent directory should be kept when --keep-cas-pool is provided',
       );
+      final subfolders = casDir.listSync().whereType<Directory>().toList();
       expect(
-        casDir.listSync().isNotEmpty,
+        subfolders.isNotEmpty,
         isTrue,
-        reason: 'CAS chunks should be preserved in directory',
+        reason: 'cas_pool_* subfolder should be preserved in parent directory',
       );
+      expect(subfolders.first.listSync().isNotEmpty, isTrue);
     });
 
-    test('BuildCommand preserves temporary CAS directory when --keep-cas alias is passed', () async {
+    test('BuildCommand preserves temporary CAS subfolder when --keep-cas alias is passed', () async {
       final casDir = Directory(p.join(tempDir.path, 'temp_cas_pool'));
       final outDb = p.join(tempDir.path, 'out.db');
       final outPack = p.join(tempDir.path, 'out.pack');
@@ -223,7 +230,6 @@ void main() {
 
       expect(File(outDb).existsSync(), isTrue);
       expect(File(outPack).existsSync(), isTrue);
-      // Verify casDir was preserved with alias
       expect(
         casDir.existsSync(),
         isTrue,
@@ -288,7 +294,7 @@ void main() {
       expect(casDir.listSync().isNotEmpty, isTrue);
     });
 
-    test('BuildCommand cleans up temporary CAS directory when --no-keep-cas-pool is explicitly passed', () async {
+    test('BuildCommand cleans up temporary CAS subfolder when --no-keep-cas-pool is explicitly passed', () async {
       final casDir = Directory(p.join(tempDir.path, 'temp_nokeep_cas'));
       final outDb = p.join(tempDir.path, 'out_nokeep.db');
       final outPack = p.join(tempDir.path, 'out_nokeep.pack');
@@ -310,7 +316,8 @@ void main() {
 
       expect(File(outDb).existsSync(), isTrue);
       expect(File(outPack).existsSync(), isTrue);
-      expect(casDir.existsSync(), isFalse);
+      expect(casDir.existsSync(), isTrue);
+      expect(casDir.listSync(), isEmpty);
     });
   });
 
@@ -338,7 +345,7 @@ void main() {
     });
 
     test(
-      'InjectCommand cleans up temporary CAS directory by default',
+      'InjectCommand cleans up temporary CAS subfolder by default',
       () async {
         final casDir = Directory(p.join(tempDir.path, 'inject_cas_pool'));
         final servedDir = p.join(tempDir.path, 'served_releases');
@@ -363,10 +370,12 @@ void main() {
         expect(manifestDb.existsSync(), isTrue);
         expect(packFile.existsSync(), isTrue);
 
+        expect(casDir.existsSync(), isTrue);
         expect(
-          casDir.existsSync(),
-          isFalse,
-          reason: 'InjectCommand should clean up CAS directory by default',
+          casDir.listSync(),
+          isEmpty,
+          reason:
+              'InjectCommand should clean up cas_pool_* subfolder by default',
         );
       },
     );
@@ -469,7 +478,7 @@ void main() {
       expect(casDir.listSync().isNotEmpty, isTrue);
     });
 
-    test('InjectCommand cleans up temporary CAS directory when --no-keep-cas-pool is passed', () async {
+    test('InjectCommand cleans up temporary CAS subfolder when --no-keep-cas-pool is passed', () async {
       final casDir = Directory(p.join(tempDir.path, 'inject_cas_nokeep'));
       final servedDir = p.join(tempDir.path, 'served_nokeep');
 
@@ -487,7 +496,8 @@ void main() {
         '--no-keep-cas-pool',
       ]);
 
-      expect(casDir.existsSync(), isFalse);
+      expect(casDir.existsSync(), isTrue);
+      expect(casDir.listSync(), isEmpty);
     });
   });
 
@@ -510,34 +520,43 @@ void main() {
       }
     });
 
-    test(
-      'BuildCommand cleans up temporary CAS directory even when build errors',
-      () async {
-        final casDir = Directory(p.join(tempDir.path, 'err_cas_pool'));
-        // Pre-create casDir to ensure it exists
-        casDir.createSync(recursive: true);
-        File(p.join(casDir.path, 'dummy_chunk')).writeAsStringSync('dummy');
+    test('BuildCommand cleans up temporary cas_pool_* subfolder while preserving parent directory files', () async {
+      final casDir = Directory(p.join(tempDir.path, 'err_cas_pool'))
+        ..createSync(recursive: true);
+      final sentinelFile = File(p.join(casDir.path, 'dummy_chunk'))
+        ..writeAsStringSync('dummy');
 
-        final runner = CommandRunner<void>('flutter_pack', 'CLI test')
-          ..addCommand(BuildCommand());
+      final runner = CommandRunner<void>('flutter_pack', 'CLI test')
+        ..addCommand(BuildCommand());
 
-        // Attempting to build with invalid/empty sdkDir will still run through try/finally
-        await runner.run([
-          'build',
-          '1.0.0',
-          badSdkDir.path,
-          p.join(tempDir.path, 'err.db'),
-          '--cas-pool',
-          casDir.path,
-        ]);
+      // Attempting to build with invalid/empty sdkDir will still run through try/finally
+      await runner.run([
+        'build',
+        '1.0.0',
+        badSdkDir.path,
+        p.join(tempDir.path, 'err.db'),
+        '--cas-pool',
+        casDir.path,
+      ]);
 
-        expect(
-          casDir.existsSync(),
-          isFalse,
-          reason: 'CAS pool must be cleaned up in finally block even on error',
-        );
-      },
-    );
+      expect(
+        casDir.existsSync(),
+        isTrue,
+        reason: 'Parent directory must never be deleted',
+      );
+      expect(
+        sentinelFile.existsSync(),
+        isTrue,
+        reason: 'Existing files in parent directory must never be deleted',
+      );
+      expect(
+        casDir.listSync().whereType<Directory>().where(
+          (d) => p.basename(d.path).startsWith('cas_pool_'),
+        ),
+        isEmpty,
+        reason: 'cas_pool_* subfolder must be cleaned up in finally block',
+      );
+    });
   });
 
   group('Subprocess CLI Execution', () {
@@ -567,37 +586,31 @@ void main() {
       }
     });
 
-    test(
-      'Subprocess ingest cleans up custom CAS directory by default',
-      () async {
-        final casDir = Directory(p.join(tempDir.path, 'subproc_cas'));
-        final outDb = p.join(tempDir.path, 'subproc.db');
-        final outPack = p.join(tempDir.path, 'subproc.pack');
+    test('Subprocess ingest cleans up cas_pool_* subfolder while preserving parent directory', () async {
+      final casDir = Directory(p.join(tempDir.path, 'subproc_cas'));
+      final outDb = p.join(tempDir.path, 'subproc.db');
+      final outPack = p.join(tempDir.path, 'subproc.pack');
 
-        final res = await Process.run(Platform.executable, [
-          cliScript,
-          'ingest',
-          mockSdkDir.path,
-          '-v',
-          '3.44.8',
-          '-o',
-          outDb,
-          '-p',
-          outPack,
-          '--cas-pool',
-          casDir.path,
-        ]);
+      final res = await Process.run(Platform.executable, [
+        cliScript,
+        'ingest',
+        mockSdkDir.path,
+        '-v',
+        '3.44.8',
+        '-o',
+        outDb,
+        '-p',
+        outPack,
+        '--cas-pool',
+        casDir.path,
+      ]);
 
-        expect(
-          res.exitCode,
-          equals(0),
-          reason: 'Process failed: ${res.stderr}',
-        );
-        expect(File(outDb).existsSync(), isTrue);
-        expect(File(outPack).existsSync(), isTrue);
-        expect(casDir.existsSync(), isFalse);
-      },
-    );
+      expect(res.exitCode, equals(0), reason: 'Process failed: ${res.stderr}');
+      expect(File(outDb).existsSync(), isTrue);
+      expect(File(outPack).existsSync(), isTrue);
+      expect(casDir.existsSync(), isTrue);
+      expect(casDir.listSync(), isEmpty);
+    });
 
     test(
       'Subprocess ingest preserves CAS directory with --keep-cas-pool',
@@ -633,31 +646,25 @@ void main() {
       },
     );
 
-    test(
-      'Subprocess inject cleans up custom CAS directory by default',
-      () async {
-        final casDir = Directory(p.join(tempDir.path, 'subproc_inject_cas'));
-        final servedDir = p.join(tempDir.path, 'subproc_served');
+    test('Subprocess inject cleans up cas_pool_* subfolder while preserving parent directory', () async {
+      final casDir = Directory(p.join(tempDir.path, 'subproc_inject_cas'));
+      final servedDir = p.join(tempDir.path, 'subproc_served');
 
-        final res = await Process.run(Platform.executable, [
-          cliScript,
-          'inject',
-          '3.44.8',
-          mockSdkDir.path,
-          '--dir',
-          servedDir,
-          '--cas-pool',
-          casDir.path,
-        ]);
+      final res = await Process.run(Platform.executable, [
+        cliScript,
+        'inject',
+        '3.44.8',
+        mockSdkDir.path,
+        '--dir',
+        servedDir,
+        '--cas-pool',
+        casDir.path,
+      ]);
 
-        expect(
-          res.exitCode,
-          equals(0),
-          reason: 'Process failed: ${res.stderr}',
-        );
-        expect(casDir.existsSync(), isFalse);
-      },
-    );
+      expect(res.exitCode, equals(0), reason: 'Process failed: ${res.stderr}');
+      expect(casDir.existsSync(), isTrue);
+      expect(casDir.listSync(), isEmpty);
+    });
 
     test('Subprocess inject preserves CAS directory with --keep-cas', () async {
       final casDir = Directory(p.join(tempDir.path, 'subproc_inject_cas_keep'));
@@ -699,6 +706,121 @@ void main() {
       cas.clearMemoryCache();
       expect(cas.hasEntry(h1), isTrue);
       expect(cas.getChunk(h1, cacheInMemory: false), equals(chunk1));
+    });
+
+    test('CasPool.sanitizeHash rejects invalid or path-traversal hashes', () {
+      expect(() => CasPool.sanitizeHash('../etc/passwd'), throwsArgumentError);
+      expect(
+        () => CasPool.sanitizeHash('xxh128:not_a_valid_hex'),
+        throwsArgumentError,
+      );
+      expect(
+        CasPool.sanitizeHash('XXH128:00112233445566778899AABBCCDDEEFF'),
+        equals('00112233445566778899aabbccddeeff'),
+      );
+    });
+
+    test('CasPool.stageBytesToDir lazily creates missing directory and heals truncated file', () {
+      final nestedCasPath = p.join(tempDir.path, 'nested', 'cas_dir');
+      final payload = Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]);
+      const hash = '0123456789abcdef0123456789abcdef';
+
+      // 1. Lazy creation when nestedCasPath does not exist
+      CasPool.stageBytesToDir(nestedCasPath, hash, payload);
+      final staged = File(p.join(nestedCasPath, hash));
+      expect(staged.existsSync(), isTrue);
+      expect(staged.readAsBytesSync(), equals(payload));
+
+      // 2. Corrupt/truncate the file to wrong size and verify stageBytesToDir heals it
+      staged.writeAsBytesSync([1, 2], flush: true);
+      CasPool.stageBytesToDir(nestedCasPath, hash, payload);
+      expect(staged.readAsBytesSync(), equals(payload));
+
+      // 3. Verify knownStagedHashes short-circuits and records clean hash
+      final known = <String>{};
+      CasPool.stageBytesToDir(
+        nestedCasPath,
+        'xxh128:$hash',
+        payload,
+        knownStagedHashes: known,
+      );
+      expect(known, contains(hash));
+    });
+
+    test('CasPool.stageBytesToDir handles concurrent multi-isolate staging of identical hash without error', () async {
+      final casDir = Directory(p.join(tempDir.path, 'stage_race_cas'))
+        ..createSync(recursive: true);
+      final payload = Uint8List.fromList(
+        List.generate(65_536, (i) => i & 0xFF),
+      );
+      const hash = 'fedcba9876543210fedcba9876543210';
+      final dirPath = casDir.path;
+
+      await Future.wait(
+        List.generate(
+          8,
+          (_) => Isolate.run(() {
+            for (var i = 0; i < 20; i++) {
+              CasPool.stageBytesToDir(dirPath, hash, payload);
+            }
+          }),
+        ),
+      );
+
+      final finalFile = File(p.join(dirPath, hash));
+      expect(finalFile.existsSync(), isTrue);
+      expect(finalFile.readAsBytesSync(), equals(payload));
+      final leftovers = casDir.listSync().where((e) => e.path.contains('.tmp'));
+      expect(leftovers, isEmpty);
+    });
+
+    test('BuildCommand rejects invalid --concurrency and whitespace-only --cas-pool', () async {
+      final runner = CommandRunner<void>('flutter_pack', 'CLI test')
+        ..addCommand(BuildCommand());
+
+      await expectLater(
+        runner.run([
+          'build',
+          '3.44.8',
+          mockSdkDir.path,
+          p.join(tempDir.path, 'invalid_j.db'),
+          '-j',
+          '0',
+        ]),
+        throwsA(isA<UsageException>()),
+      );
+
+      await expectLater(
+        runner.run([
+          'build',
+          '3.44.8',
+          mockSdkDir.path,
+          p.join(tempDir.path, 'empty_cas.db'),
+          '--cas-pool',
+          '   ',
+        ]),
+        throwsA(isA<CliExitException>()),
+      );
+
+      final existingFile = File(p.join(tempDir.path, 'not_a_directory.txt'))
+        ..writeAsStringSync('file');
+      await expectLater(
+        runner.run([
+          'build',
+          '3.44.8',
+          mockSdkDir.path,
+          p.join(tempDir.path, 'file_cas.db'),
+          '--cas-pool',
+          existingFile.path,
+        ]),
+        throwsA(
+          isA<CliExitException>().having(
+            (e) => e.message,
+            'message',
+            contains('points to an existing file, not a directory'),
+          ),
+        ),
+      );
     });
   });
 }

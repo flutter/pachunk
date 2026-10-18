@@ -129,13 +129,13 @@ void _addCommonPackOptions(ArgParser parser) {
     ..addOption(
       'cas-pool',
       aliases: const ['cas-dir', 'cas'],
-      help: 'Directory for temporary CAS pool chunks (default: /tmp/cas_pool)',
+      help: 'Parent temporary directory under which an isolated cas_pool_* subfolder is created (default: /tmp)',
     )
     ..addFlag(
       'keep-cas-pool',
       aliases: const ['keep-cas'],
       defaultsTo: false,
-      help: 'Preserve temporary CAS pool directory on exit',
+      help: 'Preserve temporary cas_pool_* subfolder on exit',
     )
     ..addOption(
       'compression',
@@ -143,12 +143,12 @@ void _addCommonPackOptions(ArgParser parser) {
       help:
           'Compression profile balancing build speed vs deliverable wire size:\n'
           '  fast     - Fast creation (<30s): Zstd L9 + Libdeflate L6 (Default for local development and CI presubmits)\n'
-          '  balanced - Space considerate (~8m): Zstd L19 + Libdeflate L9 + FastCover 110KB dictionary\n'
+          '  balanced - Space considerate: Zstd L15 (btopt) + Libdeflate L9 + FastCover 110KB dictionary\n'
           '  ultra    - Maximum space savings (~12m): Zstd L22 + Libdeflate L12 (14MB smaller deliverable for public SDK downloads)',
       allowed: ['fast', 'balanced', 'ultra'],
       allowedHelp: {
         'fast': 'Fast creation (<30s): Zstd Level 9 + Libdeflate Level 6 (Default for local dev & presubmits)',
-        'balanced': 'Balanced release (~8m): Zstd Level 19 + Libdeflate Level 9 + FastCover 110KB dictionary',
+        'balanced': 'Balanced release: Zstd Level 15 (btopt) + Libdeflate Level 9 + FastCover 110KB dictionary',
         'ultra': 'Ultra release (~12m): Zstd Level 22 + Libdeflate Level 12 (14MB smaller for public downloads)',
       },
       defaultsTo: 'fast',
@@ -213,36 +213,94 @@ void _addBuildPipelineOptions(ArgParser parser, {bool includeFormat = false}) {
   _addPrecacheOptions(parser);
 }
 
+int? _parseConcurrencyOption(ArgResults? args, [String usage = '']) {
+  if (args == null || !args.wasParsed('concurrency')) return null;
+  final raw = (args['concurrency'] as String?)?.trim() ?? '';
+  final value = int.tryParse(raw);
+  if (value == null || value <= 0) {
+    throw UsageException(
+      'Invalid --concurrency value "$raw": must be a positive integer.',
+      usage,
+    );
+  }
+  return value;
+}
+
+String _expandTildePath(String rawPath) {
+  if (rawPath == '~' || rawPath.startsWith('~/') || rawPath.startsWith(r'~\')) {
+    final home =
+        Platform.environment['HOME'] ?? Platform.environment['USERPROFILE'];
+    if (home != null && home.isNotEmpty) {
+      return rawPath.length == 1 ? home : p.join(home, rawPath.substring(2));
+    }
+  }
+  return rawPath;
+}
+
+Directory _resolveSafeCasDirectory(ArgResults? argResults) {
+  final rawCasPath = argResults?['cas-pool'] as String?;
+
+  if (argResults?.wasParsed('cas-pool') == true) {
+    final trimmed = rawCasPath?.trim() ?? '';
+    if (trimmed.isEmpty) {
+      throw const CliExitException(
+        ExitCode.usage,
+        'Error: --cas-pool path cannot be empty.',
+      );
+    }
+    final expanded = _expandTildePath(trimmed);
+    if (File(expanded).existsSync()) {
+      throw CliExitException(
+        ExitCode.usage,
+        'Error: --cas-pool path "$expanded" points to an existing file, not a directory.',
+      );
+    }
+    final parentDir = Directory(expanded);
+    if (!parentDir.existsSync()) {
+      parentDir.createSync(recursive: true);
+    }
+    return parentDir.createTempSync('cas_pool_');
+  }
+
+  return Directory.systemTemp.createTempSync('cas_pool_');
+}
+
 Future<void> _withCasAndProgress({
   required ArgResults? argResults,
   required Future<void> Function(CasPool casPool, ProgressViewModel progress)
   action,
 }) async {
-  final customCasPath = argResults?['cas-pool'] as String?;
   final keepCasPool = argResults?['keep-cas-pool'] as bool? ?? false;
-  final casDir = customCasPath != null
-      ? Directory(customCasPath)
-      : Directory.systemTemp.createTempSync('cas_pool_');
+  final casDir = _resolveSafeCasDirectory(argResults);
   final casPool = CasPool(casDir);
   final progress = ProgressViewModel(view: ProgressView.detect());
 
-  StreamSubscription<ProcessSignal>? sigintSub;
+  final signalSubs = <StreamSubscription<ProcessSignal>>[];
+  void onTerminationSignal(int exitCode) {
+    progress.dispose();
+    if (!keepCasPool) {
+      casPool.dispose();
+    }
+    exit(exitCode);
+  }
+
   if (!Platform.isWindows) {
-    try {
-      sigintSub = ProcessSignal.sigint.watch().listen((_) {
-        progress.dispose();
-        if (!keepCasPool) {
-          casPool.dispose();
-        }
-        exit(130);
-      });
-    } catch (_) {}
+    for (final (signal, code) in [
+      (ProcessSignal.sigint, 130),
+      (ProcessSignal.sigterm, 143),
+    ]) {
+      try {
+        signalSubs.add(signal.watch().listen((_) => onTerminationSignal(code)));
+      } catch (_) {}
+    }
   }
 
   try {
     await action(casPool, progress);
   } finally {
-    await sigintSub?.cancel();
+    for (final sub in signalSubs) {
+      await sub.cancel();
+    }
     progress.dispose();
     if (!keepCasPool) {
       casPool.dispose();
@@ -363,7 +421,7 @@ Future<void> _runIncrementalUpdate({
   final compressionLevel = CompressionLevel.fromString(
     argResults?['compression'] as String? ?? 'fast',
   );
-  final concurrency = int.tryParse(argResults?['concurrency'] as String? ?? '');
+  final concurrency = _parseConcurrencyOption(argResults, usage);
   final profileOpt = argResults?['profile'] as String? ?? 'auto';
   final firstAddDir = addDirectories.isNotEmpty
       ? addDirectories.first.directory
@@ -465,7 +523,7 @@ class _BuildPipelineConfig {
       stripCache: args?['strip-cache'] as bool? ?? false,
       profile: profile,
       pathFilter: parseCliPathFilter(args),
-      concurrency: int.tryParse(args?['concurrency'] as String? ?? ''),
+      concurrency: _parseConcurrencyOption(args),
     );
   }
 }

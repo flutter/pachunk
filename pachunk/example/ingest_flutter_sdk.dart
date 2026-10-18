@@ -86,6 +86,24 @@ ArgParser _buildArgParser() {
       defaultsTo: p.join(Directory.systemTemp.path, 'served_releases'),
       help: 'Base output directory for manifests and packs.',
     )
+    ..addOption(
+      'cas-pool',
+      aliases: const ['cas'],
+      valueHelp: 'DIR',
+      help: 'Parent temporary directory under which an isolated cas_pool_* subfolder is created (default: /tmp).',
+    )
+    ..addFlag(
+      'keep-cas-pool',
+      aliases: const ['keep-cas'],
+      negatable: false,
+      help: 'Preserve temporary cas_pool_* subfolder on exit.',
+    )
+    ..addOption(
+      'concurrency',
+      abbr: 'j',
+      valueHelp: 'N',
+      help: 'Number of parallel worker isolate threads.',
+    )
     ..addFlag(
       'force',
       abbr: 'f',
@@ -304,17 +322,13 @@ String? extractEngineContentSha(String sdkDir, {String? commit}) {
     if (stampJsonFile.existsSync()) {
       try {
         final decoded = jsonDecode(stampJsonFile.readAsStringSync());
-        if (decoded is Map<String, Object?>) {
-          final contentHash = (decoded['content_hash'] as String?)?.replaceAll(
-            RegExp(r'\s+'),
-            '',
-          );
-          if (contentHash != null && contentHash.isNotEmpty) return contentHash;
-          final gitRev = (decoded['git_revision'] as String?)?.replaceAll(
-            RegExp(r'\s+'),
-            '',
-          );
-          if (gitRev != null && gitRev.isNotEmpty) return gitRev;
+        if (decoded case {'content_hash': final String rawHash}) {
+          final contentHash = rawHash.replaceAll(RegExp(r'\s+'), '');
+          if (contentHash.isNotEmpty) return contentHash;
+        }
+        if (decoded case {'git_revision': final String rawRev}) {
+          final gitRev = rawRev.replaceAll(RegExp(r'\s+'), '');
+          if (gitRev.isNotEmpty) return gitRev;
         }
       } on FormatException {
         // Ignore malformed JSON and fall through to stamp files.
@@ -527,6 +541,11 @@ Future<int> runIngestFlutterSdk(
 
   final sdkDir = parsed.option('sdk-dir')!;
   final outputDir = parsed.option('output-dir')!;
+  final casPool = parsed.option('cas-pool');
+  final casPoolSpecified = parsed.wasParsed('cas-pool');
+  final keepCasPool = parsed.flag('keep-cas-pool');
+  final concurrencyRaw = parsed.option('concurrency');
+  final concurrencySpecified = parsed.wasParsed('concurrency');
   final compression = parsed.option('compression')!;
   final strategy = parsed.option('strategy')!;
   final force = parsed.flag('force');
@@ -535,6 +554,19 @@ Future<int> runIngestFlutterSdk(
   final dryRun = parsed.flag('dry-run');
   final countRaw = parsed.option('count');
   final countSpecified = parsed.wasParsed('count');
+
+  if (casPoolSpecified && (casPool == null || casPool.trim().isEmpty)) {
+    stderrSink.writeln('Error: --cas-pool cannot be empty.');
+    return 1;
+  }
+  if (concurrencySpecified &&
+      (concurrencyRaw == null ||
+          !_positiveIntPattern.hasMatch(concurrencyRaw))) {
+    stderrSink.writeln(
+      "Error: --concurrency must be a positive integer, got '${concurrencyRaw ?? ''}'.",
+    );
+    return 1;
+  }
 
   final explicitRefs = <String>[
     ...parsed.multiOption('commit'),
@@ -700,6 +732,10 @@ Future<int> runIngestFlutterSdk(
       '--trim',
       '--compression=$compression',
       '--strategy=$strategy',
+      if (casPool != null && casPool.trim().isNotEmpty)
+        '--cas-pool=${casPool.trim()}',
+      if (keepCasPool) '--keep-cas-pool',
+      if (concurrencyRaw != null) '--concurrency=$concurrencyRaw',
       '-o',
       manifestOut,
       '-p',
