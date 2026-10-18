@@ -244,7 +244,7 @@
         "usagesDigest": "Kau91VCcIy1mCn1vmYbRmM51xmX13zQ+DKOYCVQ6Rbw=",
         "recordedInputs": [
           "REPO_MAPPING:rules_dart+,yaml.bzl yaml.bzl+",
-          "FILE:@@//pachunk/pubspec.lock 654ac87377d3d507b9c985b662c0a75460e058a0cea338f2513da1abedf0530b",
+          "FILE:@@//pachunk/pubspec.lock 091082f226f839a8b606a1d364ce7787e8842a82a0374319647162490b9e2729",
           "FILE:@@rules_dart+//dart/ext/pubspec.lock ae866f3a1d4ebad9a74f9b9efab33c74dfbf904ae0d69dfe94192029d4955188"
         ],
         "generatedRepoSpecs": {
@@ -5358,8 +5358,8 @@
             "repoRuleId": "@@rules_dart+//dart/pub:pub_lock_package.bzl%pub_lock_package",
             "attributes": {
               "package_name": "shelf",
-              "version": "1.4.2",
-              "sha256": "e7dd780a7ffb623c57850b33f43309312fc863fb6aa3d276a754bb299839ef12",
+              "version": "1.4.3",
+              "sha256": "e75e9cf311d7fd712048038cc17c25199c38536c20330d53e7db058b543d5a48",
               "base_url": "https://pub.dev",
               "hub_name": "dart_pub",
               "lock_packages": [
@@ -5580,8 +5580,8 @@
             "repoRuleId": "@@rules_dart+//dart/pub:pub_lock_package.bzl%pub_lock_package",
             "attributes": {
               "package_name": "shelf_static",
-              "version": "1.1.3",
-              "sha256": "c87c3875f91262785dade62d135760c2c69cb217ac759485334c5857ad89f6e3",
+              "version": "1.2.0",
+              "sha256": "480504af9e5323899c5be26a4f6c2fc4437d50954d39842f0290f4ae733d57b4",
               "base_url": "https://pub.dev",
               "hub_name": "dart_pub",
               "lock_packages": [

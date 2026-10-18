@@ -678,8 +678,14 @@ void main() {
         outputDir: autoFallbackOut,
       );
       expect(autoReport.isSuccess, isTrue);
-      expect(autoFallbackDownloader.isOriginFallbackHttp1(h1Server.url), isTrue);
-      expect(autoFallbackDownloader.isOriginConfirmedHttp2(h1Server.url), isFalse);
+      expect(
+        autoFallbackDownloader.isOriginFallbackHttp1(h1Server.url),
+        isTrue,
+      );
+      expect(
+        autoFallbackDownloader.isOriginConfirmedHttp2(h1Server.url),
+        isFalse,
+      );
       expect(h1Server.h2ConnectionsCount, equals(0));
       expect(h1Server.requestsServed, greaterThan(0));
 
@@ -1173,7 +1179,8 @@ void main() {
       expect(
         defaultDownloader.isOriginFallbackHttp1(unreachableUri),
         isFalse,
-        reason: 'TCP connect failure must not permanently pin origin to HTTP/1.1',
+        reason:
+            'TCP connect failure must not permanently pin origin to HTTP/1.1',
       );
 
       // Verify /status, multi-range, HEAD, OPTIONS, 404, and 416 over raw h2c stream

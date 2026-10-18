@@ -307,10 +307,8 @@ class PackDownloader {
   ) async {
     final pingFuture = conn.ping();
     pingFuture.ignore();
-    await Future.any<void>([
-      conn.onInitialPeerSettingsReceived,
-      pingFuture,
-    ]).timeout(_kH2cPrefaceTimeout);
+    await Future.any<void>([conn.onInitialPeerSettingsReceived, pingFuture])
+        .timeout(_kH2cPrefaceTimeout);
   }
 
   Future<_PooledH2Connection?> _establishFactoryH2Connection(

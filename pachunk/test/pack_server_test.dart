@@ -340,32 +340,39 @@ void main() {
       }
     });
 
-    test('HEAD /status and HEAD /packs/test.pack emit zero DATA frames', () async {
-      for (final path in ['/status', '/packs/test.pack', '/missing.pack']) {
-        final stream = clientConn.makeRequest([
-          h2.Header.ascii(':method', 'HEAD'),
-          h2.Header.ascii(':path', path),
-          h2.Header.ascii(':scheme', 'http'),
-          h2.Header.ascii(':authority', '${server.host}:${server.port}'),
-        ], endStream: true);
+    test(
+      'HEAD /status and HEAD /packs/test.pack emit zero DATA frames',
+      () async {
+        for (final path in ['/status', '/packs/test.pack', '/missing.pack']) {
+          final stream = clientConn.makeRequest([
+            h2.Header.ascii(':method', 'HEAD'),
+            h2.Header.ascii(':path', path),
+            h2.Header.ascii(':scheme', 'http'),
+            h2.Header.ascii(':authority', '${server.host}:${server.port}'),
+          ], endStream: true);
 
-        var dataFrames = 0;
-        int? statusCode;
-        await for (final msg in stream.incomingMessages) {
-          if (msg is h2.HeadersStreamMessage) {
-            for (final header in msg.headers) {
-              if (ascii.decode(header.name) == ':status') {
-                statusCode = int.tryParse(ascii.decode(header.value));
+          var dataFrames = 0;
+          int? statusCode;
+          await for (final msg in stream.incomingMessages) {
+            if (msg is h2.HeadersStreamMessage) {
+              for (final header in msg.headers) {
+                if (ascii.decode(header.name) == ':status') {
+                  statusCode = int.tryParse(ascii.decode(header.value));
+                }
               }
+            } else if (msg is h2.DataStreamMessage && msg.bytes.isNotEmpty) {
+              dataFrames++;
             }
-          } else if (msg is h2.DataStreamMessage && msg.bytes.isNotEmpty) {
-            dataFrames++;
           }
+          expect(statusCode, isNotNull);
+          expect(
+            dataFrames,
+            equals(0),
+            reason: 'HEAD $path must not send DATA',
+          );
         }
-        expect(statusCode, isNotNull);
-        expect(dataFrames, equals(0), reason: 'HEAD $path must not send DATA');
-      }
-    });
+      },
+    );
 
     test('Malformed request missing :method or :path is terminated with RST_STREAM', () async {
       final stream = clientConn.makeRequest([
@@ -378,43 +385,49 @@ void main() {
       );
     });
 
-    test('Backpressure pauses disk stream until client resumes reading', () async {
-      final largeBytes = Uint8List.fromList(
-        List.generate(512 * 1024, (i) => (i * 13 + 7) & 0xFF),
-      );
-      File(p.join(tempDir.path, 'packs', 'large.pack'))
-          .writeAsBytesSync(largeBytes);
+    test(
+      'Backpressure pauses disk stream until client resumes reading',
+      () async {
+        final largeBytes = Uint8List.fromList(
+          List.generate(512 * 1024, (i) => (i * 13 + 7) & 0xFF),
+        );
+        File(p.join(tempDir.path, 'packs', 'large.pack'))
+            .writeAsBytesSync(largeBytes);
 
-      final stream = clientConn.makeRequest([
-        h2.Header.ascii(':method', 'GET'),
-        h2.Header.ascii(':path', '/packs/large.pack'),
-        h2.Header.ascii(':scheme', 'http'),
-        h2.Header.ascii(':authority', '${server.host}:${server.port}'),
-      ], endStream: true);
+        final stream = clientConn.makeRequest([
+          h2.Header.ascii(':method', 'GET'),
+          h2.Header.ascii(':path', '/packs/large.pack'),
+          h2.Header.ascii(':scheme', 'http'),
+          h2.Header.ascii(':authority', '${server.host}:${server.port}'),
+        ], endStream: true);
 
-      final received = BytesBuilder(copy: false);
-      final done = Completer<void>();
-      late final StreamSubscription<h2.StreamMessage> sub;
-      var pausedOnce = false;
+        final received = BytesBuilder(copy: false);
+        final done = Completer<void>();
+        late final StreamSubscription<h2.StreamMessage> sub;
+        var pausedOnce = false;
 
-      sub = stream.incomingMessages.listen(
-        (msg) {
-          if (msg is h2.DataStreamMessage) {
-            received.add(msg.bytes);
-            if (!pausedOnce && received.length >= 32 * 1024) {
-              pausedOnce = true;
-              sub.pause();
-              Future<void>.delayed(const Duration(milliseconds: 50), sub.resume);
+        sub = stream.incomingMessages.listen(
+          (msg) {
+            if (msg is h2.DataStreamMessage) {
+              received.add(msg.bytes);
+              if (!pausedOnce && received.length >= 32 * 1024) {
+                pausedOnce = true;
+                sub.pause();
+                Future<void>.delayed(
+                  const Duration(milliseconds: 50),
+                  sub.resume,
+                );
+              }
             }
-          }
-        },
-        onDone: done.complete,
-        onError: done.completeError,
-      );
+          },
+          onDone: done.complete,
+          onError: done.completeError,
+        );
 
-      await done.future;
-      expect(pausedOnce, isTrue);
-      expect(received.takeBytes(), equals(largeBytes));
-    });
+        await done.future;
+        expect(pausedOnce, isTrue);
+        expect(received.takeBytes(), equals(largeBytes));
+      },
+    );
   });
 }
