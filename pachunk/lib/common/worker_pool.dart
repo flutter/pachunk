@@ -103,10 +103,23 @@ class ChunkCompressJob {
   final bool isDictChunk;
   final int? offHeapAddress;
   final int? offHeapLength;
+  final int? dictOffHeapAddress;
+  final int? dictOffHeapLength;
+  final String? casFilePath;
+  final int? rawSize;
 
-  int get payloadLength => (offHeapLength != null && offHeapLength! > 0)
-      ? offHeapLength!
-      : rawData.length;
+  static int _resolveEffectiveLength(
+    int? offHeapLength,
+    int? rawSize,
+    Uint8List rawData,
+  ) {
+    if (offHeapLength != null && offHeapLength > 0) return offHeapLength;
+    if (rawSize != null && rawSize > 0) return rawSize;
+    return rawData.length;
+  }
+
+  int get payloadLength =>
+      _resolveEffectiveLength(offHeapLength, rawSize, rawData);
 
   ChunkCompressJob({
     required this.hashBlob,
@@ -116,14 +129,16 @@ class ChunkCompressJob {
     this.isDictChunk = false,
     this.offHeapAddress,
     this.offHeapLength,
+    this.dictOffHeapAddress,
+    this.dictOffHeapLength,
+    this.casFilePath,
+    this.rawSize,
   }) : level =
            level ??
-           (((offHeapLength != null && offHeapLength > 0)
-                       ? offHeapLength
-                       : rawData.length) >
+           (_resolveEffectiveLength(offHeapLength, rawSize, rawData) >
                    50 * 1024 * 1024
                ? 9
-               : 19);
+               : 15);
 
   /// Creates a chunk compression job from an [OffHeapBuffer] without deep-copying
   /// the native payload across [SendPort].
@@ -131,17 +146,20 @@ class ChunkCompressJob {
     required Uint8List hashBlob,
     required OffHeapBuffer buffer,
     Uint8List? dict,
+    OffHeapBuffer? dictBuffer,
     int? level,
     bool isDictChunk = false,
   }) {
     return ChunkCompressJob(
       hashBlob: hashBlob,
       rawData: Uint8List(0),
-      dict: dict,
+      dict: dictBuffer != null ? null : dict,
       level: level,
       isDictChunk: isDictChunk,
       offHeapAddress: buffer.address,
       offHeapLength: buffer.length,
+      dictOffHeapAddress: dictBuffer?.address,
+      dictOffHeapLength: dictBuffer?.length,
     );
   }
 }
@@ -186,23 +204,24 @@ class WorkerPool {
   static void registerIsolateExit(
     ReceivePort exitPort,
     List<ReceivePort> exitPorts,
-    List<Future<void>> exitFutures,
-  ) {
+    List<Future<void>> exitFutures, {
+    void Function()? onExit,
+  }) {
     exitPorts.add(exitPort);
     final exitCompleter = Completer<void>();
-    exitPort.listen(
-      (_) {
-        if (!exitCompleter.isCompleted) {
-          exitCompleter.complete();
+    void handleExit() {
+      if (!exitCompleter.isCompleted) {
+        exitCompleter.complete();
+        if (onExit != null) {
+          Timer.run(onExit);
         }
-        exitPort.close();
-      },
-      onDone: () {
-        if (!exitCompleter.isCompleted) {
-          exitCompleter.complete();
-        }
-      },
-    );
+      }
+    }
+
+    exitPort.listen((_) {
+      handleExit();
+      exitPort.close();
+    }, onDone: handleExit);
     exitFutures.add(exitCompleter.future);
   }
 
@@ -244,6 +263,7 @@ class WorkerPool {
     required List<ReceivePort> exitPorts,
     required List<Future<void>> exitFutures,
     required List<StreamSubscription<dynamic>> activeSubscriptions,
+    void Function(int workerId)? onWorkerExited,
     ProgressViewModel? progress,
     String? workerKindLabel,
   }) async {
@@ -273,7 +293,22 @@ class WorkerPool {
     activeSubscriptions.add(sub);
 
     final exitPort = ReceivePort();
-    registerIsolateExit(exitPort, exitPorts, exitFutures);
+    registerIsolateExit(
+      exitPort,
+      exitPorts,
+      exitFutures,
+      onExit: () {
+        if (!initCompleter.isCompleted) {
+          sub.cancel();
+          initCompleter.completeError(
+            StateError(
+              'Worker isolate $workerId exited unexpectedly before initialization completed',
+            ),
+          );
+        }
+        onWorkerExited?.call(workerId);
+      },
+    );
     final Isolate isolate;
     try {
       isolate = await Isolate.spawn(
@@ -302,6 +337,7 @@ class WorkerPool {
     required List<ReceivePort> exitPorts,
     required List<Future<void>> exitFutures,
     required List<StreamSubscription<dynamic>> activeSubscriptions,
+    void Function(int workerId)? onWorkerExited,
     ProgressViewModel? progress,
     String? workerKindLabel,
   }) async {
@@ -319,6 +355,7 @@ class WorkerPool {
             exitPorts: exitPorts,
             exitFutures: exitFutures,
             activeSubscriptions: activeSubscriptions,
+            onWorkerExited: onWorkerExited,
             progress: progress,
             workerKindLabel: workerKindLabel,
           );
@@ -541,6 +578,7 @@ class WorkerPool {
     required String workerKindLabel,
     required String progressVerb,
     void Function(Iterable<TResult> results)? onDiscardResults,
+    void Function(bool allExited)? onShutdownComplete,
     ProgressViewModel? progress,
     void Function(int completed, int total)? onProgress,
   }) async {
@@ -564,16 +602,19 @@ class WorkerPool {
 
     final completer = Completer<void>();
     final batchResults = List<List<TResult>?>.filled(totalBatches, null);
+    final retiredWorkers = <int>{};
     var nextBatchIdx = 0;
     var completedCount = 0;
     var shuttingDown = false;
     var succeeded = false;
 
     void dispatchNextBatch(int workerId) {
-      final Object? msg = nextBatchIdx < totalBatches
-          ? (nextBatchIdx, batches[nextBatchIdx++])
-          : null;
-      workerSendPorts[workerId].send(msg);
+      if (nextBatchIdx < totalBatches) {
+        workerSendPorts[workerId].send((nextBatchIdx, batches[nextBatchIdx++]));
+      } else {
+        retiredWorkers.add(workerId);
+        workerSendPorts[workerId].send(null);
+      }
     }
 
     try {
@@ -587,6 +628,17 @@ class WorkerPool {
         exitPorts: exitPorts,
         exitFutures: exitFutures,
         activeSubscriptions: activeSubscriptions,
+        onWorkerExited: (workerId) {
+          if (!shuttingDown &&
+              !completer.isCompleted &&
+              !retiredWorkers.contains(workerId)) {
+            completer.completeError(
+              StateError(
+                'Worker isolate $workerId terminated unexpectedly during $workerKindLabel',
+              ),
+            );
+          }
+        },
         progress: progress,
         workerKindLabel: workerKindLabel,
       );
@@ -633,15 +685,13 @@ class WorkerPool {
         activeSubscriptions: activeSubscriptions,
         responsePort: responsePort,
       );
+      onShutdownComplete?.call(allExited);
       if (!succeeded && allExited) {
         _discardUnfinishedBatches(batchResults, onDiscardResults);
       }
     }
 
-    return [
-      for (final batch in batchResults)
-        if (batch != null) ...batch,
-    ];
+    return [for (final batch in batchResults) ...?batch];
   }
 
   /// Decompresses [jobs] in parallel using persistent multi-isolate workers with dynamic batching.
@@ -678,6 +728,57 @@ class WorkerPool {
     );
   }
 
+  static (List<ChunkCompressJob>, List<OffHeapBuffer>) _pinCompressJobDicts(
+    List<ChunkCompressJob> jobs,
+  ) {
+    Map<Uint8List, OffHeapBuffer>? pinnedDicts;
+    List<ChunkCompressJob>? rewritten;
+    try {
+      for (var i = 0; i < jobs.length; i++) {
+        final job = jobs[i];
+        final dict = job.dict;
+        final hasOffHeapDict =
+            job.dictOffHeapAddress != null &&
+            job.dictOffHeapAddress != 0 &&
+            job.dictOffHeapLength != null &&
+            job.dictOffHeapLength! > 0;
+        if (job.isDictChunk || hasOffHeapDict || dict == null || dict.isEmpty) {
+          continue;
+        }
+        pinnedDicts ??= Map<Uint8List, OffHeapBuffer>.identity();
+        rewritten ??= List<ChunkCompressJob>.of(jobs, growable: false);
+        final buf = pinnedDicts.putIfAbsent(
+          dict,
+          () => OffHeapBuffer.fromBytes(dict, zeroMemory: false),
+        );
+        rewritten[i] = ChunkCompressJob(
+          hashBlob: job.hashBlob,
+          rawData: job.rawData,
+          dict: null,
+          level: job.level,
+          isDictChunk: job.isDictChunk,
+          offHeapAddress: job.offHeapAddress,
+          offHeapLength: job.offHeapLength,
+          dictOffHeapAddress: buf.address,
+          dictOffHeapLength: buf.length,
+          casFilePath: job.casFilePath,
+          rawSize: job.rawSize,
+        );
+      }
+      return (
+        rewritten ?? jobs,
+        pinnedDicts != null ? pinnedDicts.values.toList() : const [],
+      );
+    } catch (_) {
+      if (pinnedDicts != null) {
+        for (final buf in pinnedDicts.values) {
+          buf.free();
+        }
+      }
+      rethrow;
+    }
+  }
+
   /// Compresses [jobs] in parallel using persistent multi-isolate workers with dynamic batching.
   Future<List<ChunkCompressResult>> compressChunksParallel(
     List<ChunkCompressJob> jobs, {
@@ -688,48 +789,85 @@ class WorkerPool {
 
     if (concurrency <= 1 || jobs.length <= 4) {
       final results = <ChunkCompressResult>[];
-      for (int i = 0; i < jobs.length; i++) {
-        results.add(_processCompressJob(jobs[i]));
-        onProgress?.call(i + 1, jobs.length);
-        progress?.incrementItems(1, jobs[i].payloadLength);
+      try {
+        for (int i = 0; i < jobs.length; i++) {
+          results.add(_processCompressJob(jobs[i]));
+          onProgress?.call(i + 1, jobs.length);
+          progress?.incrementItems(1, jobs[i].payloadLength);
+        }
+      } finally {
+        _cachedOffHeapDictAddress = null;
+        _cachedOffHeapDictLength = null;
+        _cachedOffHeapDictView = null;
       }
       return results;
     }
 
-    return _runBatchWorkerPool<ChunkCompressJob, ChunkCompressResult>(
-      jobs: jobs,
-      byteLengthOf: (j) => j.payloadLength,
-      entryPoint: _compressWorkerEntryPoint,
-      workerKindLabel: 'compression',
-      progressVerb: 'Compressing',
-      progress: progress,
-      onProgress: onProgress,
-    );
+    final (effectiveJobs, pinnedDictBuffers) = _pinCompressJobDicts(jobs);
+    var safeToFreeDicts = true;
+    try {
+      return await _runBatchWorkerPool<ChunkCompressJob, ChunkCompressResult>(
+        jobs: effectiveJobs,
+        byteLengthOf: (j) => j.payloadLength,
+        entryPoint: _compressWorkerEntryPoint,
+        workerKindLabel: 'compression',
+        progressVerb: 'Compressing',
+        onShutdownComplete: (allExited) {
+          safeToFreeDicts = allExited;
+        },
+        progress: progress,
+        onProgress: onProgress,
+      );
+    } finally {
+      if (safeToFreeDicts) {
+        for (final buf in pinnedDictBuffers) {
+          buf.free();
+        }
+      }
+    }
   }
 
   static int? _cachedOffHeapDictAddress;
   static int? _cachedOffHeapDictLength;
   static Uint8List? _cachedOffHeapDictView;
 
-  static Uint8List? _resolveEffectiveDict(ChunkDecompressJob job) {
+  static Uint8List? _resolveDictBytes(
+    Uint8List? dict,
+    int? dictOffHeapAddress,
+    int? dictOffHeapLength,
+  ) {
     final hasDictOffHeap =
-        job.dictOffHeapAddress != null &&
-        job.dictOffHeapAddress != 0 &&
-        job.dictOffHeapLength != null &&
-        job.dictOffHeapLength! > 0;
-    if (!hasDictOffHeap) return job.dict;
+        dictOffHeapAddress != null &&
+        dictOffHeapAddress != 0 &&
+        dictOffHeapLength != null &&
+        dictOffHeapLength > 0;
+    if (!hasDictOffHeap) return dict;
 
-    if (_cachedOffHeapDictAddress == job.dictOffHeapAddress &&
-        _cachedOffHeapDictLength == job.dictOffHeapLength &&
+    if (_cachedOffHeapDictAddress == dictOffHeapAddress &&
+        _cachedOffHeapDictLength == dictOffHeapLength &&
         _cachedOffHeapDictView != null) {
       return _cachedOffHeapDictView;
     }
-    _cachedOffHeapDictAddress = job.dictOffHeapAddress;
-    _cachedOffHeapDictLength = job.dictOffHeapLength;
-    _cachedOffHeapDictView = Pointer<Uint8>.fromAddress(job.dictOffHeapAddress!)
-        .asTypedList(job.dictOffHeapLength!);
+    _cachedOffHeapDictAddress = dictOffHeapAddress;
+    _cachedOffHeapDictLength = dictOffHeapLength;
+    _cachedOffHeapDictView = Pointer<Uint8>.fromAddress(dictOffHeapAddress)
+        .asTypedList(dictOffHeapLength);
     return _cachedOffHeapDictView;
   }
+
+  static Uint8List? _resolveEffectiveDict(ChunkDecompressJob job) =>
+      _resolveDictBytes(
+        job.dict,
+        job.dictOffHeapAddress,
+        job.dictOffHeapLength,
+      );
+
+  static Uint8List? _resolveCompressDict(ChunkCompressJob job) =>
+      _resolveDictBytes(
+        job.dict,
+        job.dictOffHeapAddress,
+        job.dictOffHeapLength,
+      );
 
   static String _computeExpectedDigest(
     Uint8List bytes, {
@@ -1013,27 +1151,51 @@ class WorkerPool {
     );
   }
 
-  static ChunkCompressResult _processCompressJob(ChunkCompressJob job) {
-    final Uint8List rawBytes =
-        (job.offHeapAddress != null &&
-            job.offHeapAddress != 0 &&
-            job.offHeapLength != null &&
-            job.offHeapLength! > 0)
-        ? Pointer<Uint8>.fromAddress(job.offHeapAddress!)
-              .asTypedList(job.offHeapLength!)
-        : job.rawData;
+  static Uint8List resolveCompressRawBytes(ChunkCompressJob job) {
+    final Uint8List resolved;
+    if (job.offHeapAddress != null &&
+        job.offHeapAddress != 0 &&
+        job.offHeapLength != null &&
+        job.offHeapLength! > 0) {
+      resolved = Pointer<Uint8>.fromAddress(job.offHeapAddress!)
+          .asTypedList(job.offHeapLength!);
+    } else if (job.rawData.isEmpty &&
+        job.casFilePath != null &&
+        job.casFilePath!.isNotEmpty) {
+      try {
+        resolved = File(job.casFilePath!).readAsBytesSync();
+      } on FileSystemException {
+        throw StateError(
+          'Missing raw data in CAS storage for chunk ${bytesToHex(job.hashBlob)} at ${job.casFilePath}',
+        );
+      }
+    } else {
+      resolved = job.rawData;
+    }
+    if (job.rawSize != null && resolved.length != job.rawSize) {
+      throw StateError(
+        'Raw size mismatch for chunk ${bytesToHex(job.hashBlob)}: expected ${job.rawSize} bytes, got ${resolved.length}',
+      );
+    }
+    return resolved;
+  }
 
-    final useDict =
-        !job.isDictChunk && job.dict != null && job.dict!.isNotEmpty;
+  static ChunkCompressResult _processCompressJob(ChunkCompressJob job) {
+    final rawBytes = resolveCompressRawBytes(job);
+    final effectiveDict = job.isDictChunk ? null : _resolveCompressDict(job);
+    final useDict = effectiveDict != null && effectiveDict.isNotEmpty;
     final comp = TriPathDispatcher.compressZstd(
       rawBytes,
-      dict: useDict ? job.dict : null,
+      dict: useDict ? effectiveDict : null,
       level: job.level,
     );
     return ChunkCompressResult(hashBlob: job.hashBlob, compressedData: comp);
   }
 
   static void _teardownWorkerIsolate(ReceivePort commandPort) {
+    _cachedOffHeapDictAddress = null;
+    _cachedOffHeapDictLength = null;
+    _cachedOffHeapDictView = null;
     ZstdFfi.freeContext();
     LibdeflateFfi.freeContext();
     commandPort.close();

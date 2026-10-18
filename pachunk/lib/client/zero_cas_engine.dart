@@ -2100,7 +2100,9 @@ class _LocalDonorIndexer {
     NormalizationMetadata? targetNorm,
   ) {
     if (norm == null) return true;
-    if (!_isHashSatisfied(norm.refsHash)) return false;
+    final hasOwnRefsChunks =
+        norm.refsChunks != null && norm.refsChunks!.isNotEmpty;
+    if (!hasOwnRefsChunks && !_isHashSatisfied(norm.refsHash)) return false;
     final refsChunks = _effectiveRefsChunks(norm, targetNorm);
     return refsChunks == null ||
         refsChunks.every((rc) => _isHashSatisfied(rc.hash));
@@ -2111,7 +2113,12 @@ class _LocalDonorIndexer {
     NormalizationMetadata? targetNorm,
   ) {
     if (norm == null) return false;
-    if (neededHashes.contains(cleanHashPrefix(norm.refsHash))) return true;
+    final hasOwnRefsChunks =
+        norm.refsChunks != null && norm.refsChunks!.isNotEmpty;
+    if (!hasOwnRefsChunks &&
+        neededHashes.contains(cleanHashPrefix(norm.refsHash))) {
+      return true;
+    }
     final refsChunks = _effectiveRefsChunks(norm, targetNorm);
     return refsChunks != null &&
         refsChunks.any((rc) => neededHashes.contains(cleanHashPrefix(rc.hash)));
@@ -2123,8 +2130,12 @@ class _LocalDonorIndexer {
     Set<String> out,
   ) {
     if (norm == null) return;
+    final hasOwnRefsChunks =
+        norm.refsChunks != null && norm.refsChunks!.isNotEmpty;
     final cleanRefs = cleanHashPrefix(norm.refsHash);
-    if (cleanRefs.isNotEmpty && !_isHashSatisfied(cleanRefs)) {
+    if (cleanRefs.isNotEmpty &&
+        (!hasOwnRefsChunks || neededHashes.contains(cleanRefs)) &&
+        !_isHashSatisfied(cleanRefs)) {
       out.add(cleanRefs);
     }
     final refsChunks = _effectiveRefsChunks(norm, targetNorm);
@@ -2583,10 +2594,10 @@ class _LocalDonorIndexer {
                 targetIndex.childrenByPath[memberKey])
             ?.normalization;
     final targetRefsChunks = targetChildNorm?.refsChunks;
-    return (m.refsHash == null || _isHashSatisfied(m.refsHash!)) &&
-        (targetRefsChunks == null ||
-            targetRefsChunks.isEmpty ||
-            targetRefsChunks.every((rc) => _isHashSatisfied(rc.hash)));
+    if (targetRefsChunks != null && targetRefsChunks.isNotEmpty) {
+      return targetRefsChunks.every((rc) => _isHashSatisfied(rc.hash));
+    }
+    return m.refsHash == null || _isHashSatisfied(m.refsHash!);
   }
 
   ({List<ManifestArtifact> activeChildren, Set<String> jobNeeded})
@@ -2776,19 +2787,17 @@ class _LocalDonorIndexer {
     if (neededHashes.isEmpty ||
         cached.chunkCoords == null ||
         cached.chunkCoords!.isEmpty ||
-        cached.refsHash == null ||
-        cached.refsHash!.isEmpty) {
-      return false;
-    }
-    if (!cached.chunkCoords!.every((c) => _isHashSatisfied(c.hash)) ||
-        !_isHashSatisfied(cached.refsHash!)) {
+        !cached.chunkCoords!.every((c) => _isHashSatisfied(c.hash))) {
       return false;
     }
     final targetRefsChunks =
         targetIndex.topLevelByPath[relPath]?.normalization?.refsChunks;
-    return targetRefsChunks == null ||
-        targetRefsChunks.isEmpty ||
-        targetRefsChunks.every((rc) => _isHashSatisfied(rc.hash));
+    if (targetRefsChunks != null && targetRefsChunks.isNotEmpty) {
+      return targetRefsChunks.every((rc) => _isHashSatisfied(rc.hash));
+    }
+    return cached.refsHash != null &&
+        cached.refsHash!.isNotEmpty &&
+        _isHashSatisfied(cached.refsHash!);
   }
 
   Future<void> _executeJobs() async {

@@ -14,6 +14,7 @@ import '../xxh3_128.dart';
 import '../zucchini_process.dart';
 import 'archive_util.dart';
 import 'fast_path_cache.dart';
+import 'ingest_worker_pool.dart' show kRefsCdcThresholdBytes;
 import 'off_heap_arena.dart';
 import 'progress_view_model.dart';
 import 'schema.dart';
@@ -46,7 +47,7 @@ class LocalIndexingJob {
     this.childArtifacts,
     Set<String>? neededHashes,
     this.cachedChunkCoords,
-    this.zstdLevel = 19,
+    this.zstdLevel = 15,
     this.recordTrace = false,
     this.returnOffHeap = false,
     this.fastCdcConfig = const FastCdcConfig(),
@@ -221,14 +222,14 @@ class _LocalIndexJobContext {
     List<FastPathChunkCoord>? targetCoords,
   }) {
     final boundaries = computeCdcBoundaries(source, isPdb: isPdb);
-    for (final b in boundaries) {
-      final len = b.$2 - b.$1 + 1;
-      final slice = Uint8List.sublistView(source, b.$1, b.$2 + 1);
+    for (final (start, end) in boundaries) {
+      final len = end - start + 1;
+      final slice = Uint8List.sublistView(source, start, end + 1);
       final hex = xxh3_128(slice).toHex().toLowerCase();
       targetCoords?.add(
-        FastPathChunkCoord(hash: hex, offset: b.$1, length: len),
+        FastPathChunkCoord(hash: hex, offset: start, length: len),
       );
-      _indexSliceIfNeeded(hex, hex, source, b.$1, len);
+      _indexSliceIfNeeded(hex, hex, source, start, len);
     }
   }
 
@@ -394,10 +395,19 @@ class _LocalIndexJobContext {
   }
 
   bool _shouldCompressRefs(
+    Uint8List splitRefs,
     String? expClean,
     String? expRefsHash,
     NormalizationMetadata? norm,
   ) {
+    final hasRefsChunks =
+        norm?.refsChunks != null && norm!.refsChunks!.isNotEmpty;
+    if (hasRefsChunks) {
+      return false;
+    }
+    if (norm == null && splitRefs.length > kRefsCdcThresholdBytes) {
+      return false;
+    }
     if (job.neededHashes.isEmpty) return true;
     if (expClean == null && norm == null) return true;
     if (expClean != null && isHashNeeded(expClean, expRefsHash!)) return true;
@@ -416,9 +426,12 @@ class _LocalIndexJobContext {
         ? cleanHashPrefix(expRefsHash.toLowerCase()).toLowerCase()
         : null;
 
-    if (!_shouldCompressRefs(expClean, expRefsHash, norm)) {
-      return (expRefsHash != null && expRefsHash.isNotEmpty)
-          ? expRefsHash
+    if (!_shouldCompressRefs(splitRefs, expClean, expRefsHash, norm)) {
+      if (expRefsHash != null && expRefsHash.isNotEmpty) {
+        return expRefsHash;
+      }
+      return splitRefs.length > kRefsCdcThresholdBytes
+          ? xxh3_128(splitRefs).toHex().toLowerCase()
           : null;
     }
 
@@ -503,15 +516,17 @@ class _LocalIndexJobContext {
 
   void _populateCdcSlicesFromBoundaries(Uint8List fileBytes, bool isPdb) {
     final boundaries = computeCdcBoundaries(fileBytes, isPdb: isPdb);
-    for (final b in boundaries) {
-      final len = b.$2 - b.$1 + 1;
-      final slice = Uint8List.sublistView(fileBytes, b.$1, b.$2 + 1);
+    for (final (start, end) in boundaries) {
+      final len = end - start + 1;
+      final slice = Uint8List.sublistView(fileBytes, start, end + 1);
       final hex = xxh3_128(slice).toHex().toLowerCase();
-      chunkCoords.add(FastPathChunkCoord(hash: hex, offset: b.$1, length: len));
+      chunkCoords.add(
+        FastPathChunkCoord(hash: hex, offset: start, length: len),
+      );
       slices.add(
         LocalChunkSlice(
           filePath: job.filePath,
-          offset: b.$1,
+          offset: start,
           size: len,
           hash: hex,
         ),
@@ -890,10 +905,14 @@ extension IndexWorkerPool on WorkerPool {
     required bool isCompleted,
     required List<ListQueue<LocalIndexingJob>> workerQueues,
     required List<SendPort> workerSendPorts,
+    required Set<int> retiredWorkers,
     ProgressViewModel? progress,
   }) {
     if (shuttingDown || isCompleted) return;
     final nextJob = _popOrStealJob(workerQueues, workerId);
+    if (nextJob == null) {
+      retiredWorkers.add(workerId);
+    }
     workerSendPorts[workerId].send(nextJob);
     progress?.setWorkerStatus(workerId, nextJob?.relativePath ?? 'Idle');
   }
@@ -928,6 +947,7 @@ extension IndexWorkerPool on WorkerPool {
     final exitPorts = <ReceivePort>[];
     final exitFutures = <Future<void>>[];
     final activeSubscriptions = <StreamSubscription<dynamic>>[];
+    final retiredWorkers = <int>{};
     final completer = Completer<void>();
     var completedJobs = 0;
     var shuttingDown = false;
@@ -939,6 +959,7 @@ extension IndexWorkerPool on WorkerPool {
       isCompleted: completer.isCompleted,
       workerQueues: workerQueues,
       workerSendPorts: workerSendPorts,
+      retiredWorkers: retiredWorkers,
       progress: progress,
     );
 
@@ -953,6 +974,17 @@ extension IndexWorkerPool on WorkerPool {
         exitPorts: exitPorts,
         exitFutures: exitFutures,
         activeSubscriptions: activeSubscriptions,
+        onWorkerExited: (workerId) {
+          if (!shuttingDown &&
+              !completer.isCompleted &&
+              !retiredWorkers.contains(workerId)) {
+            completer.completeError(
+              StateError(
+                'Indexing worker isolate $workerId terminated unexpectedly',
+              ),
+            );
+          }
+        },
       );
 
       final resultSub = responseStream.listen((msg) {
@@ -998,10 +1030,7 @@ extension IndexWorkerPool on WorkerPool {
       }
     }
 
-    return [
-      for (final r in resultsMap)
-        if (r != null) r,
-    ];
+    return [for (final r in resultsMap) ?r];
   }
 
   static LocalIndexingResult _processLocalIndexingJob(

@@ -1180,6 +1180,15 @@ extension AssembleWorkerPool on WorkerPool {
         exitPorts: exitPorts,
         exitFutures: exitFutures,
         activeSubscriptions: activeSubscriptions,
+        onWorkerExited: (workerId) {
+          if (!state.shuttingDown && !state.completer.isCompleted) {
+            state.completer.completeError(
+              StateError(
+                'Assembly worker isolate $workerId terminated unexpectedly',
+              ),
+            );
+          }
+        },
       );
 
       final resultSub = responseStream.listen((msg) {

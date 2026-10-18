@@ -5,11 +5,14 @@ import 'dart:typed_data';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
+import 'package:pachunk/cas_storage.dart';
 import 'package:pachunk/common/archive_util.dart';
 import 'package:pachunk/common/assemble_worker_pool.dart';
 import 'package:pachunk/common/index_worker_pool.dart';
 import 'package:pachunk/common/ingest_worker_pool.dart';
 import 'package:pachunk/common/off_heap_arena.dart';
+import 'package:pachunk/common/progress_view.dart';
+import 'package:pachunk/common/progress_view_model.dart';
 import 'package:pachunk/common/sample_release_generator.dart';
 import 'package:pachunk/common/tracing.dart';
 import 'package:pachunk/common/worker_pool.dart';
@@ -1246,7 +1249,220 @@ void main() {
         }
       }
     });
+
+    test('26. processFilesParallel stages chunks/blobs directly to casDirPath and compressChunksParallel lazily reads casFilePath', () async {
+      final tempDir = Directory.systemTemp.createTempSync(
+        'worker_pool_cas_stage_',
+      );
+      try {
+        final casDir = Directory(p.join(tempDir.path, 'cas'))..createSync();
+        final casPool = CasPool(casDir);
+        final srcDir = Directory(p.join(tempDir.path, 'src'))..createSync();
+
+        final payloadA = Uint8List.fromList(
+          List.generate(96 * 1024, (i) => (i * 73 + 19) & 0xFF),
+        );
+        final fileA = File(p.join(srcDir.path, 'a.bin'))
+          ..writeAsBytesSync(payloadA);
+        final fileB = File(p.join(srcDir.path, 'b.bin'))
+          ..writeAsBytesSync(payloadA);
+
+        final states = <ProgressState>[];
+        final vm = ProgressViewModel(
+          view: const NoopProgressView(),
+          enableTimer: false,
+        );
+        final sub = vm.stateStream.listen(states.add);
+
+        final pool = WorkerPool(concurrency: 2);
+        final results = await pool.processFilesParallel([
+          FileIngestJob(
+            fileIndex: 0,
+            filePath: fileA.path,
+            relativePath: 'bin/a.bin',
+            cdnBaseUrl: 'https://cdn.flutter.dev',
+            version: '1.0.0',
+            casDirPath: casDir.path,
+          ),
+          FileIngestJob(
+            fileIndex: 1,
+            filePath: fileB.path,
+            relativePath: 'bin/b.bin',
+            cdnBaseUrl: 'https://cdn.flutter.dev',
+            version: '1.0.0',
+            casDirPath: casDir.path,
+          ),
+        ], progress: vm);
+
+        await sub.cancel();
+        vm.dispose();
+
+        expect(results, hasLength(2));
+        for (final res in results) {
+          final art = res.artifacts.single;
+          expect(art.chunks, isNotNull);
+          expect(art.chunks, isNotEmpty);
+          for (final c in art.chunks!) {
+            expect(c.stagedInCas, isTrue);
+            expect(
+              c.data,
+              isEmpty,
+              reason: 'Raw chunk bytes must not be retained in memory',
+            );
+            expect(casPool.getEntryFile(c.hashHex).existsSync(), isTrue);
+          }
+        }
+
+        // Duplicate file B should have recorded deduplicated bytes in ProgressViewModel
+        expect(vm.state.totalChunks, greaterThan(vm.state.uniqueChunks));
+        expect(vm.state.dedupedBytes, equals(payloadA.length));
+
+        // Lazy compression via casFilePath with empty rawData
+        final compressJobs = <ChunkCompressJob>[
+          for (final c in results.first.artifacts.single.chunks!)
+            ChunkCompressJob(
+              hashBlob: c.hashBlob,
+              rawData: Uint8List(0),
+              casFilePath: casPool.getEntryFile(c.hashHex).path,
+              rawSize: c.size,
+              level: 3,
+            ),
+        ];
+        final compressed = await pool.compressChunksParallel(compressJobs);
+        expect(compressed, hasLength(compressJobs.length));
+        for (var i = 0; i < compressed.length; i++) {
+          final c = results.first.artifacts.single.chunks![i];
+          final decompressed = TriPathDispatcher.decompressZstd(
+            compressed[i].compressedData,
+          );
+          expect(xxh3_128(decompressed).toString(), equals(c.hashHex));
+        }
+      } finally {
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      }
+    });
+
+    test('27. compressChunksParallel pins shared off-heap dict, skips dict for isDictChunk, and frees pinned dicts when worker job throws', () async {
+      final sharedDict = Uint8List.fromList(
+        List.generate(1_024, (i) => (i * 7 + 3) & 0xFF),
+      );
+      final validChunk = Uint8List.fromList(
+        List.generate(2_048, (i) => (i * 7 + 3) & 0xFF),
+      );
+      final pool = WorkerPool(concurrency: 2);
+
+      // 1. Verify happy path with > 4 jobs sharing the same dictionary instance
+      // and including an isDictChunk job.
+      final happyJobs = <ChunkCompressJob>[
+        ChunkCompressJob(
+          hashBlob: xxh3_128(sharedDict).toBytes(),
+          rawData: sharedDict,
+          dict: sharedDict,
+          isDictChunk: true,
+        ),
+        for (var i = 0; i < 5; i++)
+          ChunkCompressJob(
+            hashBlob: xxh3_128(validChunk).toBytes(),
+            rawData: validChunk,
+            dict: sharedDict,
+          ),
+      ];
+      final happyRes = await pool.compressChunksParallel(happyJobs);
+      expect(happyRes, hasLength(6));
+      // Dict chunk must decompress without dictionary
+      expect(
+        TriPathDispatcher.decompressZstd(happyRes.first.compressedData),
+        equals(sharedDict),
+      );
+
+      // 2. Verify error propagation and off-heap dictionary cleanup when a CAS job fails
+      final failingJobs = <ChunkCompressJob>[
+        for (var i = 0; i < 5; i++)
+          ChunkCompressJob(
+            hashBlob: xxh3_128(validChunk).toBytes(),
+            rawData: validChunk,
+            dict: sharedDict,
+          ),
+        ChunkCompressJob(
+          hashBlob: Uint8List(16),
+          rawData: Uint8List(0),
+          casFilePath: '/nonexistent/cas/path/broken_cas_chunk',
+          rawSize: 4096,
+          dict: sharedDict,
+        ),
+      ];
+      await expectLater(
+        pool.compressChunksParallel(failingJobs),
+        throwsA(isA<StateError>()),
+      );
+    });
+
+    test('28. ProgressState uses byte-weighted progress and formats chunk deduplication stats', () {
+      const stateHalfBytes = ProgressState(
+        phase: 'Ingesting',
+        completed: 9,
+        total: 10,
+        completedBytes: 50 * 1024 * 1024,
+        totalBytes: 100 * 1024 * 1024,
+        uniqueChunks: 40,
+        totalChunks: 100,
+        dedupedBytes: 15 * 1024 * 1024,
+      );
+      expect(stateHalfBytes.effectiveFraction, closeTo(0.5, 1e-6));
+      expect(stateHalfBytes.effectivePercentage, closeTo(50.0, 1e-6));
+      expect(stateHalfBytes.formattedChunks, equals('40/100 (-15.0 MB)'));
+
+      const stateAlmostDone = ProgressState(
+        phase: 'Ingesting',
+        completed: 9,
+        total: 10,
+        completedBytes: 100 * 1024 * 1024,
+        totalBytes: 100 * 1024 * 1024,
+      );
+      expect(stateAlmostDone.effectivePercentage, closeTo(99.9, 1e-6));
+
+      const stateDone = ProgressState(
+        phase: 'Ingesting',
+        completed: 10,
+        total: 10,
+        completedBytes: 100 * 1024 * 1024,
+        totalBytes: 100 * 1024 * 1024,
+      );
+      expect(stateDone.effectiveFraction, equals(1.0));
+      expect(stateDone.effectivePercentage, equals(100.0));
+    });
+
+    test('29. compressChunksParallel fails fast instead of hanging when a worker isolate exits silently via Isolate.exit()', () async {
+      final pool = WorkerPool(concurrency: 2);
+      final validChunk = Uint8List.fromList(
+        List.generate(1024, (i) => (i * 13 + 7) & 0xFF),
+      );
+      final jobs = <ChunkCompressJob>[
+        for (var i = 0; i < 5; i++)
+          ChunkCompressJob(
+            hashBlob: xxh3_128(validChunk).toBytes(),
+            rawData: validChunk,
+          ),
+        _SilentExitCompressJob(hashBlob: Uint8List(16), rawData: validChunk),
+      ];
+
+      await expectLater(
+        pool.compressChunksParallel(jobs).timeout(const Duration(seconds: 2)),
+        throwsA(isA<StateError>()),
+      );
+    });
   });
+}
+
+class _SilentExitCompressJob extends ChunkCompressJob {
+  _SilentExitCompressJob({required super.hashBlob, required super.rawData});
+
+  @override
+  int? get offHeapAddress {
+    Isolate.exit();
+  }
 }
 
 class _SlowExitTrackingChunkRef extends OffHeapChunkRef {

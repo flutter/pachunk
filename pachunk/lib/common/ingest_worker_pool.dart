@@ -5,6 +5,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import '../cas_storage.dart';
 import '../fastcdc.dart';
 import '../manifest_model.dart';
 import '../src/ffi/libdeflate_ffi.dart';
@@ -27,12 +28,14 @@ class ProcessedChunk {
   final String hashHex;
   final Uint8List data;
   final int size;
+  final bool stagedInCas;
 
   ProcessedChunk({
     required this.hashBlob,
     required this.hashHex,
     required this.data,
     required this.size,
+    this.stagedInCas = false,
   });
 }
 
@@ -65,6 +68,7 @@ class ProcessedArtifactPayload {
   final String? refsHash;
   final String? refsUrl;
   final Uint8List? compressedRefs;
+  final bool refsStagedInCas;
   final List<ProcessedChunk>? refsChunks;
 
   // Blob fields
@@ -73,6 +77,7 @@ class ProcessedArtifactPayload {
   final String? blobHash;
   final String? blobUrl;
   final Uint8List? compressedBlob;
+  final bool blobStagedInCas;
 
   // CDC / Normalized CDC chunks
   final List<ProcessedChunk>? chunks;
@@ -100,12 +105,14 @@ class ProcessedArtifactPayload {
     this.refsHash,
     this.refsUrl,
     this.compressedRefs,
+    this.refsStagedInCas = false,
     this.refsChunks,
     this.compressedSize,
     this.compressionAlgorithm,
     this.blobHash,
     this.blobUrl,
     this.compressedBlob,
+    this.blobStagedInCas = false,
     this.chunks,
   });
 
@@ -169,6 +176,7 @@ class FileIngestJob {
   final String? hostArch;
   final String profileId;
   final FastCdcConfig fastCdcConfig;
+  final String? casDirPath;
 
   FileIngestJob({
     required this.fileIndex,
@@ -180,12 +188,13 @@ class FileIngestJob {
     this.fileSize,
     this.offHeapAddress,
     this.offHeapLength,
-    this.zstdLevel = 19,
+    this.zstdLevel = 15,
     this.deflateLevel = 9,
     this.hostOs,
     this.hostArch,
     this.profileId = 'flutter',
     this.fastCdcConfig = const FastCdcConfig(),
+    this.casDirPath,
   });
 
   /// Creates a file ingestion job from an in-memory [OffHeapBuffer].
@@ -196,12 +205,13 @@ class FileIngestJob {
     required String version,
     required OffHeapBuffer buffer,
     bool recordTrace = false,
-    int zstdLevel = 19,
+    int zstdLevel = 15,
     int deflateLevel = 9,
     String? hostOs,
     String? hostArch,
     String profileId = 'flutter',
     FastCdcConfig fastCdcConfig = const FastCdcConfig(),
+    String? casDirPath,
   }) {
     return FileIngestJob(
       fileIndex: fileIndex,
@@ -219,6 +229,7 @@ class FileIngestJob {
       hostArch: hostArch,
       profileId: profileId,
       fastCdcConfig: fastCdcConfig,
+      casDirPath: casDirPath,
     );
   }
 }
@@ -269,6 +280,7 @@ typedef _ArchiveMemberIngestTask = ({
   String? hostArch,
   String profileId,
   FastCdcConfig fastCdcConfig,
+  String? casDirPath,
 });
 
 typedef _ArchiveMemberIngestResultMsg = ({
@@ -290,6 +302,7 @@ typedef _BinarySectionIngestTask = ({
   Uint8List data,
   List<(int, int)>? boundaries,
   FastCdcConfig fastCdcConfig,
+  String? casDirPath,
 });
 
 typedef _BinarySectionIngestResultMsg = ({
@@ -360,9 +373,14 @@ class _IngestPoolState {
   final ProgressViewModel? progress;
   final void Function(FileIngestResult result, int completed, int total)?
   onProgress;
+  final Set<String> seenChunkHashes = <String>{};
+  final Set<int> retiredWorkers = <int>{};
 
   int activeUnrolledBytes = 0;
   int completedJobs = 0;
+  int totalChunks = 0;
+  int uniqueChunks = 0;
+  int dedupedBytes = 0;
   bool shuttingDown = false;
 
   _IngestPoolState({
@@ -372,11 +390,85 @@ class _IngestPoolState {
     this.onProgress,
   }) : resultsMap = List<FileIngestResult?>.filled(maxFileIndex + 1, null);
 
+  static ({int totalChunks, int uniqueChunks, int dedupedBytes})
+  accumulateArtifactChunkStats(
+    FileIngestResult res,
+    Set<String> seenHashes, {
+    required int currentTotalChunks,
+    required int currentUniqueChunks,
+    required int currentDedupedBytes,
+  }) {
+    var total = currentTotalChunks;
+    var unique = currentUniqueChunks;
+    var deduped = currentDedupedBytes;
+
+    void recordHashAndSize(String hashHex, int size) {
+      total++;
+      if (seenHashes.add(CasPool.sanitizeHash(hashHex))) {
+        unique++;
+      } else {
+        deduped += size;
+      }
+    }
+
+    for (final artifact in res.artifacts) {
+      final rChunks = artifact.refsChunks;
+      if (rChunks != null && rChunks.isNotEmpty) {
+        for (final c in rChunks) {
+          recordHashAndSize(c.hashHex, c.size);
+        }
+      } else if (artifact.refsHash != null &&
+          artifact.refsHash!.isNotEmpty &&
+          (artifact.compressedRefs != null || artifact.refsStagedInCas)) {
+        recordHashAndSize(
+          artifact.refsHash!,
+          artifact.refsSize ?? artifact.compressedRefs?.length ?? 0,
+        );
+      }
+
+      final pChunks = artifact.chunks;
+      if (pChunks != null && pChunks.isNotEmpty) {
+        for (final c in pChunks) {
+          recordHashAndSize(c.hashHex, c.size);
+        }
+      }
+
+      if (artifact.route == RoutingType.blob &&
+          artifact.blobHash != null &&
+          artifact.blobHash!.isNotEmpty &&
+          (artifact.compressedBlob != null || artifact.blobStagedInCas)) {
+        recordHashAndSize(
+          artifact.blobHash!,
+          artifact.compressedSize ?? artifact.compressedBlob?.length ?? 0,
+        );
+      }
+    }
+
+    return (totalChunks: total, uniqueChunks: unique, dedupedBytes: deduped);
+  }
+
   void recordCompletedFile(FileIngestResult res) {
     resultsMap[res.fileIndex] = res;
     completedJobs++;
+    final updated = accumulateArtifactChunkStats(
+      res,
+      seenChunkHashes,
+      currentTotalChunks: totalChunks,
+      currentUniqueChunks: uniqueChunks,
+      currentDedupedBytes: dedupedBytes,
+    );
+    totalChunks = updated.totalChunks;
+    uniqueChunks = updated.uniqueChunks;
+    dedupedBytes = updated.dedupedBytes;
     onProgress?.call(res, completedJobs, totalJobs);
-    progress?.incrementItems(1, res.originalFileSize, res.relativePath);
+    progress?.recordIngestProgress(
+      items: 1,
+      bytes: res.originalFileSize,
+      totalChunks: totalChunks,
+      uniqueChunks: uniqueChunks,
+      dedupedBytes: dedupedBytes,
+      detail: res.relativePath,
+    );
   }
 
   void completeIfDone() {
@@ -398,19 +490,19 @@ class _IngestPoolState {
       workerSendPorts[workerId].send(nextTask);
       progress?.setWorkerStatus(workerId, _describeIngestTask(nextTask));
     } else {
+      retiredWorkers.add(workerId);
       workerSendPorts[workerId].send(null);
       progress?.setWorkerStatus(workerId, 'Idle');
     }
   }
 
-  static String _describeIngestTask(Object task) {
-    if (task is FileIngestJob) return task.relativePath;
-    if (task is _ArchiveMemberIngestTask) return task.path;
-    if (task is _BinarySectionIngestTask) {
-      return '${task.path} [${task.sectionIndex}]';
-    }
-    return '';
-  }
+  static String _describeIngestTask(Object task) => switch (task) {
+    FileIngestJob(:final relativePath) => relativePath,
+    _ArchiveMemberIngestTask(:final path) => path,
+    _BinarySectionIngestTask(:final path, :final sectionIndex) =>
+      '$path [$sectionIndex]',
+    _ => '',
+  };
 }
 
 /// Multi-isolate ingestion worker pool operations on [WorkerPool].
@@ -430,21 +522,31 @@ extension IngestWorkerPool on WorkerPool {
           : offHeapLen;
       return (size: size, headerBytes: headerBytes);
     }
-    return _probeFileSizeAndHeader(job.filePath, job.fileSize ?? 0);
+    return _probeFileSizeAndHeader(
+      job.filePath,
+      job.relativePath,
+      job.fileSize ?? 0,
+    );
   }
 
   static ({int size, Uint8List? headerBytes}) _probeFileSizeAndHeader(
     String filePath,
+    String relativePath,
     int initialSize,
   ) {
     if (filePath.isEmpty) return (size: initialSize, headerBytes: null);
-    final file = File(filePath);
-    if (!file.existsSync()) return (size: initialSize, headerBytes: null);
+    final lowerRel = relativePath.toLowerCase();
+    if (initialSize > 0 &&
+        (lowerRel.endsWith('.jar') ||
+            lowerRel.endsWith('.zip') ||
+            isKnownTextOrSourcePath(relativePath))) {
+      return (size: initialSize, headerBytes: null);
+    }
     RandomAccessFile? raf;
     var size = initialSize;
     Uint8List? headerBytes;
     try {
-      raf = file.openSync(mode: FileMode.read);
+      raf = File(filePath).openSync(mode: FileMode.read);
       if (size == 0) size = raf.lengthSync();
       headerBytes = raf.readSync(64);
     } catch (_) {
@@ -544,21 +646,42 @@ extension IngestWorkerPool on WorkerPool {
 
   static List<ProcessedChunk> _sliceChunksFromBoundaries(
     Uint8List bytes,
-    List<(int, int)> boundaries,
-  ) {
+    List<(int, int)> boundaries, {
+    String? casDirPath,
+    Set<String>? knownStagedHashes,
+  }) {
     final chunks = <ProcessedChunk>[];
-    for (final b in boundaries) {
-      final chunkSlice = Uint8List.sublistView(bytes, b.$1, b.$2 + 1);
-      final isolated = Uint8List.fromList(chunkSlice);
-      final digest = xxh3_128(isolated);
-      chunks.add(
-        ProcessedChunk(
-          hashBlob: digest.toBytes(),
-          hashHex: digest.toString(),
-          data: isolated,
-          size: isolated.length,
-        ),
-      );
+    for (final (start, end) in boundaries) {
+      final chunkSlice = Uint8List.sublistView(bytes, start, end + 1);
+      final digest = xxh3_128(chunkSlice);
+      final hashHex = digest.toString();
+      if (casDirPath != null) {
+        CasPool.stageBytesToDir(
+          casDirPath,
+          hashHex,
+          chunkSlice,
+          knownStagedHashes: knownStagedHashes,
+        );
+        chunks.add(
+          ProcessedChunk(
+            hashBlob: digest.toBytes(),
+            hashHex: hashHex,
+            data: Uint8List(0),
+            size: chunkSlice.length,
+            stagedInCas: true,
+          ),
+        );
+      } else {
+        final isolated = Uint8List.fromList(chunkSlice);
+        chunks.add(
+          ProcessedChunk(
+            hashBlob: digest.toBytes(),
+            hashHex: hashHex,
+            data: isolated,
+            size: isolated.length,
+          ),
+        );
+      }
     }
     return chunks;
   }
@@ -625,7 +748,8 @@ extension IngestWorkerPool on WorkerPool {
   }
 
   static ({
-    Uint8List compressedRefs,
+    Uint8List? compressedRefs,
+    bool refsStagedInCas,
     int refsSize,
     String refsHashHex,
     String refsUrl,
@@ -638,7 +762,39 @@ extension IngestWorkerPool on WorkerPool {
     required String version,
     required int zstdLevel,
     FastCdcConfig fastCdcConfig = const FastCdcConfig(),
+    String? casDirPath,
+    Set<String>? knownStagedHashes,
   }) {
+    final refsRelPath = '$path.refs.zstd';
+    final refsUrl = '$cdnBaseUrl/refs/$version/${_encodeUrlPath(refsRelPath)}';
+    if (rawRefsBytes.length > kRefsCdcThresholdBytes) {
+      final refsChunks = _sliceChunksFromBoundaries(
+        rawRefsBytes,
+        FastCDC.computeBoundaries(
+          rawRefsBytes,
+          minSize: fastCdcConfig.minSize,
+          avgSize: fastCdcConfig.avgSize,
+          maxSize: fastCdcConfig.maxSize,
+          maskS: fastCdcConfig.maskS,
+          maskL: fastCdcConfig.maskL,
+          gearSeed: fastCdcConfig.gearSeed,
+          shift: fastCdcConfig.shift,
+          gearTable: fastCdcConfig.gearTable,
+        ),
+        casDirPath: casDirPath,
+        knownStagedHashes: knownStagedHashes,
+      );
+      final refsHashHex = xxh3_128(rawRefsBytes).toString();
+      return (
+        compressedRefs: null,
+        refsStagedInCas: false,
+        refsSize: rawRefsBytes.length,
+        refsHashHex: refsHashHex,
+        refsUrl: refsUrl,
+        refsChunks: refsChunks,
+      );
+    }
+
     final zLevel = rawRefsBytes.length > 50 * 1024 * 1024 ? 9 : zstdLevel;
     final compressedRefs = TriPathDispatcher.compressZstd(
       rawRefsBytes,
@@ -646,30 +802,29 @@ extension IngestWorkerPool on WorkerPool {
     );
     final refsSize = compressedRefs.length;
     final refsHashHex = xxh3_128(compressedRefs).toString();
-    final refsRelPath = '$path.refs.zstd';
-    final refsUrl = '$cdnBaseUrl/refs/$version/${_encodeUrlPath(refsRelPath)}';
-    final refsChunks = rawRefsBytes.length > kRefsCdcThresholdBytes
-        ? _sliceChunksFromBoundaries(
-            rawRefsBytes,
-            FastCDC.computeBoundaries(
-              rawRefsBytes,
-              minSize: fastCdcConfig.minSize,
-              avgSize: fastCdcConfig.avgSize,
-              maxSize: fastCdcConfig.maxSize,
-              maskS: fastCdcConfig.maskS,
-              maskL: fastCdcConfig.maskL,
-              gearSeed: fastCdcConfig.gearSeed,
-              shift: fastCdcConfig.shift,
-              gearTable: fastCdcConfig.gearTable,
-            ),
-          )
-        : null;
+    if (casDirPath != null) {
+      CasPool.stageBytesToDir(
+        casDirPath,
+        refsHashHex,
+        compressedRefs,
+        knownStagedHashes: knownStagedHashes,
+      );
+      return (
+        compressedRefs: null,
+        refsStagedInCas: true,
+        refsSize: refsSize,
+        refsHashHex: refsHashHex,
+        refsUrl: refsUrl,
+        refsChunks: null,
+      );
+    }
     return (
       compressedRefs: compressedRefs,
+      refsStagedInCas: false,
       refsSize: refsSize,
       refsHashHex: refsHashHex,
       refsUrl: refsUrl,
-      refsChunks: refsChunks,
+      refsChunks: null,
     );
   }
 
@@ -691,11 +846,38 @@ extension IngestWorkerPool on WorkerPool {
     onProgress,
   }) {
     final results = <FileIngestResult>[];
+    final knownStagedHashes = <String>{};
+    final seenChunkHashes = <String>{};
+    var totalChunks = 0;
+    var uniqueChunks = 0;
+    var dedupedBytes = 0;
+
     for (int i = 0; i < jobs.length; i++) {
-      final res = _processFileJob(jobs[i], tid: 1);
+      final res = _processFileJob(
+        jobs[i],
+        tid: 1,
+        knownStagedHashes: knownStagedHashes,
+      );
       results.add(res);
+      final updated = _IngestPoolState.accumulateArtifactChunkStats(
+        res,
+        seenChunkHashes,
+        currentTotalChunks: totalChunks,
+        currentUniqueChunks: uniqueChunks,
+        currentDedupedBytes: dedupedBytes,
+      );
+      totalChunks = updated.totalChunks;
+      uniqueChunks = updated.uniqueChunks;
+      dedupedBytes = updated.dedupedBytes;
       onProgress?.call(res, i + 1, jobs.length);
-      progress?.incrementItems(1, res.originalFileSize, res.relativePath);
+      progress?.recordIngestProgress(
+        items: 1,
+        bytes: res.originalFileSize,
+        totalChunks: totalChunks,
+        uniqueChunks: uniqueChunks,
+        dedupedBytes: dedupedBytes,
+        detail: res.relativePath,
+      );
     }
     return results;
   }
@@ -767,6 +949,7 @@ extension IngestWorkerPool on WorkerPool {
         hostArch: job.hostArch,
         profileId: job.profileId,
         fastCdcConfig: job.fastCdcConfig,
+        casDirPath: job.casDirPath,
       );
       state.workUnits.add((
         task: task,
@@ -800,10 +983,8 @@ extension IngestWorkerPool on WorkerPool {
           : allBoundaries.length;
       final sliceStart = allBoundaries[bIdx].$1;
       final sliceEnd = allBoundaries[bEnd - 1].$2 + 1;
-      final sliceData = Uint8List.sublistView(
-        skeletonBytes,
-        sliceStart,
-        sliceEnd,
+      final sliceData = Uint8List.fromList(
+        Uint8List.sublistView(skeletonBytes, sliceStart, sliceEnd),
       );
       final relBoundaries = <(int, int)>[
         for (int k = bIdx; k < bEnd; k++)
@@ -816,6 +997,7 @@ extension IngestWorkerPool on WorkerPool {
         data: sliceData,
         boundaries: relBoundaries,
         fastCdcConfig: job.fastCdcConfig,
+        casDirPath: job.casDirPath,
       ));
       secIdx++;
     }
@@ -826,7 +1008,13 @@ extension IngestWorkerPool on WorkerPool {
     final hasOffHeap = _hasOffHeapInput(job);
     final offHeap = _openJobOffHeap(job, checkExists: true);
     final fileBytes = offHeap.asTypedList();
-    if (!_isPartitionableBinaryBytes(fileBytes)) {
+    final classifier = ProjectProfile.byId(job.profileId).classifier;
+    final route = classifier.classifyRoutingType(
+      job.relativePath,
+      headerBytes: fileBytes,
+    );
+    if ((route != RoutingType.normalizedCdc && route != RoutingType.cdc) ||
+        !_isPartitionableBinaryBytes(fileBytes)) {
       if (!hasOffHeap) offHeap.free();
       _addWholeFileWorkUnit(state, job);
       return;
@@ -837,6 +1025,19 @@ extension IngestWorkerPool on WorkerPool {
         splitResult.success &&
         splitResult.skeletonBytes != null &&
         splitResult.refsBytes != null;
+    if (!isNormalized && route == RoutingType.normalizedCdc) {
+      final tag = _classifyJobTag(
+        profileId: job.profileId,
+        relativePath: job.relativePath,
+        hostOs: job.hostOs,
+        hostArch: job.hostArch,
+      );
+      if (tag.isDebugSymbol) {
+        if (!hasOffHeap) offHeap.free();
+        _addWholeFileWorkUnit(state, job);
+        return;
+      }
+    }
     final skeletonBytes = isNormalized ? splitResult.skeletonBytes! : fileBytes;
     final refsBytes = isNormalized ? splitResult.refsBytes! : Uint8List(0);
     final allBoundaries = _computeCdcBoundaries(
@@ -985,6 +1186,7 @@ extension IngestWorkerPool on WorkerPool {
       final skeletonBytes = info.skeletonBytes;
       final (
         :compressedRefs,
+        :refsStagedInCas,
         :refsSize,
         :refsHashHex,
         :refsUrl,
@@ -996,6 +1198,7 @@ extension IngestWorkerPool on WorkerPool {
         version: info.job.version,
         zstdLevel: info.job.zstdLevel,
         fastCdcConfig: info.job.fastCdcConfig,
+        casDirPath: info.job.casDirPath,
       );
       final engineName = inferBinaryEngineName(
         info.job.relativePath,
@@ -1024,6 +1227,7 @@ extension IngestWorkerPool on WorkerPool {
         refsHash: refsHashHex,
         refsUrl: refsUrl,
         compressedRefs: compressedRefs,
+        refsStagedInCas: refsStagedInCas,
         refsChunks: refsChunks,
         chunks: allChunks,
       );
@@ -1244,6 +1448,17 @@ extension IngestWorkerPool on WorkerPool {
         exitPorts: exitPorts,
         exitFutures: exitFutures,
         activeSubscriptions: activeSubscriptions,
+        onWorkerExited: (workerId) {
+          if (!state.shuttingDown &&
+              !state.completer.isCompleted &&
+              !state.retiredWorkers.contains(workerId)) {
+            state.failWithError(
+              StateError(
+                'Ingest worker isolate $workerId terminated unexpectedly',
+              ),
+            );
+          }
+        },
         progress: progress,
         workerKindLabel: 'ingest',
       );
@@ -1281,10 +1496,7 @@ extension IngestWorkerPool on WorkerPool {
       PosixFfi.trimNativeHeap(0);
     }
 
-    return [
-      for (final res in state.resultsMap)
-        if (res != null) res,
-    ];
+    return [for (final res in state.resultsMap) ?res];
   }
 
   static FileIngestResult _ingestArchiveEntriesSequentially({
@@ -1294,6 +1506,7 @@ extension IngestWorkerPool on WorkerPool {
     required int fileMode,
     required TraceRecorder? tracer,
     required int tid,
+    Set<String>? knownStagedHashes,
   }) {
     final canonicalZipSummary = tracer != null
         ? tracer.traceSync(
@@ -1349,6 +1562,8 @@ extension IngestWorkerPool on WorkerPool {
         hostArch: job.hostArch,
         profileId: job.profileId,
         fastCdcConfig: job.fastCdcConfig,
+        casDirPath: job.casDirPath,
+        knownStagedHashes: knownStagedHashes,
         tracer: tracer,
         tid: tid,
       );
@@ -1377,6 +1592,7 @@ extension IngestWorkerPool on WorkerPool {
     required int fileMode,
     required TraceRecorder? tracer,
     required int tid,
+    Set<String>? knownStagedHashes,
   }) {
     final entries = tracer != null
         ? tracer.traceSync(
@@ -1404,6 +1620,7 @@ extension IngestWorkerPool on WorkerPool {
         fileMode: fileMode,
         tracer: tracer,
         tid: tid,
+        knownStagedHashes: knownStagedHashes,
       );
     } finally {
       for (final e in sortedEntries) {
@@ -1412,7 +1629,11 @@ extension IngestWorkerPool on WorkerPool {
     }
   }
 
-  static FileIngestResult _processFileJob(FileIngestJob job, {int tid = 1}) {
+  static FileIngestResult _processFileJob(
+    FileIngestJob job, {
+    int tid = 1,
+    Set<String>? knownStagedHashes,
+  }) {
     final tracer = job.recordTrace
         ? TraceRecorder(defaultTid: tid, recordMetadata: false)
         : null;
@@ -1441,6 +1662,7 @@ extension IngestWorkerPool on WorkerPool {
           fileMode: fileMode,
           tracer: tracer,
           tid: tid,
+          knownStagedHashes: knownStagedHashes,
         );
         if (archiveResult != null) return archiveResult;
       }
@@ -1458,6 +1680,8 @@ extension IngestWorkerPool on WorkerPool {
         hostArch: job.hostArch,
         profileId: job.profileId,
         fastCdcConfig: job.fastCdcConfig,
+        casDirPath: job.casDirPath,
+        knownStagedHashes: knownStagedHashes,
         tracer: tracer,
         tid: tid,
       );
@@ -1579,6 +1803,8 @@ extension IngestWorkerPool on WorkerPool {
     required FastCdcConfig fastCdcConfig,
     required TraceRecorder? tracer,
     required int tid,
+    String? casDirPath,
+    Set<String>? knownStagedHashes,
   }) {
     if (!TriPathDispatcher.hasExecutableMagic(bytes)) return null;
 
@@ -1609,6 +1835,7 @@ extension IngestWorkerPool on WorkerPool {
       final skeletonBytes = split.skeletonBytes!;
       final (
         :compressedRefs,
+        :refsStagedInCas,
         :refsSize,
         :refsHashHex,
         :refsUrl,
@@ -1620,6 +1847,8 @@ extension IngestWorkerPool on WorkerPool {
         version: version,
         zstdLevel: zstdLevel,
         fastCdcConfig: fastCdcConfig,
+        casDirPath: casDirPath,
+        knownStagedHashes: knownStagedHashes,
       );
       refsOffHeap?.free();
       refsOffHeap = null;
@@ -1632,6 +1861,8 @@ extension IngestWorkerPool on WorkerPool {
       final chunks = _sliceChunksFromBoundaries(
         skeletonBytes,
         skeletonBoundaries,
+        casDirPath: casDirPath,
+        knownStagedHashes: knownStagedHashes,
       );
 
       return ProcessedArtifactPayload(
@@ -1655,6 +1886,7 @@ extension IngestWorkerPool on WorkerPool {
         refsHash: refsHashHex,
         refsUrl: refsUrl,
         compressedRefs: compressedRefs,
+        refsStagedInCas: refsStagedInCas,
         refsChunks: refsChunks,
         chunks: chunks,
       );
@@ -1673,6 +1905,8 @@ extension IngestWorkerPool on WorkerPool {
     required FastCdcConfig fastCdcConfig,
     required TraceRecorder? tracer,
     required int tid,
+    String? casDirPath,
+    Set<String>? knownStagedHashes,
   }) {
     final boundaries = tracer != null
         ? tracer.traceSync(
@@ -1683,7 +1917,12 @@ extension IngestWorkerPool on WorkerPool {
             tid: tid,
           )
         : _computeCdcBoundaries(path, bytes, fastCdcConfig);
-    final chunks = _sliceChunksFromBoundaries(bytes, boundaries);
+    final chunks = _sliceChunksFromBoundaries(
+      bytes,
+      boundaries,
+      casDirPath: casDirPath,
+      knownStagedHashes: knownStagedHashes,
+    );
 
     return ProcessedArtifactPayload(
       path: path,
@@ -1715,6 +1954,8 @@ extension IngestWorkerPool on WorkerPool {
     required int zstdLevel,
     required TraceRecorder? tracer,
     required int tid,
+    String? casDirPath,
+    Set<String>? knownStagedHashes,
   }) {
     final blobLevel = bytes.length > 50 * 1024 * 1024 ? 9 : zstdLevel;
     final compressedBlob = tracer != null
@@ -1731,6 +1972,22 @@ extension IngestWorkerPool on WorkerPool {
     final blobHashHex = xxh3_128(compressedBlob).toString();
     final blobRelPath = '$path.zstd';
     final blobUrl = '$cdnBaseUrl/blobs/$version/${_encodeUrlPath(blobRelPath)}';
+
+    final bool stagedInCas;
+    final Uint8List? payloadBlob;
+    if (casDirPath != null) {
+      CasPool.stageBytesToDir(
+        casDirPath,
+        blobHashHex,
+        compressedBlob,
+        knownStagedHashes: knownStagedHashes,
+      );
+      stagedInCas = true;
+      payloadBlob = null;
+    } else {
+      stagedInCas = false;
+      payloadBlob = compressedBlob;
+    }
 
     return ProcessedArtifactPayload(
       path: path,
@@ -1750,7 +2007,8 @@ extension IngestWorkerPool on WorkerPool {
       compressionAlgorithm: 'zstd-$blobLevel',
       blobHash: blobHashHex,
       blobUrl: blobUrl,
-      compressedBlob: compressedBlob,
+      compressedBlob: payloadBlob,
+      blobStagedInCas: stagedInCas,
     );
   }
 
@@ -1762,11 +2020,13 @@ extension IngestWorkerPool on WorkerPool {
     required String version,
     int? offHeapAddress,
     int? offHeapLength,
-    int zstdLevel = 19,
+    int zstdLevel = 15,
     String? hostOs,
     String? hostArch,
     String profileId = 'flutter',
     FastCdcConfig fastCdcConfig = const FastCdcConfig(),
+    String? casDirPath,
+    Set<String>? knownStagedHashes,
     TraceRecorder? tracer,
     int tid = 1,
   }) {
@@ -1795,6 +2055,8 @@ extension IngestWorkerPool on WorkerPool {
         offHeapLength: offHeapLength,
         zstdLevel: zstdLevel,
         fastCdcConfig: fastCdcConfig,
+        casDirPath: casDirPath,
+        knownStagedHashes: knownStagedHashes,
         tracer: tracer,
         tid: tid,
       );
@@ -1811,6 +2073,8 @@ extension IngestWorkerPool on WorkerPool {
         mode: mode,
         tag: tag,
         fastCdcConfig: fastCdcConfig,
+        casDirPath: casDirPath,
+        knownStagedHashes: knownStagedHashes,
         tracer: tracer,
         tid: tid,
       );
@@ -1826,6 +2090,8 @@ extension IngestWorkerPool on WorkerPool {
       cdnBaseUrl: cdnBaseUrl,
       version: version,
       zstdLevel: zstdLevel,
+      casDirPath: casDirPath,
+      knownStagedHashes: knownStagedHashes,
       tracer: tracer,
       tid: tid,
     );
@@ -1864,6 +2130,7 @@ extension IngestWorkerPool on WorkerPool {
   static _ArchiveMemberIngestResultMsg _processSingleArchiveMemberTask(
     _ArchiveMemberIngestTask message, {
     required int workerId,
+    Set<String>? knownStagedHashes,
   }) {
     final hasNativePtr =
         message.memberBytesAddress != null &&
@@ -1897,6 +2164,8 @@ extension IngestWorkerPool on WorkerPool {
       hostArch: message.hostArch,
       profileId: message.profileId,
       fastCdcConfig: message.fastCdcConfig,
+      casDirPath: message.casDirPath,
+      knownStagedHashes: knownStagedHashes,
       tid: workerId + 2,
     );
     return (
@@ -1915,6 +2184,7 @@ extension IngestWorkerPool on WorkerPool {
   static _BinarySectionIngestResultMsg _processBinarySectionTask(
     _BinarySectionIngestTask message, {
     required int workerId,
+    Set<String>? knownStagedHashes,
   }) {
     final skeletonSlice = message.data;
     final boundaries =
@@ -1924,7 +2194,12 @@ extension IngestWorkerPool on WorkerPool {
           skeletonSlice,
           message.fastCdcConfig,
         );
-    final chunks = _sliceChunksFromBoundaries(skeletonSlice, boundaries);
+    final chunks = _sliceChunksFromBoundaries(
+      skeletonSlice,
+      boundaries,
+      casDirPath: message.casDirPath,
+      knownStagedHashes: knownStagedHashes,
+    );
     return (
       workerId: workerId,
       fileIndex: message.fileIndex,
@@ -1940,10 +2215,15 @@ extension IngestWorkerPool on WorkerPool {
     SendPort sendPort,
     ReceivePort commandPort,
     int workerId,
+    Set<String> knownStagedHashes,
   ) {
     if (message is FileIngestJob) {
       try {
-        final result = _processFileJob(message, tid: workerId + 2);
+        final result = _processFileJob(
+          message,
+          tid: workerId + 2,
+          knownStagedHashes: knownStagedHashes,
+        );
         sendPort.send((
           workerId: workerId,
           result: result,
@@ -1961,7 +2241,11 @@ extension IngestWorkerPool on WorkerPool {
     } else if (message is _ArchiveMemberIngestTask) {
       try {
         sendPort.send(
-          _processSingleArchiveMemberTask(message, workerId: workerId),
+          _processSingleArchiveMemberTask(
+            message,
+            workerId: workerId,
+            knownStagedHashes: knownStagedHashes,
+          ),
         );
       } catch (e, st) {
         sendPort.send((
@@ -1978,7 +2262,13 @@ extension IngestWorkerPool on WorkerPool {
       }
     } else if (message is _BinarySectionIngestTask) {
       try {
-        sendPort.send(_processBinarySectionTask(message, workerId: workerId));
+        sendPort.send(
+          _processBinarySectionTask(
+            message,
+            workerId: workerId,
+            knownStagedHashes: knownStagedHashes,
+          ),
+        );
       } catch (e, st) {
         sendPort.send((
           workerId: workerId,
@@ -2000,10 +2290,17 @@ extension IngestWorkerPool on WorkerPool {
   static void _ingestWorkerEntryPoint(WorkerInitMsg init) {
     final (sendPort, workerId) = init;
     final commandPort = ReceivePort();
+    final knownStagedHashes = <String>{};
     sendPort.send((workerId, commandPort.sendPort));
 
     commandPort.listen((message) {
-      _handleWorkerTask(message, sendPort, commandPort, workerId);
+      _handleWorkerTask(
+        message,
+        sendPort,
+        commandPort,
+        workerId,
+        knownStagedHashes,
+      );
     });
   }
 }

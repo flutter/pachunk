@@ -329,6 +329,7 @@ const bool kDebugMode = false;
   static Uint8List createSyntheticPe32Plus({
     int variant = 8,
     int codeSize = 32768,
+    int callStride = 64,
   }) {
     final alignedCodeSize = (codeSize + 0xFFF) & ~0xFFF;
     const headerSize = 0x0200;
@@ -477,16 +478,19 @@ const bool kDebugMode = false;
 
     // Place valid x86-64 CALL rel32 (0xE8) and JMP rel32 (0xE9) instructions
     // throughout .text after offset 0x200 so Zucchini extracts rel32 references.
-    for (int off = 0x240; off + 16 < alignedCodeSize; off += 64) {
-      bytes[textFileOff + off] = (off & 64) == 0 ? 0xE8 : 0xE9;
-      final targetOff = (off + 128 + targetShift) % (alignedCodeSize - 16);
+    final effectiveStride = callStride < 8 ? 8 : callStride;
+    for (int off = 0x240; off + 16 < alignedCodeSize; off += effectiveStride) {
+      bytes[textFileOff + off] = (off & effectiveStride) == 0 ? 0xE8 : 0xE9;
+      final extraVariation = effectiveStride == 64 ? 0 : ((off * 17) & 0xFF);
+      final targetOff =
+          (off + 128 + targetShift + extraVariation) % (alignedCodeSize - 16);
       final disp32 = targetOff - (off + 5);
       bd.setInt32(textFileOff + off + 1, disp32, Endian.little);
       bytes[textFileOff + off + 5] = 0xC3; // RET
     }
 
     // Apply small deterministic variant diff in non-reference code bytes
-    if (variant != 8) {
+    if (variant != 8 && effectiveStride >= 64) {
       final patchBase = alignedCodeSize ~/ 2;
       for (int i = 0; i < 64 && patchBase + i < alignedCodeSize; i++) {
         if ((patchBase + i) % 64 >= 16) {
