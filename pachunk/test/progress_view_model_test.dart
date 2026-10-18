@@ -1063,6 +1063,60 @@ void main() {
         }
       }
     });
+
+    test('Byte-weighted effectivePercentage, chunk deduplication stats, and TTY/Log rendering work accurately', () {
+      const state = ProgressState(
+        phase: 'Ingesting Release Files',
+        detail: 'bin/cache/dart-sdk/bin/dart',
+        completed: 254,
+        total: 10114,
+        completedBytes: 750 * 1024 * 1024,
+        totalBytes: 1500 * 1024 * 1024,
+        elapsed: Duration(seconds: 10),
+        rateBytesPerSecond: 75 * 1024 * 1024,
+        currentRss: 512 * 1024 * 1024,
+        maxRss: 640 * 1024 * 1024,
+        totalChunks: 12500,
+        uniqueChunks: 8200,
+        dedupedBytes: 240 * 1024 * 1024,
+      );
+
+      // Byte-weighted progress reflects 50% (750MB / 1500MB) instead of 2.5% (254 / 10114)
+      expect(state.effectiveFraction, closeTo(0.5, 1e-6));
+      expect(state.effectivePercentage, closeTo(50.0, 1e-6));
+      expect(state.formattedChunks, contains('8.2k/12.5k'));
+      expect(state.formattedChunks, contains('-240.0 MB'));
+
+      final ttyOut = StringSinkAdapter();
+      final ttyErr = StringSinkAdapter();
+      final ttyView = TtyProgressView(
+        outSink: ttyOut,
+        errSink: ttyErr,
+        terminalWidthOverride: 140,
+        hideCursor: false,
+      );
+      ttyView.render(state);
+      final renderedTty = ttyOut.output;
+      expect(renderedTty, contains('50.0%'));
+      expect(renderedTty, contains('(254/10114)'));
+      expect(renderedTty, contains('8.2k/12.5k (-240.0 MB)'));
+      expect(renderedTty, contains('[mem: 512.0 MB]'));
+      ttyView.dispose();
+
+      final logOut = StringSinkAdapter();
+      final logErr = StringSinkAdapter();
+      final logView = LogProgressView(
+        outSink: logOut,
+        errSink: logErr,
+        throttleInterval: Duration.zero,
+      );
+      // First render emits 'Starting...' for the phase; second render emits the milestone
+      logView.render(state.copyWith(completed: 10, completedBytes: 1000));
+      logView.render(state);
+      expect(logOut.output, contains('50.0%'));
+      expect(logOut.output, contains('chunks: 8.2k/12.5k (-240.0 MB)'));
+      expect(logOut.output, contains('[mem: 512.0 MB]'));
+    });
   });
 }
 

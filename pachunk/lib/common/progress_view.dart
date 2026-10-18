@@ -3,7 +3,7 @@ import 'dart:io';
 import 'package:clock/clock.dart';
 
 /// Immutable model representing the current progress state.
-class ProgressState {
+final class ProgressState {
   final String phase;
   final String detail;
   final int completed;
@@ -19,6 +19,9 @@ class ProgressState {
   final Map<int, String> workerStatuses;
   final int currentRss;
   final int maxRss;
+  final int totalChunks;
+  final int uniqueChunks;
+  final int dedupedBytes;
 
   const ProgressState({
     this.phase = '',
@@ -36,6 +39,9 @@ class ProgressState {
     this.workerStatuses = const {},
     this.currentRss = 0,
     this.maxRss = 0,
+    this.totalChunks = 0,
+    this.uniqueChunks = 0,
+    this.dedupedBytes = 0,
   });
 
   /// Formatted current RSS memory string (e.g. "45.2 MB").
@@ -52,6 +58,13 @@ class ProgressState {
       return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
     }
     return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+  }
+
+  /// Formats an integer count compactly (e.g. "950", "12.4k", "1.25M").
+  static String formatCompactCount(int count) {
+    if (count < 1_000) return '$count';
+    if (count < 1_000_000) return '${(count / 1_000).toStringAsFixed(1)}k';
+    return '${(count / 1_000_000).toStringAsFixed(2)}M';
   }
 
   /// Fraction of completed items (0.0 to 1.0).
@@ -76,6 +89,28 @@ class ProgressState {
     if (completedBytes >= totalBytes) return 100.0;
     final raw = bytesFraction * 100.0;
     return raw > 99.9 ? 99.9 : raw;
+  }
+
+  /// Effective progress fraction (0.0 to 1.0), preferring byte-weighted progress
+  /// when [totalBytes] is positive so LPT-ordered phases reflect actual data
+  /// processed.
+  double get effectiveFraction {
+    if (total > 0 && completed >= total) return 1.0;
+    if (totalBytes > 0) {
+      return bytesFraction;
+    }
+    return progressFraction;
+  }
+
+  /// Effective progress percentage (0.0 to 100.0), preferring byte-weighted
+  /// progress when [totalBytes] is positive.
+  double get effectivePercentage {
+    if (total > 0 && completed >= total) return 100.0;
+    if (totalBytes > 0) {
+      final raw = bytesFraction * 100.0;
+      return raw > 99.9 ? 99.9 : raw;
+    }
+    return progressPercentage;
   }
 
   /// Formatted elapsed time string as [mm:ss.S] (or [hh:mm:ss.S] if hours > 0).
@@ -124,6 +159,28 @@ class ProgressState {
     return formatBytes(completedBytes);
   }
 
+  /// Compact bytes progress string (e.g. "5.40 GB/8.80 GB").
+  String get formattedCompactBytes {
+    if (totalBytes > 0) {
+      return '${formatMemoryBytes(completedBytes)}/${formatMemoryBytes(totalBytes)}';
+    }
+    if (completedBytes > 0) {
+      return formatMemoryBytes(completedBytes);
+    }
+    return '';
+  }
+
+  /// Formatted chunk and deduplication summary (e.g. "45.2k/68.1k (-312.4 MB)").
+  String get formattedChunks {
+    if (totalChunks <= 0) return '';
+    final counts =
+        '${formatCompactCount(uniqueChunks)}/${formatCompactCount(totalChunks)}';
+    if (dedupedBytes > 0) {
+      return '$counts (-${formatMemoryBytes(dedupedBytes)})';
+    }
+    return counts;
+  }
+
   ProgressState copyWith({
     String? phase,
     String? detail,
@@ -140,6 +197,9 @@ class ProgressState {
     Map<int, String>? workerStatuses,
     int? currentRss,
     int? maxRss,
+    int? totalChunks,
+    int? uniqueChunks,
+    int? dedupedBytes,
   }) {
     return ProgressState(
       phase: phase ?? this.phase,
@@ -157,6 +217,9 @@ class ProgressState {
       workerStatuses: workerStatuses ?? this.workerStatuses,
       currentRss: currentRss ?? this.currentRss,
       maxRss: maxRss ?? this.maxRss,
+      totalChunks: totalChunks ?? this.totalChunks,
+      uniqueChunks: uniqueChunks ?? this.uniqueChunks,
+      dedupedBytes: dedupedBytes ?? this.dedupedBytes,
     );
   }
 
@@ -165,7 +228,8 @@ class ProgressState {
     final rssStr = maxRss > 0
         ? ', rss: $formattedCurrentRss (peak: $formattedMaxRss)'
         : '';
-    return 'ProgressState(phase: $phase, progress: ${(progressPercentage).toStringAsFixed(1)}% ($completed/$total), bytes: $formattedBytes, rate: $formattedRate, elapsed: $formattedElapsed$rssStr, detail: $detail)';
+    final chunkStr = totalChunks > 0 ? ', chunks: $formattedChunks' : '';
+    return 'ProgressState(phase: $phase, progress: ${(effectivePercentage).toStringAsFixed(1)}% ($completed/$total), bytes: $formattedBytes, rate: $formattedRate, elapsed: $formattedElapsed$chunkStr$rssStr, detail: $detail)';
   }
 }
 
@@ -211,7 +275,7 @@ abstract class ProgressView {
 }
 
 /// Interactive terminal progress view utilizing ANSI codes for in-place updates.
-class TtyProgressView implements ProgressView {
+final class TtyProgressView implements ProgressView {
   final IOSink? outSink;
   final IOSink? errSink;
   final int? terminalWidthOverride;
@@ -220,7 +284,6 @@ class TtyProgressView implements ProgressView {
   bool _cursorHidden = false;
   bool _lastPhaseCompleted = false;
   bool _disposed = false;
-  dynamic _sigintSub;
 
   static const List<String> _spinnerFrames = [
     '⠋',
@@ -253,6 +316,9 @@ class TtyProgressView implements ProgressView {
           return stdout.terminalColumns;
         }
       } catch (_) {}
+      final envCols = int.tryParse(Platform.environment['COLUMNS'] ?? '');
+      if (envCols != null && envCols > 0) return envCols;
+      return 120;
     }
     return 80;
   }
@@ -261,24 +327,10 @@ class TtyProgressView implements ProgressView {
     if (hideCursor && !_cursorHidden) {
       _out.write('\x1B[?25l');
       _cursorHidden = true;
-      if (!Platform.isWindows && outSink == null) {
-        try {
-          _sigintSub = ProcessSignal.sigint.watch().listen((_) {
-            _restoreCursor();
-            exit(130);
-          });
-        } catch (_) {}
-      }
     }
   }
 
   void _restoreCursor() {
-    if (_sigintSub != null) {
-      try {
-        _sigintSub.cancel();
-      } catch (_) {}
-      _sigintSub = null;
-    }
     if (_cursorHidden) {
       _out.write('\x1B[?25h');
       _cursorHidden = false;
@@ -305,7 +357,7 @@ class TtyProgressView implements ProgressView {
     );
 
     final prefix = _formatPrefix(state.phase, maxCols, spinner);
-    final stats = _formatStatsBar(state, maxCols);
+    final stats = _formatStatsBar(state, maxCols, prefixLen: prefix.length);
     final fullLine = _truncateLineToFit(
       prefix,
       stats,
@@ -332,14 +384,20 @@ class TtyProgressView implements ProgressView {
   }
 
   String _formatCompletedStats(ProgressState state, String elapsedStr) {
-    if (state.total <= 0) return elapsedStr;
-    final pct = '${state.progressPercentage.toStringAsFixed(1)}%'.padLeft(6);
+    final memPart = (state.maxRss > 0 || state.currentRss > 0)
+        ? '[mem: ${state.maxRss > 0 ? state.formattedMaxRss : state.formattedCurrentRss}] '
+        : '';
+    if (state.total <= 0) return '$memPart$elapsedStr';
+    final pct = '${state.effectivePercentage.toStringAsFixed(1)}%'.padLeft(6);
     final counts = '(${state.completed}/${state.total})';
     final rateStr = state.rateBytesPerSecond > 0
         ? '[${state.formattedRate}] '
         : '';
+    final chunksStr = state.totalChunks > 0
+        ? '[chunks: ${state.formattedChunks}] '
+        : '';
     final bar = '█' * 16;
-    return '[$bar] $pct $counts $rateStr$elapsedStr';
+    return '[$bar] $pct $counts $rateStr$chunksStr$memPart$elapsedStr';
   }
 
   String _formatPrefix(String phase, int maxCols, String spinner) {
@@ -355,7 +413,7 @@ class TtyProgressView implements ProgressView {
   }
 
   String _buildProgressBar(ProgressState state, int barWidth) {
-    final rawFilled = (state.progressFraction * barWidth).round().clamp(
+    final rawFilled = (state.effectiveFraction * barWidth).round().clamp(
       0,
       barWidth,
     );
@@ -365,19 +423,61 @@ class TtyProgressView implements ProgressView {
     return '█' * filled + '░' * (barWidth - filled);
   }
 
-  String _formatStatsBar(ProgressState state, int maxCols) {
+  String _formatStatsBar(
+    ProgressState state,
+    int maxCols, {
+    int prefixLen = 0,
+  }) {
     final elapsedStr = '[${state.formattedElapsed}]';
-    if (state.isIndeterminate) return elapsedStr;
+    if (state.isIndeterminate) {
+      if (state.currentRss > 0 && maxCols >= 80) {
+        return '[mem: ${state.formattedCurrentRss}] $elapsedStr';
+      }
+      return elapsedStr;
+    }
 
-    final pct = '${state.progressPercentage.toStringAsFixed(1)}%'.padLeft(6);
+    final pct = '${state.effectivePercentage.toStringAsFixed(1)}%'.padLeft(6);
     final counts = '(${state.completed}/${state.total})';
     final rateStr = state.rateBytesPerSecond > 0
         ? '[${state.formattedRate}] '
         : '';
 
     if (maxCols >= 100) {
-      final bar = _buildProgressBar(state, 16);
-      return '[$bar] $pct $counts $rateStr$elapsedStr';
+      final availCols = maxCols - prefixLen - 1;
+      final bar16 = _buildProgressBar(state, 16);
+      final bytesAndRateStr = (maxCols >= 115 && state.completedBytes > 0)
+          ? (state.rateBytesPerSecond > 0
+                ? '[${state.formattedCompactBytes} • ${state.formattedRate}] '
+                : '[${state.formattedCompactBytes}] ')
+          : rateStr;
+      final chunksFullStr = state.totalChunks > 0
+          ? '[chunks: ${state.formattedChunks}] '
+          : '';
+      final memStr = state.currentRss > 0
+          ? '[mem: ${state.formattedCurrentRss}] '
+          : '';
+      final fullCandidate =
+          '[$bar16] $pct $counts $bytesAndRateStr$chunksFullStr$memStr$elapsedStr';
+      if (fullCandidate.length < availCols) {
+        return fullCandidate;
+      }
+
+      final bar10 = _buildProgressBar(state, 10);
+      final chunksCompactStr = state.totalChunks > 0
+          ? '[${state.formattedChunks}] '
+          : '';
+      final mediumCandidate =
+          '[$bar10] $pct $counts $bytesAndRateStr$chunksCompactStr$memStr$elapsedStr';
+      if (mediumCandidate.length < availCols) {
+        return mediumCandidate;
+      }
+
+      final compactCandidate =
+          '[$bar10] $pct $counts $rateStr$chunksCompactStr$memStr$elapsedStr';
+      if (compactCandidate.length < availCols) {
+        return compactCandidate;
+      }
+      return '[$bar10] $pct $counts $rateStr$memStr$elapsedStr';
     }
     if (maxCols >= 70) {
       final bar = _buildProgressBar(state, 10);
@@ -442,7 +542,7 @@ class TtyProgressView implements ProgressView {
 }
 
 /// Non-interactive progress view with timestamped [mm:ss.S] logs for CI / piped streams.
-class LogProgressView implements ProgressView {
+final class LogProgressView implements ProgressView {
   final IOSink? outSink;
   final IOSink? errSink;
   final Duration throttleInterval;
@@ -509,8 +609,14 @@ class LogProgressView implements ProgressView {
         '$ts ❌ [${state.phase}] Failed: ${state.errorMessage ?? "Unknown error"}',
       );
     } else if (state.phase.isNotEmpty) {
+      final chunksStr = state.totalChunks > 0
+          ? ', chunks: ${state.formattedChunks}'
+          : '';
+      final memStr = (state.maxRss > 0 || state.currentRss > 0)
+          ? ', mem: ${state.maxRss > 0 ? state.formattedMaxRss : state.formattedCurrentRss}'
+          : '';
       _out.writeln(
-        '$ts ✅ [${state.phase}] Complete (${state.completed}/${state.total} items, ${state.formattedBytes}) [${state.formattedElapsed}]',
+        '$ts ✅ [${state.phase}] Complete (${state.completed}/${state.total} items, ${state.formattedBytes}$chunksStr$memStr) [${state.formattedElapsed}]',
       );
     }
   }
@@ -525,16 +631,25 @@ class LogProgressView implements ProgressView {
       return;
     }
 
-    final currentBucket = state.progressPercentage ~/ 10;
+    final currentBucket = state.effectivePercentage ~/ 10;
     if (!_shouldEmitMilestone(state, now, currentBucket)) return;
 
     _lastRenderTime = now;
     _lastReportedPercentageBucket = currentBucket;
+    final bytesStr = state.completedBytes > 0
+        ? ' [${state.formattedCompactBytes}]'
+        : '';
     final rateStr = state.rateBytesPerSecond > 0
         ? ' - ${state.formattedRate}'
         : '';
+    final chunksStr = state.totalChunks > 0
+        ? ' [chunks: ${state.formattedChunks}]'
+        : '';
+    final memStr = state.currentRss > 0
+        ? ' [mem: ${state.formattedCurrentRss}]'
+        : '';
     _out.writeln(
-      '$ts 📦 [${state.phase}] ${state.completed}/${state.total} (${state.progressPercentage.toStringAsFixed(1)}%)$rateStr [${state.formattedElapsed}]',
+      '$ts 📦 [${state.phase}] ${state.completed}/${state.total} (${state.effectivePercentage.toStringAsFixed(1)}%)$bytesStr$rateStr$chunksStr$memStr [${state.formattedElapsed}]',
     );
   }
 
@@ -587,7 +702,7 @@ class LogProgressView implements ProgressView {
 }
 
 /// No-op progress view for testing or silent mode.
-class NoopProgressView implements ProgressView {
+final class NoopProgressView implements ProgressView {
   const NoopProgressView();
 
   @override

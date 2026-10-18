@@ -20,6 +20,9 @@ class ProgressViewModel {
   int _total = 0;
   int _completedBytes = 0;
   int _totalBytes = 0;
+  int _totalChunks = 0;
+  int _uniqueChunks = 0;
+  int _dedupedBytes = 0;
   Duration _elapsed = Duration.zero;
   double _rateBytesPerSecond = 0.0;
   bool _isIndeterminate = false;
@@ -138,8 +141,8 @@ class ProgressViewModel {
         _elapsed = _phaseStopwatch.elapsed;
       }
       _rateBytesPerSecond =
-          (_elapsed.inMicroseconds > 10000 && _completedBytes > 0)
-          ? _completedBytes / (_elapsed.inMicroseconds / 1000000.0)
+          (_elapsed.inMicroseconds > 10_000 && _completedBytes > 0)
+          ? _completedBytes / (_elapsed.inMicroseconds / 1_000_000.0)
           : 0.0;
       _state = ProgressState(
         phase: _phase,
@@ -157,6 +160,9 @@ class ProgressViewModel {
         workerStatuses: _unmodifiableWorkerStatuses,
         currentRss: _lastCurRss,
         maxRss: _lastMaxRss,
+        totalChunks: _totalChunks,
+        uniqueChunks: _uniqueChunks,
+        dedupedBytes: _dedupedBytes,
       );
       _stateDirty = false;
     }
@@ -195,6 +201,9 @@ class ProgressViewModel {
     _total = totalItems ?? 0;
     _completedBytes = 0;
     _totalBytes = totalBytes ?? 0;
+    _totalChunks = 0;
+    _uniqueChunks = 0;
+    _dedupedBytes = 0;
     _elapsed = Duration.zero;
     _lastRenderElapsed = Duration.zero;
     _rateBytesPerSecond = 0.0;
@@ -215,6 +224,9 @@ class ProgressViewModel {
     int? totalItems,
     int? completedBytes,
     int? totalBytes,
+    int? totalChunks,
+    int? uniqueChunks,
+    int? dedupedBytes,
     String? detail,
     Map<int, String>? workerStatuses,
   }) {
@@ -226,6 +238,9 @@ class ProgressViewModel {
     }
     if (completedBytes != null) _completedBytes = completedBytes;
     if (totalBytes != null) _totalBytes = totalBytes;
+    if (totalChunks != null) _totalChunks = totalChunks;
+    if (uniqueChunks != null) _uniqueChunks = uniqueChunks;
+    if (dedupedBytes != null) _dedupedBytes = dedupedBytes;
     if (detail != null) _detail = detail;
 
     if (workerStatuses != null && workerStatuses.isNotEmpty) {
@@ -247,6 +262,24 @@ class ProgressViewModel {
     if (bytes != null) {
       _completedBytes += bytes;
     }
+    _recordHotLoopUpdate(detail);
+  }
+
+  /// Increments completed items/bytes and updates live chunk deduplication counters.
+  void recordIngestProgress({
+    int items = 1,
+    int bytes = 0,
+    int? totalChunks,
+    int? uniqueChunks,
+    int? dedupedBytes,
+    String? detail,
+  }) {
+    if (_disposed) return;
+    _completed += items;
+    _completedBytes += bytes;
+    if (totalChunks != null) _totalChunks = totalChunks;
+    if (uniqueChunks != null) _uniqueChunks = uniqueChunks;
+    if (dedupedBytes != null) _dedupedBytes = dedupedBytes;
     _recordHotLoopUpdate(detail);
   }
 
