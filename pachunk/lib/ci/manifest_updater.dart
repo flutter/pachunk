@@ -268,6 +268,7 @@ class ManifestUpdater {
     String? engineContentSha,
     ProjectProfile? profile,
     PathFilter? filter,
+    ProgressViewModel? progress,
     void Function(String step, dynamic details)? onStatus,
   }) async {
     final effectiveCompression = compression;
@@ -275,7 +276,7 @@ class ManifestUpdater {
     final effectiveFilter = filter ?? pathFilter;
     final sw = clock.stopwatch()..start();
     final trace = tracer ?? TraceRecorder.instance;
-    final vm = progress ?? progress;
+    final vm = progress ?? this.progress;
 
     trace.begin(
       'manifest_update',
@@ -484,9 +485,14 @@ class ManifestUpdater {
     }
     for (final file in addFiles) {
       if (!file.existsSync()) continue;
-      final relPath = p.posix
-          .normalize(file.path.replaceAll('\\', '/'))
-          .replaceFirst(RegExp(r'^/+'), '');
+      final normalized = p.posix.normalize(file.path.replaceAll('\\', '/'));
+      final relPath =
+          (p.posix.isAbsolute(normalized) ||
+              normalized == '..' ||
+              normalized.startsWith('../'))
+          ? p.posix.basename(normalized)
+          : normalized.replaceFirst(RegExp(r'^/+'), '');
+      if (relPath.isEmpty || relPath == '.') continue;
       if (effectiveFilter == null || effectiveFilter.isAllowed(relPath)) {
         allAdditions.add((entity: file, relativePath: relPath));
       }
@@ -509,6 +515,7 @@ class ManifestUpdater {
       recordTrace: tracer != null,
       zstdLevel: effectiveCompression.zstdLevel,
       profileId: effectiveProfile.sourcePath ?? effectiveProfile.id,
+      casDirPath: casPool?.storageDir.path,
     );
 
     if (prepared.jobs.isNotEmpty) {
@@ -520,7 +527,11 @@ class ManifestUpdater {
             '${prepared.jobs.length} files across ${pool.concurrency} worker isolates',
       );
       if (prepared.directResults.isNotEmpty) {
-        vm?.incrementItems(prepared.directResults.length);
+        var directBytes = 0;
+        for (final r in prepared.directResults.values) {
+          directBytes += r.originalFileSize;
+        }
+        vm?.incrementItems(prepared.directResults.length, directBytes);
       }
     }
 
@@ -552,6 +563,7 @@ class ManifestUpdater {
     final newManifestArtifacts = <ManifestArtifact>[];
     final newChunksToCompress = <ChunkCompressJob>[];
     final seenNewChunkHashes = <String>{};
+    final seenReusedChunkHashes = <String>{};
     final preCompressedChunks =
         <({Uint8List hashBlob, Uint8List compressedData})>[];
     var counts = (newCount: 0, reusedCount: 0);
@@ -564,6 +576,7 @@ class ManifestUpdater {
           zdict: zdict,
           zstdLevel: zstdLevel,
           seenNewChunkHashes: seenNewChunkHashes,
+          seenReusedChunkHashes: seenReusedChunkHashes,
           newChunksToCompress: newChunksToCompress,
           preCompressedChunks: preCompressedChunks,
           counts: counts,
@@ -598,6 +611,7 @@ class ManifestUpdater {
     required Uint8List zdict,
     required int zstdLevel,
     required Set<String> seenNewChunkHashes,
+    required Set<String> seenReusedChunkHashes,
     required List<ChunkCompressJob> newChunksToCompress,
     required List<({Uint8List hashBlob, Uint8List compressedData})>
     preCompressedChunks,
@@ -615,18 +629,19 @@ class ManifestUpdater {
         zdict: zdict,
         zstdLevel: zstdLevel,
         seenNewChunkHashes: seenNewChunkHashes,
+        seenReusedChunkHashes: seenReusedChunkHashes,
         newChunksToCompress: newChunksToCompress,
         counts: updatedCounts,
       );
-      if (payload.compressedRefs != null && payload.refsHash != null) {
-        casPool?.putByHash(payload.refsHash!, payload.compressedRefs!);
-      }
-    } else if (payload.compressedRefs != null && payload.refsHash != null) {
+    } else if ((payload.compressedRefs != null || payload.refsStagedInCas) &&
+        payload.refsHash != null) {
       updatedCounts = _stageUpdatePrecompressed(
-        compressedData: payload.compressedRefs!,
+        compressedData: payload.compressedRefs,
+        stagedInCas: payload.refsStagedInCas,
         hashHex: payload.refsHash!,
         oldHeader: oldHeader,
         seenNewChunkHashes: seenNewChunkHashes,
+        seenReusedChunkHashes: seenReusedChunkHashes,
         preCompressedChunks: preCompressedChunks,
         counts: updatedCounts,
       );
@@ -640,17 +655,21 @@ class ManifestUpdater {
         zdict: zdict,
         zstdLevel: zstdLevel,
         seenNewChunkHashes: seenNewChunkHashes,
+        seenReusedChunkHashes: seenReusedChunkHashes,
         newChunksToCompress: newChunksToCompress,
         counts: updatedCounts,
       );
     }
 
-    if (payload.compressedBlob != null && payload.blobHash != null) {
+    if ((payload.compressedBlob != null || payload.blobStagedInCas) &&
+        payload.blobHash != null) {
       updatedCounts = _stageUpdatePrecompressed(
-        compressedData: payload.compressedBlob!,
+        compressedData: payload.compressedBlob,
+        stagedInCas: payload.blobStagedInCas,
         hashHex: payload.blobHash!,
         oldHeader: oldHeader,
         seenNewChunkHashes: seenNewChunkHashes,
+        seenReusedChunkHashes: seenReusedChunkHashes,
         preCompressedChunks: preCompressedChunks,
         counts: updatedCounts,
       );
@@ -665,22 +684,32 @@ class ManifestUpdater {
     required Uint8List zdict,
     required int zstdLevel,
     required Set<String> seenNewChunkHashes,
+    required Set<String> seenReusedChunkHashes,
     required List<ChunkCompressJob> newChunksToCompress,
     required ({int newCount, int reusedCount}) counts,
   }) {
     var newCount = counts.newCount;
     var reusedCount = counts.reusedCount;
     for (final chunk in chunks) {
-      casPool?.putByHash(chunk.hashHex, chunk.data);
-      final clean = cleanHashPrefix(chunk.hashHex);
+      if (!chunk.stagedInCas) {
+        casPool?.putByHash(chunk.hashHex, chunk.data, cacheInMemory: false);
+      }
+      final clean = CasPool.sanitizeHash(chunk.hashHex);
       if (oldHeader.containsHash(clean)) {
-        reusedCount++;
-      } else if (seenNewChunkHashes.add(clean.toLowerCase())) {
+        if (seenReusedChunkHashes.add(clean)) {
+          reusedCount++;
+        }
+      } else if (seenNewChunkHashes.add(clean)) {
         newCount++;
+        final casFilePath = (chunk.stagedInCas && casPool != null)
+            ? casPool!.getEntryFile(chunk.hashHex).path
+            : null;
         newChunksToCompress.add(
           ChunkCompressJob(
             hashBlob: chunk.hashBlob,
             rawData: chunk.data,
+            casFilePath: casFilePath,
+            rawSize: chunk.size,
             dict: (!isRefsChunk && zdict.isNotEmpty) ? zdict : null,
             level: zstdLevel,
           ),
@@ -691,23 +720,41 @@ class ManifestUpdater {
   }
 
   ({int newCount, int reusedCount}) _stageUpdatePrecompressed({
-    required Uint8List compressedData,
+    required Uint8List? compressedData,
+    required bool stagedInCas,
     required String hashHex,
     required PackfileHeader oldHeader,
     required Set<String> seenNewChunkHashes,
+    required Set<String> seenReusedChunkHashes,
     required List<({Uint8List hashBlob, Uint8List compressedData})>
     preCompressedChunks,
     required ({int newCount, int reusedCount}) counts,
   }) {
-    casPool?.putByHash(hashHex, compressedData);
-    final clean = cleanHashPrefix(hashHex);
-    if (oldHeader.containsHash(clean)) {
-      return (newCount: counts.newCount, reusedCount: counts.reusedCount + 1);
+    if (compressedData != null && !stagedInCas) {
+      casPool?.putByHash(hashHex, compressedData, cacheInMemory: false);
     }
-    if (seenNewChunkHashes.add(clean.toLowerCase())) {
+    final clean = CasPool.sanitizeHash(hashHex);
+    if (oldHeader.containsHash(clean)) {
+      final added = seenReusedChunkHashes.add(clean) ? 1 : 0;
+      return (
+        newCount: counts.newCount,
+        reusedCount: counts.reusedCount + added,
+      );
+    }
+    if (seenNewChunkHashes.add(clean)) {
+      final resolvedBytes =
+          compressedData ?? casPool?.getByHash(clean, cacheInMemory: false);
+      if (resolvedBytes == null) {
+        throw StateError(
+          'Missing pre-compressed data in CAS storage for $hashHex',
+        );
+      }
+      final hashBlob = clean.length == 32
+          ? XXH128Digest.fromHex(clean).toBytes()
+          : xxh3_128(resolvedBytes).toBytes();
       preCompressedChunks.add((
-        hashBlob: xxh3_128(compressedData).toBytes(),
-        compressedData: compressedData,
+        hashBlob: hashBlob,
+        compressedData: resolvedBytes,
       ));
       return (newCount: counts.newCount + 1, reusedCount: counts.reusedCount);
     }
@@ -723,7 +770,7 @@ class ManifestUpdater {
     if (newChunksToCompress.isEmpty) return <String, Uint8List>{};
     var totalNewRawBytes = 0;
     for (final job in newChunksToCompress) {
-      totalNewRawBytes += job.rawData.length;
+      totalNewRawBytes += job.payloadLength;
     }
     vm?.startPhase(
       'Compressing Net-New Chunks',
@@ -832,7 +879,7 @@ class ManifestUpdater {
     final currentDefaults = BuildInfoBlock.createDefault(
       zstdChunkLevel: effectiveCompression.zstdLevel,
       zipCompressionLevel: effectiveCompression.libdeflateLevel,
-      zstdDictSize: zdict.isNotEmpty ? zdict.length : 112640,
+      zstdDictSize: zdict.isNotEmpty ? zdict.length : 112_640,
     );
     final preservedZstdVersion = zdict.isNotEmpty
         ? (oldHeader.infoBlock[BuildInfoBlock.kZstdVersion] ??
@@ -1014,15 +1061,17 @@ class ManifestUpdater {
   }) {
     for (final job in newChunksToCompress) {
       final hex = bytesToHex(job.hashBlob);
-      final compData =
-          newCompressedMap[hex] ??
-          (job.dict != null && job.dict!.isNotEmpty
-              ? TriPathDispatcher.compressZstd(
-                  job.rawData,
-                  dict: job.dict,
-                  level: job.level,
-                )
-              : TriPathDispatcher.compressZstd(job.rawData, level: job.level));
+      var compData = newCompressedMap[hex];
+      if (compData == null) {
+        final rawBytes = WorkerPool.resolveCompressRawBytes(job);
+        compData = job.dict != null && job.dict!.isNotEmpty
+            ? TriPathDispatcher.compressZstd(
+                rawBytes,
+                dict: job.dict,
+                level: job.level,
+              )
+            : TriPathDispatcher.compressZstd(rawBytes, level: job.level);
+      }
       packWriter.addChunk(job.hashBlob, null, compressedData: compData);
     }
 
@@ -1203,7 +1252,7 @@ class ManifestUpdater {
     required List<DirectoryAddition> addDirectories,
     required String targetVersion,
   }) {
-    final allAliases = <String>{if (aliases != null) ...aliases};
+    final allAliases = <String>{...?aliases};
     if (!createEngineAlias) return allAliases;
 
     var resolvedSha = engineContentSha;

@@ -25,11 +25,11 @@ export '../common/project_profile.dart' show IngestStrategy;
 
 /// Compression profile modes for manifest build:
 /// - [fast]: Zstd Level 9, Libdeflate Level 6 (fast creation for local dev / presubmit).
-/// - [balanced]: Zstd Level 19, Libdeflate Level 9 (balanced default for release builds).
+/// - [balanced]: Zstd Level 15 (`btopt`), Libdeflate Level 9 (balanced default for release builds).
 /// - [ultra]: Zstd Level 22, Libdeflate Level 12 (maximum space savings for public SDK releases).
 enum CompressionLevel {
   fast(zstdLevel: 9, libdeflateLevel: 6, name: 'fast'),
-  balanced(zstdLevel: 19, libdeflateLevel: 9, name: 'balanced'),
+  balanced(zstdLevel: 15, libdeflateLevel: 9, name: 'balanced'),
   ultra(zstdLevel: 22, libdeflateLevel: 12, name: 'ultra');
 
   final int zstdLevel;
@@ -110,7 +110,7 @@ class CiManifestBuildResult {
 /// Emits FlatBuffer manifest (`manifest_<version>.fb.zst`) and packfile (`<version>.pack`).
 class CiManifestBuilder {
   /// Maximum number of chunk samples loaded into memory for Zstandard dictionary training.
-  static const int kMaxDictSampleCount = 4000;
+  static const int kMaxDictSampleCount = 4_000;
 
   /// Maximum total raw bytes (16 MiB) loaded into memory for Zstandard dictionary training.
   static const int kMaxDictSampleBytes = 16 * 1024 * 1024;
@@ -672,8 +672,7 @@ class CiManifestBuilder {
         trace: trace,
         vm: vm,
         onStatus: onStatus,
-        ensureSyntheticDir: () => syntheticDir ??= Directory.systemTemp
-            .createTempSync('ingest_synth_'),
+        ensureSyntheticDir: () => syntheticDir ??= _createSyntheticTempDir(),
       );
 
       final ingestResults = await _ingestReleaseItems(
@@ -744,6 +743,17 @@ class CiManifestBuilder {
       );
     } finally {
       _cleanupTempDirectory(syntheticDir);
+    }
+  }
+
+  Directory _createSyntheticTempDir() {
+    try {
+      if (!casPool.storageDir.existsSync()) {
+        casPool.storageDir.createSync(recursive: true);
+      }
+      return casPool.storageDir.createTempSync('ingest_synth_');
+    } catch (_) {
+      return Directory.systemTemp.createTempSync('ingest_synth_');
     }
   }
 
@@ -829,6 +839,7 @@ class CiManifestBuilder {
       recordTrace: tracer != null,
       zstdLevel: effectiveCompression.zstdLevel,
       profileId: effectiveProfile.sourcePath ?? effectiveProfile.id,
+      casDirPath: casPool.storageDir.path,
     );
 
     onStatus?.call('scan_complete', {
@@ -845,7 +856,11 @@ class CiManifestBuilder {
           '${prepared.jobs.length} files across ${pool.concurrency} worker isolates',
     );
     if (prepared.directResults.isNotEmpty) {
-      vm?.incrementItems(prepared.directResults.length);
+      var directBytes = 0;
+      for (final r in prepared.directResults.values) {
+        directBytes += r.originalFileSize;
+      }
+      vm?.incrementItems(prepared.directResults.length, directBytes);
     }
 
     for (var i = 0; i < pool.concurrency; i++) {
@@ -910,7 +925,8 @@ class CiManifestBuilder {
     final manifestArtifacts = <ManifestArtifact>[];
     final allChunksQueue = <PackChunkQueueEntry>[];
 
-    for (final res in ingestResults) {
+    for (var i = 0; i < ingestResults.length; i++) {
+      final res = ingestResults[i];
       totalUncompressed += res.originalFileSize;
       normalizedCdcCount += res.normalizedCdcCount;
       directCdcCount += res.directCdcCount;
@@ -937,10 +953,11 @@ class CiManifestBuilder {
       }
 
       if (vm != null) {
+        final isLast = i == ingestResults.length - 1;
         vm.incrementItems(
           1,
           res.originalFileSize,
-          vm.isRenderDue
+          (vm.isRenderDue || isLast)
               ? 'Staging CAS (${uniqueChunkHashes.length} unique chunks) • ${res.relativePath}'
               : null,
         );
@@ -948,6 +965,8 @@ class CiManifestBuilder {
     }
 
     vm?.update(
+      totalChunks: totalChunks,
+      uniqueChunks: uniqueChunkHashes.length,
       detail:
           '${manifestArtifacts.length} artifacts, ${uniqueChunkHashes.length} unique chunks staged',
     );
@@ -1005,7 +1024,7 @@ class CiManifestBuilder {
     final dictHex = dictDigest.toHex();
     if (zdict.isNotEmpty) {
       casPool.putByHash(dictHex, zdict);
-      uniqueChunkHashes.add(dictHex);
+      uniqueChunkHashes.add(CasPool.sanitizeHash(dictHex));
     }
     return (zdict: zdict, dictBlob: dictBlob, dictHex: dictHex);
   }
@@ -1130,18 +1149,16 @@ class CiManifestBuilder {
     required ProgressViewModel? vm,
   }) {
     final compressJobs = <ChunkCompressJob>[];
+    final casDirPath = casPool.storageDir.path;
     for (var i = 0; i < uncompressedEntries.length; i++) {
       final entry = uncompressedEntries[i];
-      final rawData = casPool.getByHash(entry.hashHex, cacheInMemory: false);
-      if (rawData == null) {
-        throw StateError(
-          'Missing raw data in CAS storage for chunk ${entry.hashHex}',
-        );
-      }
+      final cleanHex = CasPool.sanitizeHash(entry.hashHex);
       compressJobs.add(
         ChunkCompressJob(
           hashBlob: entry.hashBlob,
-          rawData: rawData,
+          rawData: Uint8List(0),
+          casFilePath: p.join(casDirPath, cleanHex),
+          rawSize: entry.size,
           dict: (!entry.isRefsChunk && zdict.isNotEmpty) ? zdict : null,
           level: zstdLevel,
         ),
@@ -1149,7 +1166,7 @@ class CiManifestBuilder {
       if ((i & 2047) == 0 && i > 0 && vm != null && vm.isRenderDue) {
         vm.update(
           detail:
-              'Loading chunks from CAS (${i + 1}/${uncompressedEntries.length})...',
+              'Queueing chunks from CAS (${i + 1}/${uncompressedEntries.length})...',
         );
       }
     }
@@ -1190,6 +1207,9 @@ class CiManifestBuilder {
       throw StateError(
         'Unable to resolve compressed or raw payload for chunk ${chunk.hashHex}',
       );
+    }
+    if (chunk.isPrecompressed) {
+      return rawData;
     }
     return (!chunk.isRefsChunk && zdict.isNotEmpty)
         ? TriPathDispatcher.compressZstd(rawData, dict: zdict, level: zstdLevel)
@@ -1235,7 +1255,7 @@ class CiManifestBuilder {
     final buildInfoBlock = BuildInfoBlock.createDefault(
       zstdChunkLevel: effectiveCompression.zstdLevel,
       zipCompressionLevel: effectiveCompression.libdeflateLevel,
-      zstdDictSize: zdict.isNotEmpty ? zdict.length : 112640,
+      zstdDictSize: zdict.isNotEmpty ? zdict.length : 112_640,
     );
     packWriter.setInfoBlock(buildInfoBlock);
 
@@ -1292,7 +1312,7 @@ class CiManifestBuilder {
     );
 
     final allAliases = <String>{
-      if (aliases != null) ...aliases,
+      ...?aliases,
       ...hooks.resolveVersionAliases(
         sourceDir: sourceDir,
         version: version,

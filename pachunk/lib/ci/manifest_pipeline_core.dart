@@ -155,6 +155,7 @@ abstract final class ManifestPipelineCore {
     required int zstdLevel,
     required String profileId,
     FastCdcConfig fastCdcConfig = const FastCdcConfig(),
+    String? casDirPath,
   }) {
     final jobs = <FileIngestJob>[];
     final directResults = <int, FileIngestResult>{};
@@ -183,6 +184,7 @@ abstract final class ManifestPipelineCore {
           target: target,
           tag: tag,
         );
+        totalScanBytes += payload.finalSize;
         directResults[i] = FileIngestResult(
           fileIndex: i,
           relativePath: relPath,
@@ -222,6 +224,7 @@ abstract final class ManifestPipelineCore {
             hostArch: tag.hostArch,
             profileId: profileId,
             fastCdcConfig: fastCdcConfig,
+            casDirPath: casDirPath,
           ),
         );
       }
@@ -361,9 +364,11 @@ abstract final class ManifestPipelineCore {
       stagedChunks += refsChunks.length;
     }
 
-    _stagePrecompressedStream(
+    if (_stagePrecompressedStream(
       compressedData: payload.compressedRefs,
       hashHex: payload.refsHash,
+      precomputedSize: payload.refsSize,
+      stagedInCas: payload.refsStagedInCas,
       enqueueToPack: refsChunks == null || refsChunks.isEmpty,
       casPool: casPool,
       uniqueChunkHashes: uniqueChunkHashes,
@@ -372,7 +377,9 @@ abstract final class ManifestPipelineCore {
       version: version,
       artifactPath: payload.path,
       extensionSuffix: '.refs.zstd',
-    );
+    )) {
+      stagedChunks++;
+    }
 
     final payloadChunks = payload.chunks;
     if (payloadChunks != null && payloadChunks.isNotEmpty) {
@@ -388,9 +395,11 @@ abstract final class ManifestPipelineCore {
       stagedChunks += payloadChunks.length;
     }
 
-    _stagePrecompressedStream(
+    if (_stagePrecompressedStream(
       compressedData: payload.compressedBlob,
       hashHex: payload.blobHash,
+      precomputedSize: payload.compressedSize,
+      stagedInCas: payload.blobStagedInCas,
       enqueueToPack: true,
       casPool: casPool,
       uniqueChunkHashes: uniqueChunkHashes,
@@ -399,14 +408,18 @@ abstract final class ManifestPipelineCore {
       version: version,
       artifactPath: payload.path,
       extensionSuffix: '.zstd',
-    );
+    )) {
+      stagedChunks++;
+    }
 
     return stagedChunks;
   }
 
-  static void _stagePrecompressedStream({
+  static bool _stagePrecompressedStream({
     required Uint8List? compressedData,
     required String? hashHex,
+    required int? precomputedSize,
+    required bool stagedInCas,
     required bool enqueueToPack,
     required CasPool casPool,
     required Set<String> uniqueChunkHashes,
@@ -416,26 +429,51 @@ abstract final class ManifestPipelineCore {
     required String artifactPath,
     required String extensionSuffix,
   }) {
-    if (compressedData == null || hashHex == null) return;
-    casPool.putByHash(hashHex, compressedData, cacheInMemory: false);
-    if (enqueueToPack && uniqueChunkHashes.add(hashHex)) {
+    if (hashHex == null) return false;
+    if (compressedData == null && !stagedInCas) return false;
+    if (compressedData != null && !stagedInCas) {
+      casPool.putByHash(hashHex, compressedData, cacheInMemory: false);
+    }
+    final cleanHash = CasPool.sanitizeHash(hashHex);
+    if (enqueueToPack && uniqueChunkHashes.add(cleanHash)) {
+      final Uint8List hashBlob;
+      if (cleanHash.length == 32) {
+        hashBlob = XXH128Digest.fromHex(cleanHash).toBytes();
+      } else {
+        final resolvedBytes =
+            compressedData ??
+            casPool.getByHash(cleanHash, cacheInMemory: false);
+        if (resolvedBytes == null) {
+          throw StateError(
+            'Missing precompressed payload in CAS for $cleanHash ($artifactPath)',
+          );
+        }
+        hashBlob = xxh3_128(resolvedBytes).toBytes();
+      }
       allChunksQueue.add(
         PackChunkQueueEntry(
-          hashBlob: xxh3_128(compressedData).toBytes(),
-          hashHex: hashHex,
-          size: compressedData.length,
+          hashBlob: hashBlob,
+          hashHex: cleanHash,
+          size: compressedData?.length ?? precomputedSize ?? 0,
           isPrecompressed: true,
           compressedData: compressedData,
         ),
       );
     }
-    writeOptionalSidecarFile(
-      baseDir: sidecarDir,
-      version: version,
-      artifactPath: artifactPath,
-      extensionSuffix: extensionSuffix,
-      bytes: compressedData,
-    );
+    if (sidecarDir != null) {
+      final sidecarBytes =
+          compressedData ?? casPool.getByHash(cleanHash, cacheInMemory: false);
+      if (sidecarBytes != null) {
+        writeOptionalSidecarFile(
+          baseDir: sidecarDir,
+          version: version,
+          artifactPath: artifactPath,
+          extensionSuffix: extensionSuffix,
+          bytes: sidecarBytes,
+        );
+      }
+    }
+    return enqueueToPack;
   }
 
   static void _stageChunkBatch({
@@ -450,12 +488,15 @@ abstract final class ManifestPipelineCore {
     final label = isRefsChunk ? 'refs' : 'chunk';
     for (var ci = 0; ci < chunks.length; ci++) {
       final chunk = chunks[ci];
-      casPool.putByHash(chunk.hashHex, chunk.data, cacheInMemory: false);
-      if (uniqueChunkHashes.add(chunk.hashHex)) {
+      if (!chunk.stagedInCas) {
+        casPool.putByHash(chunk.hashHex, chunk.data, cacheInMemory: false);
+      }
+      final cleanHash = CasPool.sanitizeHash(chunk.hashHex);
+      if (uniqueChunkHashes.add(cleanHash)) {
         allChunksQueue.add(
           PackChunkQueueEntry(
             hashBlob: chunk.hashBlob,
-            hashHex: chunk.hashHex,
+            hashHex: cleanHash,
             size: chunk.size,
             isRefsChunk: isRefsChunk,
           ),

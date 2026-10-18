@@ -9,14 +9,17 @@ import 'package:test/test.dart';
 import 'package:pachunk/cas_storage.dart';
 import 'package:pachunk/ci/ci_manifest_builder.dart';
 import 'package:pachunk/ci/manifest_pipeline_core.dart';
+import 'package:pachunk/client/zero_cas_engine.dart';
 import 'package:pachunk/common/archive_util.dart';
 import 'package:pachunk/common/manifest_converter.dart';
 import 'package:pachunk/common/packfile.dart';
 import 'package:pachunk/common/sample_release_generator.dart';
 import 'package:pachunk/common/tracing.dart';
+import 'package:pachunk/common/ingest_worker_pool.dart';
 import 'package:pachunk/manifest_model.dart';
 import 'package:pachunk/profiles/flutter/flutter_profile.dart';
 import 'package:pachunk/tri_path_dispatcher.dart';
+import 'package:pachunk/xxh3_128.dart';
 
 void main() {
   group('CiManifestBuilder', () {
@@ -546,7 +549,7 @@ void main() {
     test('CompressionLevel and IngestStrategy enum definitions and CLI string parser', () {
       expect(CompressionLevel.fast.zstdLevel, equals(9));
       expect(CompressionLevel.fast.libdeflateLevel, equals(6));
-      expect(CompressionLevel.balanced.zstdLevel, equals(19));
+      expect(CompressionLevel.balanced.zstdLevel, equals(15));
       expect(CompressionLevel.balanced.libdeflateLevel, equals(9));
       expect(CompressionLevel.ultra.zstdLevel, equals(22));
       expect(CompressionLevel.ultra.libdeflateLevel, equals(12));
@@ -1017,6 +1020,152 @@ void main() {
             contains('missing from new packfile TOC'),
           ),
         ),
+      );
+    });
+
+    test('End-to-end build and ZeroCasEngine upgrade when B_refs exceeds kRefsCdcThresholdBytes (256 KB)', () async {
+      final v1Dir = Directory(p.join(tempDir.path, 'large_refs_v1'))
+        ..createSync(recursive: true);
+      final v2Dir = Directory(p.join(tempDir.path, 'large_refs_v2'))
+        ..createSync(recursive: true);
+      final installDir = Directory(p.join(tempDir.path, 'large_refs_install'))
+        ..createSync(recursive: true);
+
+      // With codeSize = 384 KiB and callStride = 8, ~49,000 rel32 CALL/JMP
+      // instructions are emitted -> B_refs is ~392 KB (> 256 KB threshold).
+      final peV1 = SampleReleaseGenerator.createSyntheticPe32Plus(
+        variant: 8,
+        codeSize: 384 * 1024,
+        callStride: 8,
+      );
+      final peV2 = SampleReleaseGenerator.createSyntheticPe32Plus(
+        variant: 9,
+        codeSize: 384 * 1024,
+        callStride: 8,
+      );
+
+      final relDllPath = p.join(
+        'bin',
+        'cache',
+        'artifacts',
+        'engine',
+        'windows-x64',
+        'flutter_windows.dll',
+      );
+      File(p.join(v1Dir.path, relDllPath))
+        ..parent.createSync(recursive: true)
+        ..writeAsBytesSync(peV1);
+      File(p.join(v2Dir.path, relDllPath))
+        ..parent.createSync(recursive: true)
+        ..writeAsBytesSync(peV2);
+      File(p.join(installDir.path, relDllPath))
+        ..parent.createSync(recursive: true)
+        ..writeAsBytesSync(peV1);
+
+      final dbV1 = p.join(tempDir.path, 'manifest_large_v1.fb');
+      final packV1 = p.join(tempDir.path, 'large_v1.pack');
+      final dbV2 = p.join(tempDir.path, 'manifest_large_v2.fb');
+      final packV2 = p.join(tempDir.path, 'large_v2.pack');
+
+      final builderV1 = CiManifestBuilder(casPool: casPool, trim: false);
+      await builderV1.buildManifest(
+        sourceDir: v1Dir,
+        version: '1.0.0',
+        outputDbPath: dbV1,
+        outputPackPath: packV1,
+      );
+
+      final casPoolV2 = CasPool(Directory(p.join(tempDir.path, 'cas_v2')));
+      final builderV2 = CiManifestBuilder(casPool: casPoolV2, trim: false);
+      await builderV2.buildManifest(
+        sourceDir: v2Dir,
+        version: '2.0.0',
+        outputDbPath: dbV2,
+        outputPackPath: packV2,
+      );
+
+      final manifestV1 = ManifestConverter.load(dbV1);
+      final manifestV2 = ManifestConverter.load(dbV2);
+      final dllArtV2 = manifestV2.artifacts.singleWhere(
+        (a) =>
+            a.path ==
+            'bin/cache/artifacts/engine/windows-x64/flutter_windows.dll',
+      );
+
+      expect(dllArtV2.normalization, isNotNull);
+      expect(dllArtV2.normalization!.refsSize, greaterThan(256 * 1024));
+      expect(dllArtV2.normalization!.refsChunks, isNotNull);
+      expect(dllArtV2.normalization!.refsChunks!.length, greaterThan(1));
+
+      // Monolithic refsHash must NOT be stored in CAS when B_refs > 256 KB
+      expect(
+        casPoolV2.hasChunk(dllArtV2.normalization!.refsHash),
+        isFalse,
+        reason:
+            'Monolithic compressedRefs should be skipped when B_refs > 256 KB',
+      );
+      for (final rc in dllArtV2.normalization!.refsChunks!) {
+        expect(casPoolV2.hasChunk(rc.hash), isTrue);
+        expect(rc.packLength, greaterThan(0));
+      }
+
+      // Verify ZeroCasEngine upgrades v1 -> v2 using chunked B_refs
+      final engine = ZeroCasEngine();
+      final upgradeResult = await engine.upgrade(
+        targetDir: installDir,
+        sourceManifest: manifestV1,
+        targetManifest: manifestV2,
+        localPackFile: File(packV2),
+      );
+      expect(
+        upgradeResult.isSuccess,
+        isTrue,
+        reason: 'Upgrade failed: ${upgradeResult.errors}',
+      );
+      final upgradedBytes = File(p.join(installDir.path, relDllPath))
+          .readAsBytesSync();
+      expect(upgradedBytes, equals(peV2));
+    });
+
+    test('ManifestPipelineCore.stageBuildPayloadChunks derives 16-byte XXH128 hashBlob for 64-char SHA-256 CAS-staged stream', () {
+      final precompressedPayload = TriPathDispatcher.compressZstd(
+        Uint8List.fromList('synthetic precompressed stream'.codeUnits),
+      );
+      final sha256Hex = sha256.convert(precompressedPayload).toString();
+      expect(sha256Hex.length, equals(64));
+
+      casPool.putByHash(sha256Hex, precompressedPayload, cacheInMemory: false);
+
+      final uniqueChunkHashes = <String>{};
+      final allChunksQueue = <PackChunkQueueEntry>[];
+      final payload = ProcessedArtifactPayload(
+        path: 'bin/blob_item.bin',
+        routingType: 'blob',
+        finalSize: 30,
+        finalHash: 'sha256:$sha256Hex',
+        blobHash: 'sha256:$sha256Hex',
+        blobUrl: 'https://cdn.flutter.dev/blobs/1.0.0/bin/blob_item.bin.zstd',
+        compressedSize: precompressedPayload.length,
+        compressedBlob: null,
+        blobStagedInCas: true,
+      );
+
+      ManifestPipelineCore.stageBuildPayloadChunks(
+        payload: payload,
+        relativePath: payload.path,
+        casPool: casPool,
+        uniqueChunkHashes: uniqueChunkHashes,
+        allChunksQueue: allChunksQueue,
+        refsDir: null,
+        blobDir: null,
+        version: '1.0.0',
+      );
+
+      expect(allChunksQueue, hasLength(1));
+      expect(allChunksQueue.single.hashBlob.length, equals(16));
+      expect(
+        allChunksQueue.single.hashBlob,
+        equals(xxh3_128(precompressedPayload).toBytes()),
       );
     });
   });
