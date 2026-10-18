@@ -105,10 +105,15 @@ class XXH128Digest implements Comparable<XXH128Digest> {
     );
   }
 
-  /// Deserializes from a 32-char hex string (optionally prefixed with 'xxh128:')
+  /// Deserializes from a 32-char hex string (optionally prefixed with 'xxh128:' or 'xxh3:')
   factory XXH128Digest.fromHex(String hex) {
     var raw = hex.trim();
-    if (raw.startsWith('xxh128:')) raw = raw.substring(7);
+    final lower = raw.toLowerCase();
+    if (lower.startsWith('xxh128:')) {
+      raw = raw.substring(7);
+    } else if (lower.startsWith('xxh3:')) {
+      raw = raw.substring(5);
+    }
     if (raw.length != 32) {
       throw ArgumentError.value(raw, 'hex', 'Hex string must be 32 characters');
     }

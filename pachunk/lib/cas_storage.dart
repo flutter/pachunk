@@ -1,4 +1,6 @@
+import 'dart:developer' show Service;
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
@@ -10,7 +12,18 @@ import 'xxh3_128.dart';
 
 /// Universal Content-Addressable Storage (CAS) pool for deduplicated chunks.
 class CasPool {
-  static final RegExp _kValidHashHex = RegExp(r'^[0-9a-fA-F]{32,64}$');
+  static final RegExp _kValidHashHex = RegExp(
+    r'^([0-9a-fA-F]{32}|[0-9a-fA-F]{64})$',
+  );
+  static final String _isolateTmpPrefix = () {
+    final vmIsolateId = Service.getIsolateId(Isolate.current)
+        ?.replaceAll('/', '_');
+    final portId = Isolate.current.controlPort.hashCode;
+    final isoHash = Isolate.current.hashCode;
+    final startUs = DateTime.now().microsecondsSinceEpoch;
+    return '${pid}_${vmIsolateId ?? portId}_${isoHash}_$startUs';
+  }();
+  static int _tmpCounter = 0;
 
   final Directory storageDir;
   final Map<String, Uint8List> _memoryCache = {};
@@ -30,27 +43,113 @@ class CasPool {
   /// SHA-256 for 64-char hex).
   static bool verifyHashMatch(Uint8List bytes, String expectedHash) {
     final clean = cleanHashPrefix(expectedHash.trim()).toLowerCase();
-    if (clean.length == 32) {
-      return xxh3_128(bytes).toHex().toLowerCase() == clean;
-    }
-    if (clean.length == 64) {
-      return cleanHashPrefix(CryptoFfi.computeSha256(bytes)).toLowerCase() ==
-          clean;
-    }
-    return false;
+    return switch (clean.length) {
+      32 => xxh3_128(bytes).toHex().toLowerCase() == clean,
+      64 =>
+        cleanHashPrefix(CryptoFfi.computeSha256(bytes)).toLowerCase() == clean,
+      _ => false,
+    };
   }
 
-  String _sanitizeHash(String hash) {
+  /// Validates and normalizes [hash] to a lowercase 32 or 64 character hex string.
+  static String sanitizeHash(String hash) {
     final clean = cleanHashPrefix(hash.trim());
     if (!_kValidHashHex.hasMatch(clean)) {
       throw ArgumentError.value(
         hash,
         'hash',
-        'CAS hash must be a 32..64 character hexadecimal digest',
+        'CAS hash must be a 32 or 64 character hexadecimal digest',
       );
     }
     return clean.toLowerCase();
   }
+
+  static void _ensureCasDirExists(String casDirPath) {
+    final dir = Directory(casDirPath);
+    if (!dir.existsSync()) {
+      try {
+        dir.createSync(recursive: true);
+      } on FileSystemException {
+        if (!dir.existsSync()) rethrow;
+      }
+    }
+  }
+
+  /// Stages [bytes] under [hash] directly into [casDirPath] using an
+  /// isolate-unique temporary file and atomic rename.
+  ///
+  /// When [knownStagedHashes] is provided, hashes already present in the set
+  /// are skipped without filesystem syscalls.
+  static void stageBytesToDir(
+    String casDirPath,
+    String hash,
+    Uint8List bytes, {
+    Set<String>? knownStagedHashes,
+  }) {
+    _stageCleanBytesToDir(
+      casDirPath,
+      sanitizeHash(hash),
+      bytes,
+      knownStagedHashes: knownStagedHashes,
+    );
+  }
+
+  static void _stageCleanBytesToDir(
+    String casDirPath,
+    String clean,
+    Uint8List bytes, {
+    Set<String>? knownStagedHashes,
+  }) {
+    if (knownStagedHashes != null && knownStagedHashes.contains(clean)) {
+      return;
+    }
+    final file = File(p.join(casDirPath, clean));
+    try {
+      final stat = file.statSync();
+      if (stat.type != FileSystemEntityType.notFound &&
+          stat.size == bytes.length) {
+        knownStagedHashes?.add(clean);
+        return;
+      }
+    } on FileSystemException {
+      // Fall through to atomic write + rename.
+    }
+
+    final tmpFile = File(
+      '${file.path}.tmp_${_isolateTmpPrefix}_${_tmpCounter++}',
+    );
+    try {
+      try {
+        tmpFile.writeAsBytesSync(bytes);
+      } on PathNotFoundException {
+        _ensureCasDirExists(casDirPath);
+        tmpFile.writeAsBytesSync(bytes);
+      }
+      ArchiveUtil.atomicRenameWithTombstone(tmpFile, file);
+      knownStagedHashes?.add(clean);
+    } on FileSystemException {
+      try {
+        tmpFile.deleteSync();
+      } on FileSystemException {
+        // Ignore cleanup failure if tmpFile was already moved or removed.
+      }
+      var stagedByPeer = false;
+      try {
+        final stat = file.statSync();
+        stagedByPeer =
+            stat.type != FileSystemEntityType.notFound &&
+            stat.size == bytes.length;
+      } on FileSystemException {
+        stagedByPeer = false;
+      }
+      if (!stagedByPeer) {
+        rethrow;
+      }
+      knownStagedHashes?.add(clean);
+    }
+  }
+
+  String _sanitizeHash(String hash) => sanitizeHash(hash);
 
   File getEntryFile(String hash) {
     final clean = _sanitizeHash(hash);
@@ -76,17 +175,7 @@ class CasPool {
     if (cacheInMemory) {
       _memoryCache[clean] = bytes;
     }
-    if (!storageDir.existsSync()) {
-      storageDir.createSync(recursive: true);
-    }
-    final file = File(p.join(storageDir.path, clean));
-    if (!file.existsSync() || file.lengthSync() != bytes.length) {
-      final tmpFile = File(
-        '${file.path}.tmp_${pid}_${DateTime.now().microsecondsSinceEpoch}',
-      );
-      tmpFile.writeAsBytesSync(bytes);
-      ArchiveUtil.atomicRenameWithTombstone(tmpFile, file);
-    }
+    _stageCleanBytesToDir(storageDir.path, clean, bytes);
   }
 
   /// Retrieves entry bytes from the CAS pool by hash ('xxh3:...' or 'sha256:...').
@@ -96,9 +185,12 @@ class CasPool {
     if (cached != null) return cached;
 
     final file = File(p.join(storageDir.path, clean));
-    if (!file.existsSync()) return null;
-
-    final bytes = file.readAsBytesSync();
+    final Uint8List bytes;
+    try {
+      bytes = file.readAsBytesSync();
+    } on FileSystemException {
+      return null;
+    }
     if (!verifyHashMatch(bytes, clean)) {
       try {
         file.deleteSync();
