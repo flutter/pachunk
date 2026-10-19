@@ -8,6 +8,8 @@ import '../../common/project_profile.dart';
 import '../../common/tracing.dart';
 import '../../common/yaml_profile.dart';
 import '../../manifest_model.dart';
+import '../../src/ffi/native_library_loader.dart'
+    show parseRunfilesManifestEntry;
 
 /// Resolves and loads `flutter_profile.yaml`.
 YamlProjectProfile _loadFlutterYamlProfile() {
@@ -45,7 +47,11 @@ YamlProjectProfile? _tryResolvePackageProfile() {
 }
 
 List<String> _candidateProfilePaths() {
-  final exeDir = File(Platform.resolvedExecutable).parent.path;
+  final env = Platform.environment;
+  final runfiles = env['RUNFILES_DIR'];
+  final workspace = env['BUILD_WORKSPACE_DIRECTORY'];
+  final exePath = Platform.resolvedExecutable;
+  final exeDir = File(exePath).parent.path;
   String? scriptDir;
   try {
     if (Platform.script.scheme == 'file') {
@@ -53,7 +59,46 @@ List<String> _candidateProfilePaths() {
     }
   } catch (_) {}
 
+  final manifestProfile = _resolveFromRunfilesManifest(
+    '_main/pachunk/lib/profiles/flutter/flutter_profile.yaml',
+    exePath,
+    env,
+  );
+
   return [
+    if (runfiles != null) ...[
+      p.join(
+        runfiles,
+        '_main',
+        'pachunk',
+        'lib',
+        'profiles',
+        'flutter',
+        'flutter_profile.yaml',
+      ),
+      p.join(
+        runfiles,
+        'pachunk',
+        'lib',
+        'profiles',
+        'flutter',
+        'flutter_profile.yaml',
+      ),
+    ],
+    if (manifestProfile != null) manifestProfile,
+    p.join(
+      '$exePath.runfiles',
+      '_main',
+      'pachunk',
+      'lib',
+      'profiles',
+      'flutter',
+      'flutter_profile.yaml',
+    ),
+    p.join(exeDir, '../lib/profiles/flutter/flutter_profile.yaml'),
+    p.join(exeDir, 'lib/profiles/flutter/flutter_profile.yaml'),
+    if (workspace != null)
+      p.join(workspace, 'pachunk/lib/profiles/flutter/flutter_profile.yaml'),
     'lib/profiles/flutter/flutter_profile.yaml',
     'pachunk/lib/profiles/flutter/flutter_profile.yaml',
     '../lib/profiles/flutter/flutter_profile.yaml',
@@ -61,9 +106,32 @@ List<String> _candidateProfilePaths() {
       p.join(scriptDir, '../lib/profiles/flutter/flutter_profile.yaml'),
       p.join(scriptDir, 'lib/profiles/flutter/flutter_profile.yaml'),
     ],
-    p.join(exeDir, '../lib/profiles/flutter/flutter_profile.yaml'),
-    p.join(exeDir, 'lib/profiles/flutter/flutter_profile.yaml'),
   ];
+}
+
+String? _resolveFromRunfilesManifest(
+  String logicalKey,
+  String exePath,
+  Map<String, String> env,
+) {
+  final manifestPaths = <String>[
+    if (env['RUNFILES_MANIFEST_FILE'] case final mf? when mf.isNotEmpty) mf,
+    '$exePath.runfiles_manifest',
+    '$exePath.runfiles/MANIFEST',
+  ];
+  for (final mp in manifestPaths) {
+    final file = File(mp);
+    if (!file.existsSync()) continue;
+    try {
+      for (final line in file.readAsLinesSync()) {
+        final entry = parseRunfilesManifestEntry(line);
+        if (entry != null && entry.key == logicalKey) {
+          return entry.target;
+        }
+      }
+    } catch (_) {}
+  }
+  return null;
 }
 
 /// Classifier for Flutter SDK artifacts backed by `flutter_profile.yaml`.

@@ -51,9 +51,24 @@ dart_library(
     ],
 )
 
+PROFILE_ASSETS = [
+    "lib/profiles/flutter/flutter_profile.yaml",
+    "lib/profiles/profile.schema.json",
+]
+
+RUNTIME_DATA = NATIVE_FFI_LIBS + PROFILE_ASSETS
+
+dart_binary(
+    name = "ingest_flutter_sdk",
+    data = RUNTIME_DATA,
+    main = "example/ingest_flutter_sdk.dart",
+    package = ":pkg",
+    deps = [":pachunk_lib"],
+)
+
 dart_binary(
     name = "pachunk",
-    data = NATIVE_FFI_LIBS,
+    data = RUNTIME_DATA,
     main = "bin/pachunk.dart",
     package = ":pkg",
     deps = [":pachunk_lib"],
@@ -61,7 +76,7 @@ dart_binary(
 
 dart_binary(
     name = "pachunk_pack",
-    data = NATIVE_FFI_LIBS,
+    data = RUNTIME_DATA,
     main = "bin/pachunk_pack.dart",
     package = ":pkg",
     deps = [":pachunk_lib"],
@@ -69,7 +84,7 @@ dart_binary(
 
 dart_binary(
     name = "pachunk_patch",
-    data = NATIVE_FFI_LIBS,
+    data = RUNTIME_DATA,
     main = "bin/pachunk_patch.dart",
     package = ":pkg",
     deps = [":pachunk_lib"],
@@ -78,11 +93,13 @@ dart_binary(
 copy_to_directory(
     name = "bundle",
     srcs = [
+        ":ingest_flutter_sdk",
         ":pachunk",
         ":pachunk_pack",
         ":pachunk_patch",
-    ] + NATIVE_FFI_LIBS,
+    ] + PROFILE_ASSETS + NATIVE_FFI_LIBS,
     replace_prefixes = {
+        "pachunk/lib/profiles/": "lib/profiles/",
         "pachunk/": "bin/",
         "third_party/libdeflate/": "lib/",
         "third_party/zstd/": "lib/",

@@ -1,6 +1,5 @@
 3.*.*/
 .dart_tool/
-pubspec.lock
 build/
 !zucchini/build/
 **/bazel-bin
