@@ -15,6 +15,7 @@ import 'package:pachunk/ci/ci_manifest_builder.dart';
 import 'package:pachunk/client/zero_cas_engine.dart';
 import 'package:pachunk/common/manifest_converter.dart';
 import 'package:pachunk/common/yaml_profile.dart';
+import 'package:pachunk/manifest_model.dart';
 import 'package:pachunk/profiles/flutter/flutter_profile.dart';
 
 void main() {
@@ -1519,7 +1520,16 @@ void main() {
 
     test('16. Real Flutter SDK flutter_tools overlay compilation has no host file:// URIs and preserves version without .git', () async {
       final hostFlutter = Directory('/opt/flutter/stable');
-      if (!hostFlutter.existsSync()) {
+      final hostToolsEntry = File(
+        p.join(
+          hostFlutter.path,
+          'packages',
+          'flutter_tools',
+          'bin',
+          'flutter_tools.dart',
+        ),
+      );
+      if (!await hostFlutter.exists() || !await hostToolsEntry.exists()) {
         markTestSkipped('Host Flutter SDK not present at /opt/flutter/stable');
         return;
       }
@@ -2003,6 +2013,119 @@ void main() {
           target: r'C:\Users\John Doe\foo\s\file.yaml',
         )),
       );
+    });
+
+    test('19. Excludes host-specific bin/cache stamp/lock/.dartignore files and suppresses false Windows delta warnings', () async {
+      await File(p.join(sourceSdkDir.path, 'bin', 'cache', '.dartignore'))
+          .writeAsString('');
+      await File(
+        p.join(sourceSdkDir.path, 'bin', 'cache', 'flutter_tools.stamp'),
+      ).writeAsString('0123456789abcdef0123456789abcdef01234567:\n');
+      await File(p.join(sourceSdkDir.path, 'bin', 'cache', 'flutter.bat.lock'))
+          .writeAsString('');
+
+      final builder = CiManifestBuilder(
+        casPool: casPool,
+        compression: CompressionLevel.fast,
+        trim: true,
+      );
+      final dbA = p.join(tempDir.path, 'manifest_win_a.fb.zst');
+      final packA = p.join(tempDir.path, 'win_a.pack');
+      await builder.buildManifest(
+        sourceDir: sourceSdkDir,
+        version: '3.47.7',
+        outputDbPath: dbA,
+        outputPackPath: packA,
+      );
+
+      await File(p.join(sourceSdkDir.path, 'version'))
+          .writeAsString('3.47.6\n');
+      final dbB = p.join(tempDir.path, 'manifest_win_b.fb.zst');
+      final packB = p.join(tempDir.path, 'win_b.pack');
+      await builder.buildManifest(
+        sourceDir: sourceSdkDir,
+        version: '3.47.6',
+        outputDbPath: dbB,
+        outputPackPath: packB,
+      );
+
+      final manifestA = ManifestConverter.load(dbA);
+      final manifestB = ManifestConverter.load(dbB);
+      final pathsA = manifestA.artifacts.map((a) => a.path).toSet();
+      expect(pathsA, isNot(contains('bin/cache/.dartignore')));
+      expect(pathsA, isNot(contains('bin/cache/flutter_tools.stamp')));
+      expect(pathsA, isNot(contains('bin/cache/flutter.bat.lock')));
+      expect(pathsA, contains('dev/.dartignore'));
+      expect(pathsA, contains('examples/.dartignore'));
+
+      final targetDir = await Directory(p.join(tempDir.path, 'win_target_sdk'))
+          .create(recursive: true);
+      final engine = ZeroCasEngine();
+      await engine.upgrade(
+        targetDir: targetDir,
+        targetManifest: manifestA,
+        localPackFile: File(packA),
+      );
+      expect(
+        await File(p.join(targetDir.path, 'bin', 'cache', '.dartignore'))
+            .exists(),
+        isTrue,
+      );
+
+      // Simulate Windows shared.bat / flutter_windows_*.zip writing CRLF .dartignore,
+      // quoted CRLF flutter_tools.stamp, and flutter.bat.lock on disk.
+      await File(p.join(targetDir.path, 'bin', 'cache', '.dartignore'))
+          .writeAsString('\r\n');
+      await File(p.join(targetDir.path, 'bin', 'cache', 'flutter_tools.stamp'))
+          .writeAsString('"0123456789abcdef0123456789abcdef01234567:"\r\n');
+      await File(p.join(targetDir.path, 'bin', 'cache', 'flutter.bat.lock'))
+          .writeAsString('');
+
+      // Even if sourceManifest is a legacy manifest that still listed both files,
+      // client_default prevents false "Local file modified" warnings.
+      final legacySourceManifest = ReleaseManifest(
+        manifestVersion: manifestA.manifestVersion,
+        releaseId: manifestA.releaseId,
+        totalUncompressedSize: manifestA.totalUncompressedSize,
+        artifacts: [
+          ...manifestA.artifacts,
+          ManifestArtifact(
+            path: 'bin/cache/.dartignore',
+            routingType: RoutingType.cdc.value,
+            finalSize: 0,
+            finalHash: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+            chunks: const [],
+          ),
+          ManifestArtifact(
+            path: 'bin/cache/flutter_tools.stamp',
+            routingType: RoutingType.cdc.value,
+            finalSize: 42,
+            finalHash: '1111111111111111111111111111111111111111111111111111111111111111',
+            chunks: const [
+              ManifestChunk(hash: '22222222222222222222222222222222', size: 42),
+            ],
+          ),
+        ],
+        dictHash: manifestA.dictHash,
+        dictSize: manifestA.dictSize,
+        packUrl: manifestA.packUrl,
+        dictOffset: manifestA.dictOffset,
+        dictLength: manifestA.dictLength,
+        engineRevision: manifestA.engineRevision,
+        infoBlock: manifestA.infoBlock,
+      );
+
+      final switchRes = await engine.upgrade(
+        targetDir: targetDir,
+        sourceManifest: legacySourceManifest,
+        targetManifest: manifestB,
+        localPackFile: File(packB),
+      );
+      expect(
+        switchRes.warnings.where((w) => w.contains('modified; fetching')),
+        isEmpty,
+      );
+      expect(switchRes.errors, isEmpty);
     });
   });
 }

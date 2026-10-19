@@ -289,7 +289,10 @@ filters:
     - "**/dartaotruntime_tsan"
     - "bin/cache/downloads/**"
     - "bin/cache/lockfile"
+    - "bin/cache/flutter.bat.lock"
     - "bin/cache/flutter_tools.snapshot"
+    - "bin/cache/flutter_tools.stamp"
+    - "bin/cache/.dartignore"
     - "bin/cache/artifacts/engine/*/dart-sdk/**"
     - "bin/cache/artifacts/engine/*/LICENSE.dart_sdk_archive.md"
     - "packages/*/test/**"
@@ -305,11 +308,24 @@ filters:
     # Under packages/, drop everything except analysis_options.yaml and the 7 core SDK packages.
     - "re:^packages/(?!analysis_options\\.yaml$|(?:flutter|flutter_tools|flutter_localizations|flutter_test|flutter_driver|integration_test|flutter_web_plugins)(?:/|$)).+"
 
-  client_default: [".git/**", ".tmp_*", ".old_*", "*.pack", "manifest_*.db"]
+  client_default:
+    - ".git/**"
+    - ".tmp_*"
+    - ".old_*"
+    - "*.pack"
+    - "manifest_*.db"
+    - "bin/cache/.dartignore"
+    - "bin/cache/flutter_tools.stamp"
+    - "bin/cache/flutter.bat.lock"
 
 trim_mutations:
   synthetic_empty_files: [dev/.dartignore, examples/.dartignore]
-  strip_manifest_paths: [bin/cache/flutter_tools.snapshot]
+  strip_manifest_paths:
+    - bin/cache/flutter_tools.snapshot
+    - bin/cache/flutter_tools.stamp
+    - bin/cache/.dartignore
+    - bin/cache/lockfile
+    - bin/cache/flutter.bat.lock
   text_patches:
     - path: bin/internal/update_engine_version.sh
       skip_if_contains: "# TRUNCATED_FALLBACK_CHECK"
@@ -1748,6 +1764,7 @@ generated_artifacts:
       rm -f "$OUT"
       mkdir -p "$PACHUNK_TARGET_DIR/bin/cache"
       touch "$PACHUNK_TARGET_DIR/bin/cache/lockfile"
+      [ -f "$PACHUNK_TARGET_DIR/bin/cache/.dartignore" ] || : > "$PACHUNK_TARGET_DIR/bin/cache/.dartignore"
       DART_EXE="${PACHUNK_DART_EXE_OVERRIDE:-}"
       if [ -z "$DART_EXE" ]; then
         if [ -x "$PACHUNK_TARGET_DIR/bin/cache/dart-sdk/bin/dart" ]; then
@@ -1765,14 +1782,18 @@ generated_artifacts:
       FLUTTER_ALREADY_LOCKED=true FLUTTER_ROOT="$PACHUNK_TARGET_DIR" "$DART_EXE" \
         --snapshot-kind=app-jit \
         --snapshot="$OUT" \
-        "$DILL" --help >/dev/null 2>&1
+        "$DILL" --suppress-analytics --help >/dev/null 2>&1
       [ -s "$OUT" ]
     run_windows: |
+      $ErrorActionPreference = "Continue"
       $out = Join-Path $env:PACHUNK_TARGET_DIR "bin\cache\flutter_tools.snapshot"
       $dill = Join-Path $env:PACHUNK_TARGET_DIR "bin\cache\flutter_tools.dill"
       if (-not (Test-Path $dill)) { exit 1 }
       if (Test-Path $out) { Remove-Item $out -Force }
-      New-Item -ItemType Directory -Force -Path (Join-Path $env:PACHUNK_TARGET_DIR "bin\cache") | Out-Null
+      $cacheDir = Join-Path $env:PACHUNK_TARGET_DIR "bin\cache"
+      New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+      $dartIgnore = Join-Path $cacheDir ".dartignore"
+      if (-not (Test-Path $dartIgnore)) { New-Item -ItemType File -Path $dartIgnore -Force | Out-Null }
       $dartExe = $env:PACHUNK_DART_EXE_OVERRIDE
       if (-not $dartExe) {
         foreach ($rel in @("bin\cache\dart-sdk\bin\dart.exe", "bin\cache\dart-sdk\bin\dart.bat", "bin\dart.exe", "bin\dart.bat")) {
@@ -1783,5 +1804,6 @@ generated_artifacts:
       if (-not $dartExe) { exit 1 }
       $env:FLUTTER_ALREADY_LOCKED = "true"
       $env:FLUTTER_ROOT = $env:PACHUNK_TARGET_DIR
-      & $dartExe "--snapshot-kind=app-jit" "--snapshot=$out" $dill "--help" >$null 2>$null
-      if (-not ((Test-Path $out) -and ((Get-Item $out).Length -gt 0))) { exit 1 }
+      $null = (& $dartExe "--snapshot-kind=app-jit" "--snapshot=$out" $dill "--suppress-analytics" "--help" 2>&1)
+      if (($LASTEXITCODE -ne 0) -or -not ((Test-Path $out) -and ((Get-Item $out).Length -gt 0))) { exit 1 }
+      exit 0
