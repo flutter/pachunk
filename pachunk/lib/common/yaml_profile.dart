@@ -1530,7 +1530,7 @@ class YamlIngestHooks implements IngestHooks {
       return;
     }
     for (final rep in patch.replacements) {
-      content = _applyTextReplacement(content, rep);
+      content = applyTextReplacement(content, rep);
     }
     final synthFile = File(sanitizeRelativePath(syntheticDir.path, patch.path))
       ..parent.createSync(recursive: true)
@@ -1547,20 +1547,61 @@ class YamlIngestHooks implements IngestHooks {
     r'\$(?:\$|(\d+)|\{(\d+)\})',
   );
 
-  static String _applyTextReplacement(String content, YamlTextReplacement rep) {
-    if (rep.literal != null && content.contains(rep.literal!)) {
-      return rep.firstOnly
-          ? content.replaceFirst(rep.literal!, rep.replacement)
-          : content.replaceAll(rep.literal!, rep.replacement);
+  /// Applies a single [YamlTextReplacement] (literal or regex) to [content],
+  /// preserving CRLF line endings when [content] uses `\r\n`.
+  static String applyTextReplacement(String content, YamlTextReplacement rep) {
+    final useCrLf = content.contains('\r\n');
+    if (rep.literal case final literal?) {
+      final targetLiteral = useCrLf
+          ? literal.replaceAll('\r\n', '\n').replaceAll('\n', '\r\n')
+          : literal;
+      if (content.contains(targetLiteral)) {
+        final normalized = _normalizeReplacementText(
+          rep.replacement,
+          matchedEndsWithNewline: targetLiteral.endsWith('\n'),
+          useCrLf: useCrLf,
+        );
+        return rep.firstOnly
+            ? content.replaceFirst(targetLiteral, normalized)
+            : content.replaceAll(targetLiteral, normalized);
+      }
     }
     final rx = rep.regex;
     if (rx != null && rx.hasMatch(content)) {
-      String expand(Match m) => _expandRegexReplacement(rep.replacement, m);
+      String expand(Match m) => _normalizeReplacementText(
+        _expandRegexReplacement(rep.replacement, m),
+        matchedEndsWithNewline: m.group(0)?.endsWith('\n') ?? false,
+        useCrLf: useCrLf,
+      );
       return rep.firstOnly
           ? content.replaceFirstMapped(rx, expand)
           : content.replaceAllMapped(rx, expand);
     }
     return content;
+  }
+
+  /// YAML `|` block scalars always append a trailing newline. When the matched
+  /// text does not end in a newline, one trailing newline is stripped from
+  /// [replacement]. To keep one anyway, end the replacement with two newlines
+  /// (YAML `|+`).
+  /// When [useCrLf] is true, every line break is rewritten as `\r\n`.
+  static String _normalizeReplacementText(
+    String replacement, {
+    required bool matchedEndsWithNewline,
+    required bool useCrLf,
+  }) {
+    var result = replacement;
+    if (!matchedEndsWithNewline) {
+      if (result.endsWith('\r\n')) {
+        result = result.substring(0, result.length - 2);
+      } else if (result.endsWith('\n')) {
+        result = result.substring(0, result.length - 1);
+      }
+    }
+    if (useCrLf) {
+      result = result.replaceAll('\r\n', '\n').replaceAll('\n', '\r\n');
+    }
+    return result;
   }
 
   static String _expandRegexReplacement(String template, Match match) =>

@@ -12,6 +12,7 @@ import 'package:pachunk/cas_storage.dart';
 import 'package:pachunk/ci/ci_manifest_builder.dart';
 import 'package:pachunk/client/zero_cas_engine.dart';
 import 'package:pachunk/common/manifest_converter.dart';
+import 'package:pachunk/common/yaml_profile.dart';
 import 'package:pachunk/profiles/flutter/flutter_profile.dart';
 
 void main() {
@@ -87,8 +88,21 @@ void main() {
         ..writeAsStringSync(
           '#!/usr/bin/env bash\nexec dart flutter_tools.snapshot "\$@"\n',
         );
+      const winEntrypointBat =
+          '@ECHO off\r\n'
+          'FOR %%i IN ("%~dp0..") DO SET FLUTTER_ROOT=%%~fi\r\n'
+          'IF NOT EXIST "%flutter_root%\\.git" (\r\n'
+          '  ECHO Error: The Flutter directory is not a clone of the GitHub project.\r\n'
+          '  ECHO        The flutter tool requires Git in order to operate properly;\r\n'
+          '  ECHO        to set up Flutter, run the following command:\r\n'
+          '  ECHO        git clone -b stable https://github.com/flutter/flutter.git\r\n'
+          '  EXIT 1\r\n'
+          ')\r\n'
+          'CALL "%FLUTTER_ROOT%\\bin\\internal\\shared.bat"\r\n';
       File(p.join(sourceSdkDir.path, 'bin', 'flutter.bat'))
-        ..writeAsStringSync('@echo off\n');
+        ..writeAsStringSync(winEntrypointBat);
+      File(p.join(sourceSdkDir.path, 'bin', 'flutter-dev.bat'))
+        ..writeAsStringSync(winEntrypointBat);
       File(p.join(sourceSdkDir.path, 'bin', 'dart'))
         ..writeAsStringSync('#!/usr/bin/env bash\n');
       File(p.join(sourceSdkDir.path, 'bin', 'internal', 'engine.version'))
@@ -310,7 +324,14 @@ void main() {
           ),
         )
         ..parent.createSync(recursive: true)
-        ..writeAsStringSync('if (\$args[0] -eq "--indexing") {\n  exit 0\n}\n');
+        ..writeAsStringSync(
+          'if (![string]::IsNullOrEmpty(\$env:FLUTTER_PREBUILT_ENGINE_VERSION)) {\r\n'
+          '  \$engineVersion = \$env:FLUTTER_PREBUILT_ENGINE_VERSION\r\n'
+          '} elseif (git -C "\$flutterRoot" ls-files bin/internal/engine.version) {\r\n'
+          '  \$engineVersion = Get-Content -Path "\$flutterRoot/bin/internal/engine.version"\r\n'
+          '}\r\n'
+          'if (\$args[0] -eq "--indexing") {\r\n  exit 0\r\n}\r\n',
+        );
       // Test directory under packages/flutter_tools (must be stripped)
       File(
           p.join(
@@ -944,6 +965,20 @@ void main() {
         contains('# TRUNCATED_FALLBACK_CHECK'),
       );
 
+      for (final batRel in ['flutter.bat', 'flutter-dev.bat']) {
+        final reconBat = File(p.join(targetSdkDir.path, 'bin', batRel));
+        expect(reconBat.existsSync(), isTrue);
+        final batContent = reconBat.readAsStringSync();
+        expect(batContent, contains('REM TRUNCATED_GIT_BYPASS\r\n'));
+        expect(batContent, isNot(matches(r'(?<!\r)\n')));
+        expect(
+          batContent,
+          contains(
+            r'IF NOT EXIST "%FLUTTER_ROOT%\.git" IF NOT EXIST "%FLUTTER_ROOT%\bin\cache\flutter.version.json" (',
+          ),
+        );
+      }
+
       final reconUpdatePs1 = File(
         p.join(
           targetSdkDir.path,
@@ -953,9 +988,14 @@ void main() {
         ),
       );
       expect(reconUpdatePs1.existsSync(), isTrue);
+      final updatePs1Text = reconUpdatePs1.readAsStringSync();
+      expect(updatePs1Text, contains('# TRUNCATED_FALLBACK_CHECK\r\n'));
+      expect(updatePs1Text, isNot(matches(r'(?<!\r)\n')));
       expect(
-        reconUpdatePs1.readAsStringSync(),
-        contains('# TRUNCATED_FALLBACK_CHECK'),
+        updatePs1Text,
+        contains(
+          r'} elseif (Test-Path "$flutterRoot\bin\internal\engine.version") {',
+        ),
       );
 
       final reconSharedBat = File(
@@ -1234,6 +1274,38 @@ void main() {
             contains('compile_flutter_tools_dill'),
           ),
         ),
+      );
+    });
+
+    test('13. applyTextReplacement handles multi-line literal and regex replacements across LF and CRLF content', () {
+      // Multi-line literal (YAML `|-' style, no trailing newline) against CRLF content
+      final crlfMultiLiteral = YamlIngestHooks.applyTextReplacement(
+        'alpha\r\nbeta\r\ngamma\r\n',
+        YamlTextReplacement(literal: 'alpha\nbeta', replacement: 'ONE\nTWO\n'),
+      );
+      expect(crlfMultiLiteral, equals('ONE\r\nTWO\r\ngamma\r\n'));
+
+      // Multi-line literal (YAML `|` style, with trailing newline) against CRLF content
+      final crlfTrailingNewline = YamlIngestHooks.applyTextReplacement(
+        'alpha\r\nbeta\r\ngamma\r\n',
+        YamlTextReplacement(
+          literal: 'alpha\nbeta\n',
+          replacement: 'ONE\nTWO\n',
+        ),
+      );
+      expect(crlfTrailingNewline, equals('ONE\r\nTWO\r\ngamma\r\n'));
+
+      // Regex replacement with capture group against LF content
+      final lfRegex = YamlIngestHooks.applyTextReplacement(
+        '  if (check) {\n    run();\n  }\n',
+        YamlTextReplacement(
+          regexPattern: r'([ \t]*)if \(check\) \{',
+          replacement: '\$1// patched\n\$1if (check || fallback) {\n',
+        ),
+      );
+      expect(
+        lfRegex,
+        equals('  // patched\n  if (check || fallback) {\n    run();\n  }\n'),
       );
     });
   });

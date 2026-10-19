@@ -343,8 +343,8 @@ trim_mutations:
       replacements:
         - literal: 'elseif (git -C "$flutterRoot" ls-files bin/internal/engine.version) {'
           with: |
-            # TRUNCATED_FALLBACK_CHECK
             elseif (Test-Path "$flutterRoot\bin\internal\engine.version") {
+              # TRUNCATED_FALLBACK_CHECK
         - regex: '([ \t]*)if\s*\(\s*\$args\[0\]\s*-eq\s*"--indexing"\s*\)\s*\{'
           with: |
             $1# TRUNCATED_FALLBACK_CHECK
@@ -353,6 +353,20 @@ trim_mutations:
             $1}
 
             $1if ($args[0] -eq "--indexing") {
+    - path: bin/flutter.bat
+      skip_if_contains: "REM TRUNCATED_GIT_BYPASS"
+      replacements:
+        - regex: '([ \t]*)[iI][fF]\s+[nN][oO][tT]\s+[eE][xX][iI][sS][tT]\s+"?%[fF][lL][uU][tT][tT][eE][rR]_[rR][oO][oO][tT]%[\\\/]\.git"?\s*\('
+          with: |
+            $1REM TRUNCATED_GIT_BYPASS
+            $1IF NOT EXIST "%FLUTTER_ROOT%\.git" IF NOT EXIST "%FLUTTER_ROOT%\bin\cache\flutter.version.json" (
+    - path: bin/flutter-dev.bat
+      skip_if_contains: "REM TRUNCATED_GIT_BYPASS"
+      replacements:
+        - regex: '([ \t]*)[iI][fF]\s+[nN][oO][tT]\s+[eE][xX][iI][sS][tT]\s+"?%[fF][lL][uU][tT][tT][eE][rR]_[rR][oO][oO][tT]%[\\\/]\.git"?\s*\('
+          with: |
+            $1REM TRUNCATED_GIT_BYPASS
+            $1IF NOT EXIST "%FLUTTER_ROOT%\.git" IF NOT EXIST "%FLUTTER_ROOT%\bin\cache\flutter.version.json" (
     - path: bin/internal/shared.bat
       skip_if_contains: "REM TRUNCATED_GIT_BYPASS"
       replacements:
