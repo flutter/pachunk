@@ -141,6 +141,7 @@ abstract interface class IngestHooks {
     required bool stripCache,
     required IngestStrategy strategy,
     required Directory Function() ensureSyntheticDir,
+    String? channel,
   });
 
   /// Resolves optional upstream package sizes and engine revisions for telemetry attribution.
@@ -1124,6 +1125,7 @@ class PachunkIngestHooks implements IngestHooks {
     required bool stripCache,
     required IngestStrategy strategy,
     required Directory Function() ensureSyntheticDir,
+    String? channel,
   }) async {
     final prefixLength = IngestHooks.sourcePrefixLength(sourceDir);
     const classifier = ConventionArtifactClassifier();

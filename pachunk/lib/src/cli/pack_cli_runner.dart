@@ -204,6 +204,23 @@ void _addBuildPipelineOptions(ArgParser parser, {bool includeFormat = false}) {
       defaultsTo: false,
       help: 'Omit bin/cache directory when trimming framework',
     )
+    ..addOption(
+      'channel',
+      allowed: const ['stable', 'beta', 'master', 'main'],
+      help: 'Override Flutter SDK release channel in flutter.version.json',
+    )
+    ..addFlag(
+      'stable',
+      negatable: false,
+      help: 'Shorthand for --channel=stable',
+    )
+    ..addFlag('beta', negatable: false, help: 'Shorthand for --channel=beta')
+    ..addFlag(
+      'master',
+      negatable: false,
+      help: 'Shorthand for --channel=master',
+    )
+    ..addFlag('main', negatable: false, help: 'Shorthand for --channel=main')
     ..addFlag(
       'trace',
       abbr: 't',
@@ -211,6 +228,25 @@ void _addBuildPipelineOptions(ArgParser parser, {bool includeFormat = false}) {
       help: 'Record Perfetto execution trace',
     );
   _addPrecacheOptions(parser);
+}
+
+String? _parseChannelOption(ArgResults? args, [String usage = '']) {
+  if (args == null) return null;
+  final selections = <String>[
+    if (args.wasParsed('channel') &&
+        (args['channel'] as String?)?.isNotEmpty == true)
+      args['channel'] as String,
+    for (final ch in const ['stable', 'beta', 'master', 'main'])
+      if (args.options.contains(ch) && (args[ch] as bool? ?? false)) ch,
+  ];
+  if (selections.isEmpty) return null;
+  if (selections.length > 1) {
+    throw UsageException(
+      'Conflicting channel flags specified (${selections.join(', ')}); pass at most one of --channel, --stable, --beta, --master, or --main.',
+      usage,
+    );
+  }
+  return selections.single;
 }
 
 int? _parseConcurrencyOption(ArgResults? args, [String usage = '']) {
@@ -488,6 +524,7 @@ class _BuildPipelineConfig {
   final bool enableTrace;
   final bool trim;
   final bool stripCache;
+  final String? channel;
   final ProjectProfile profile;
   final PathFilter? pathFilter;
   final int? concurrency;
@@ -498,6 +535,7 @@ class _BuildPipelineConfig {
     required this.enableTrace,
     required this.trim,
     required this.stripCache,
+    required this.channel,
     required this.profile,
     required this.pathFilter,
     required this.concurrency,
@@ -521,6 +559,7 @@ class _BuildPipelineConfig {
       enableTrace: args?['trace'] as bool? ?? false,
       trim: trim,
       stripCache: args?['strip-cache'] as bool? ?? false,
+      channel: _parseChannelOption(args),
       profile: profile,
       pathFilter: parseCliPathFilter(args),
       concurrency: _parseConcurrencyOption(args),
@@ -607,6 +646,7 @@ Future<void> _runBuildPipeline({
         strategy: config.ingestStrategy,
         trim: config.trim,
         stripCache: config.stripCache,
+        channel: config.channel,
         profile: config.profile,
         pathFilter: config.pathFilter,
       );
@@ -620,6 +660,7 @@ Future<void> _runBuildPipeline({
         strategy: config.ingestStrategy,
         trim: config.trim,
         stripCache: config.stripCache,
+        channel: config.channel,
         profile: config.profile,
         filter: config.pathFilter,
       );

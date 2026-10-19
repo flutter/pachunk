@@ -811,5 +811,36 @@ void main() {
       expect(capturedCalls.single, contains('--keep-cas-pool'));
       expect(capturedCalls.single, contains('--concurrency=4'));
     });
+
+    test('33. --stable, --beta, --master, --main, and --channel flags validate conflicts and forward --channel', () async {
+      for (final conflict in [
+        ['--stable', '--beta', '3.44.8'],
+        ['--master', '--main', '3.44.8'],
+        ['--channel=beta', '--stable', '3.44.8'],
+      ]) {
+        final bad = await runExample(conflict);
+        expect(bad.exitCode, equals(1));
+        expect(bad.stderr, contains('Conflicting channel flags'));
+      }
+
+      for (final entry in [
+        (['--stable', '3.44.8'], 'stable'),
+        (['--beta', '3.44.8'], 'beta'),
+        (['--master', '3.44.8'], 'master'),
+        (['--main', '3.44.8'], 'main'),
+        (['--channel=beta', '3.44.8'], 'beta'),
+      ]) {
+        final captured = <List<String>>[];
+        final res = await runExample(
+          entry.$1,
+          includeDryRun: false,
+          packRunner: (packArgs) async {
+            captured.add(packArgs);
+          },
+        );
+        expect(res.exitCode, equals(0), reason: 'stderr: ${res.stderr}');
+        expect(captured.single, contains('--channel=${entry.$2}'));
+      }
+    });
   });
 }

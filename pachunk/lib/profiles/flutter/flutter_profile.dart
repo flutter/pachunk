@@ -181,8 +181,9 @@ class FlutterIngestHooks extends YamlIngestHooks {
   /// `flutter_profile.yaml`.
   static Future<Map<String, dynamic>> extractOrGenerateVersionMetadata(
     Directory root,
-    String version,
-  ) async {
+    String version, {
+    String? channel,
+  }) async {
     final cmd = FlutterProjectProfile
         .yamlProfile
         .spec
@@ -201,6 +202,7 @@ class FlutterIngestHooks extends YamlIngestHooks {
           'PACHUNK_SOURCE_DIR': absRoot.path,
           'PACHUNK_SYNTHETIC_DIR': tmpSynth.path,
           'PACHUNK_VERSION': version,
+          if (channel != null && channel.isNotEmpty) 'PACHUNK_CHANNEL': channel,
           'PACHUNK_STRATEGY': 'sealed',
           'PACHUNK_TRIM': 'true',
           'PACHUNK_STRIP_CACHE': 'false',

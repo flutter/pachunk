@@ -7,6 +7,8 @@ import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
 import 'package:pachunk/src/cli/pack_cli_runner.dart';
+import 'package:pachunk/src/ffi/native_library_loader.dart'
+    show parseRunfilesManifestEntry;
 
 import 'package:pachunk/cas_storage.dart';
 import 'package:pachunk/ci/ci_manifest_builder.dart';
@@ -1306,6 +1308,700 @@ void main() {
       expect(
         lfRegex,
         equals('  // patched\n  if (check || fallback) {\n    run();\n  }\n'),
+      );
+    });
+
+    test('14. extractOrGenerateVersionMetadata repairs 0.0.0-unknown, computes GitTagVersion past dev tags, and resolves channel on detached HEAD', () async {
+      final repoDir = Directory(p.join(tempDir.path, 'git_tag_version_sdk'))
+        ..createSync(recursive: true);
+      Process.runSync('git', [
+        'init',
+        '-b',
+        'master',
+      ], workingDirectory: repoDir.path);
+      Process.runSync('git', [
+        'config',
+        'user.email',
+        'test@flutter.dev',
+      ], workingDirectory: repoDir.path);
+      Process.runSync('git', [
+        'config',
+        'user.name',
+        'Flutter Test',
+      ], workingDirectory: repoDir.path);
+
+      File(p.join(repoDir.path, 'bin', 'internal', 'engine.version'))
+        ..parent.createSync(recursive: true)
+        ..writeAsStringSync('9988776655443322110099887766554433221100\n');
+      File(p.join(repoDir.path, 'bin', 'internal', 'devtools.version'))
+          .writeAsStringSync('2.55.0\n');
+      File(p.join(repoDir.path, 'bin', 'cache', 'dart-sdk', 'version'))
+        ..parent.createSync(recursive: true)
+        ..writeAsStringSync('3.12.0\n');
+
+      // Tagged stable commit: 3.41.5
+      File(p.join(repoDir.path, 'marker.txt')).writeAsStringSync('v1\n');
+      Process.runSync('git', ['add', '.'], workingDirectory: repoDir.path);
+      Process.runSync('git', [
+        'commit',
+        '-m',
+        'Release 3.41.5',
+      ], workingDirectory: repoDir.path);
+      Process.runSync('git', ['tag', '3.41.5'], workingDirectory: repoDir.path);
+      final stableSha =
+          (Process.runSync('git', [
+                    'rev-parse',
+                    'HEAD',
+                  ], workingDirectory: repoDir.path).stdout
+                  as String)
+              .trim();
+
+      // Dev tag 3.42.0-0.2.pre + 3 untagged master commits -> 3.42.0-1.0.pre-3
+      File(p.join(repoDir.path, 'marker.txt')).writeAsStringSync('dev0\n');
+      Process.runSync('git', [
+        'commit',
+        '-am',
+        'dev tag',
+      ], workingDirectory: repoDir.path);
+      Process.runSync('git', [
+        'tag',
+        '3.42.0-0.2.pre',
+      ], workingDirectory: repoDir.path);
+
+      for (var i = 1; i <= 3; i++) {
+        File(p.join(repoDir.path, 'marker.txt')).writeAsStringSync('c$i\n');
+        Process.runSync('git', [
+          'commit',
+          '-am',
+          'master commit $i',
+        ], workingDirectory: repoDir.path);
+      }
+      final masterTipSha =
+          (Process.runSync('git', [
+                    'rev-parse',
+                    'HEAD',
+                  ], workingDirectory: repoDir.path).stdout
+                  as String)
+              .trim();
+
+      // Case A: Detached HEAD on tagged commit with poisoned 0.0.0-unknown + [user-branch]
+      Process.runSync('git', [
+        'checkout',
+        stableSha,
+      ], workingDirectory: repoDir.path);
+      File(p.join(repoDir.path, 'bin', 'cache', 'flutter.version.json'))
+          .writeAsStringSync(
+            jsonEncode({
+              'frameworkVersion': '0.0.0-unknown',
+              'channel': '[user-branch]',
+              'repositoryUrl': 'https://github.com/flutter/flutter.git',
+              'frameworkRevision': stableSha,
+              'frameworkCommitDate': '2026-10-18 10:00:00 -0700',
+              'engineRevision': '9988776655443322110099887766554433221100',
+              'dartSdkVersion': '3.12.0 (build 3.12.0-custom)',
+              'devToolsVersion': '2.55.0',
+              'flutterVersion': '0.0.0-unknown',
+            }),
+          );
+
+      final repairedMeta =
+          await FlutterIngestHooks.extractOrGenerateVersionMetadata(
+            repoDir,
+            stableSha,
+          );
+      expect(repairedMeta['frameworkVersion'], equals('3.41.5'));
+      expect(repairedMeta['flutterVersion'], equals('3.41.5'));
+      expect(repairedMeta['channel'], equals('master'));
+      expect(
+        repairedMeta['dartSdkVersion'],
+        equals('3.12.0 (build 3.12.0-custom)'),
+      );
+
+      // Case B: Detached HEAD 3 commits past 3.42.0-0.2.pre with no cached JSON
+      File(p.join(repoDir.path, 'bin', 'cache', 'flutter.version.json'))
+          .deleteSync();
+      Process.runSync('git', [
+        'checkout',
+        masterTipSha,
+      ], workingDirectory: repoDir.path);
+
+      final computedMeta =
+          await FlutterIngestHooks.extractOrGenerateVersionMetadata(
+            repoDir,
+            masterTipSha,
+          );
+      expect(computedMeta['frameworkVersion'], equals('3.42.0-1.0.pre-3'));
+      expect(computedMeta['flutterVersion'], equals('3.42.0-1.0.pre-3'));
+      expect(computedMeta['channel'], equals('master'));
+      expect(computedMeta['frameworkRevision'], equals(masterTipSha));
+    });
+
+    test('15. shared.bat and shared.sh guard flutter.version.json deletion when .git is absent without corrupting CALL :subroutine', () async {
+      File(p.join(sourceSdkDir.path, 'bin', 'internal', 'shared.sh'))
+          .writeAsStringSync(
+            '#!/usr/bin/env bash\n'
+            'if [[ ! -e "\$FLUTTER_ROOT/.git" ]]; then\n'
+            '  exit 1\n'
+            'fi\n'
+            '  rm -f "\$FLUTTER_ROOT/version"\n'
+            '  rm -f "\$FLUTTER_ROOT/bin/cache/flutter.version.json"\n',
+          );
+      File(p.join(sourceSdkDir.path, 'bin', 'internal', 'shared.bat'))
+          .writeAsStringSync(
+            '@ECHO off\r\n'
+            ':acquire_lock\r\n'
+            '  CALL :subroutine %* 2>&3 9> "%cache_dir%\\flutter.bat.lock" || GOTO acquire_lock\r\n'
+            '  GOTO :after_subroutine\r\n'
+            ':subroutine\r\n'
+            '  IF NOT EXIST "%FLUTTER_ROOT%\\.git" (\r\n'
+            '    EXIT /B 1\r\n'
+            '  )\r\n'
+            '  CALL :do_ensure_engine_version\r\n'
+            '  :do_snapshot\r\n'
+            '    IF EXIST "%FLUTTER_ROOT%\\version" DEL "%FLUTTER_ROOT%\\version"\r\n'
+            '    IF EXIST "%FLUTTER_ROOT%\\bin\\cache\\flutter.version.json" DEL "%FLUTTER_ROOT%\\bin\\cache\\flutter.version.json"\r\n',
+          );
+
+      final dbPath = p.join(tempDir.path, 'manifest_shared_guards.db');
+      final packPath = p.join(tempDir.path, 'shared_guards.pack');
+      final builder = CiManifestBuilder(casPool: casPool, trim: true);
+      await builder.buildManifest(
+        sourceDir: sourceSdkDir,
+        version: '3.44.8',
+        outputDbPath: dbPath,
+        outputPackPath: packPath,
+      );
+
+      final targetSdkDir = Directory(
+        p.join(tempDir.path, 'recon_shared_guards'),
+      )..createSync(recursive: true);
+      final upgrade = await ZeroCasEngine().upgrade(
+        targetDir: targetSdkDir,
+        targetManifest: ManifestConverter.load(dbPath),
+        localPackFile: File(packPath),
+      );
+      expect(upgrade.isSuccess, isTrue);
+
+      final patchedSh = File(
+        p.join(targetSdkDir.path, 'bin', 'internal', 'shared.sh'),
+      ).readAsStringSync();
+      expect(
+        patchedSh,
+        contains(
+          r'if [[ -e "$FLUTTER_ROOT/.git" ]]; then rm -f "$FLUTTER_ROOT/bin/cache/flutter.version.json"; fi',
+        ),
+      );
+
+      final patchedBat = File(
+        p.join(targetSdkDir.path, 'bin', 'internal', 'shared.bat'),
+      ).readAsStringSync();
+      expect(
+        patchedBat,
+        contains(
+          r'  CALL :subroutine %* 2>&3 9> "%cache_dir%\flutter.bat.lock" || GOTO acquire_lock',
+        ),
+      );
+      expect(
+        patchedBat,
+        contains(
+          ':subroutine\r\n'
+          '  REM TRUNCATED_GIT_BYPASS\r\n'
+          '  IF EXIST "%FLUTTER_ROOT%\\bin\\cache\\flutter.version.json" IF EXIST "%FLUTTER_ROOT%\\bin\\cache\\flutter_tools.snapshot" EXIT /B 0\r\n',
+        ),
+      );
+      expect(
+        patchedBat,
+        contains(
+          r'IF EXIST "%FLUTTER_ROOT%\.git" IF EXIST "%FLUTTER_ROOT%\bin\cache\flutter.version.json" DEL "%FLUTTER_ROOT%\bin\cache\flutter.version.json"',
+        ),
+      );
+    });
+
+    test('16. Real Flutter SDK flutter_tools overlay compilation has no host file:// URIs and preserves version without .git', () async {
+      final hostFlutter = Directory('/opt/flutter/stable');
+      if (!hostFlutter.existsSync()) {
+        markTestSkipped('Host Flutter SDK not present at /opt/flutter/stable');
+        return;
+      }
+
+      // Run prepareIngestItems directly against read-only /opt/flutter/stable!
+      // Because /opt/flutter/stable is read-only, this also proves at the OS level
+      // that text_patches + compile_flutter_tools_dill never mutate sourceDir.
+      final synthDir = Directory(p.join(tempDir.path, 'real_flutter_synth'))
+        ..createSync(recursive: true);
+      final relMap = <String, FileSystemEntity>{};
+      final items = await FlutterProjectProfile.yamlProfile.ingestHooks
+          .prepareIngestItems(
+            sourceDir: hostFlutter,
+            scannedEntities: [
+              File(
+                p.join(
+                  hostFlutter.path,
+                  'packages',
+                  'flutter_tools',
+                  'lib',
+                  'src',
+                  'version.dart',
+                ),
+              ),
+              File(p.join(hostFlutter.path, 'bin', 'flutter')),
+              File(p.join(hostFlutter.path, 'bin', 'internal', 'shared.sh')),
+              File(
+                p.join(
+                  hostFlutter.path,
+                  'bin',
+                  'internal',
+                  'update_engine_version.sh',
+                ),
+              ),
+            ],
+            version: '3.43.0-1.0.pre-12',
+            channel: 'master',
+            trim: true,
+            stripCache: false,
+            strategy: IngestStrategy.sealed,
+            ensureSyntheticDir: () => synthDir,
+          );
+      for (final it in items) {
+        relMap[it.manifestRelPath] = it.entity;
+      }
+
+      final compiledDill = File(
+        p.join(synthDir.path, 'bin', 'cache', 'flutter_tools.dill'),
+      );
+      expect(compiledDill.existsSync(), isTrue);
+      expect(compiledDill.lengthSync(), greaterThan(1024 * 1024));
+      final dillLatin1 = latin1.decode(compiledDill.readAsBytesSync());
+      expect(dillLatin1, isNot(contains(hostFlutter.path)));
+      expect(dillLatin1, isNot(contains(synthDir.path)));
+      expect(dillLatin1, isNot(contains('pachunk_vroot_')));
+
+      // Create a dummy parent git repo to verify git-less SDK never climbs into parent .git!
+      final parentGitRepo = Directory(p.join(tempDir.path, 'app_monorepo'))
+        ..createSync(recursive: true);
+      Process.runSync('git', [
+        'init',
+        '-b',
+        'main',
+      ], workingDirectory: parentGitRepo.path);
+      Process.runSync('git', [
+        'config',
+        'user.email',
+        'app@example.com',
+      ], workingDirectory: parentGitRepo.path);
+      Process.runSync('git', [
+        'config',
+        'user.name',
+        'App Author',
+      ], workingDirectory: parentGitRepo.path);
+      File(p.join(parentGitRepo.path, 'README.md')).writeAsStringSync('app\n');
+      Process.runSync('git', [
+        'add',
+        '.',
+      ], workingDirectory: parentGitRepo.path);
+      Process.runSync('git', [
+        'commit',
+        '-m',
+        'Unrelated parent app commit',
+      ], workingDirectory: parentGitRepo.path);
+      final parentAppSha =
+          (Process.runSync('git', [
+                    'rev-parse',
+                    'HEAD',
+                  ], workingDirectory: parentGitRepo.path).stdout
+                  as String)
+              .trim();
+
+      final extractedSdk = Directory(
+        p.join(parentGitRepo.path, 'vendor', 'flutter_sdk'),
+      )..createSync(recursive: true);
+      Directory(p.join(extractedSdk.path, 'bin', 'internal'))
+          .createSync(recursive: true);
+      Directory(p.join(extractedSdk.path, 'bin', 'cache'))
+          .createSync(recursive: true);
+
+      // Populate stubs, patched launchers, cache stamps, and compiled patched dill
+      File(p.join(extractedSdk.path, 'dev', '.dartignore'))
+        ..parent.createSync(recursive: true)
+        ..writeAsStringSync('');
+      File(p.join(extractedSdk.path, 'examples', '.dartignore'))
+        ..parent.createSync(recursive: true)
+        ..writeAsStringSync('');
+      for (final stampName in [
+        'engine.stamp',
+        'engine_stamp.json',
+        'flutter_sdk.stamp',
+        'material_fonts.stamp',
+      ]) {
+        final sf = File(p.join(hostFlutter.path, 'bin', 'cache', stampName));
+        if (sf.existsSync()) {
+          sf.copySync(p.join(extractedSdk.path, 'bin', 'cache', stampName));
+        }
+      }
+      File(relMap['bin/flutter']!.path)
+          .copySync(p.join(extractedSdk.path, 'bin', 'flutter'));
+      Process.runSync('chmod', [
+        '+x',
+        p.join(extractedSdk.path, 'bin', 'flutter'),
+      ]);
+      for (final entity in Directory(
+        p.join(hostFlutter.path, 'bin', 'internal'),
+      ).listSync()) {
+        if (entity is File) {
+          final name = p.basename(entity.path);
+          final patched = relMap['bin/internal/$name'];
+          File(patched?.path ?? entity.path)
+              .copySync(p.join(extractedSdk.path, 'bin', 'internal', name));
+        }
+      }
+      Link(p.join(extractedSdk.path, 'bin', 'cache', 'dart-sdk'))
+          .createSync(p.join(hostFlutter.path, 'bin', 'cache', 'dart-sdk'));
+      Link(p.join(extractedSdk.path, 'packages'))
+          .createSync(p.join(hostFlutter.path, 'packages'));
+      compiledDill.copySync(
+        p.join(extractedSdk.path, 'bin', 'cache', 'flutter_tools.dill'),
+      );
+
+      // Synthesize flutter.version.json directly via generate_flutter_version_json on git-less extractedSdk
+      final verJsonFile = File(
+        p.join(extractedSdk.path, 'bin', 'cache', 'flutter.version.json'),
+      );
+      final synthMeta =
+          await FlutterIngestHooks.extractOrGenerateVersionMetadata(
+            extractedSdk,
+            '3.43.0-1.0.pre-12',
+            channel: 'master',
+          );
+      verJsonFile.writeAsStringSync(
+        const JsonEncoder.withIndent('  ').convert(synthMeta),
+      );
+
+      final warmed = await FlutterClientHooks.warmupFlutterToolsSnapshot(
+        targetDir: extractedSdk,
+      );
+      expect(warmed, isTrue);
+
+      // Run `flutter --version` TWICE in a row to verify 1st run neither deletes nor poisons flutter.version.json!
+      final run1 = Process.runSync(
+        p.join(extractedSdk.path, 'bin', 'flutter'),
+        ['--version', '--suppress-analytics'],
+        workingDirectory: parentGitRepo.path,
+      );
+      expect(
+        run1.exitCode,
+        equals(0),
+        reason: 'stdout: ${run1.stdout}\nstderr: ${run1.stderr}',
+      );
+      expect(
+        run1.stdout.toString(),
+        contains(
+          'Flutter 3.43.0-1.0.pre-12 • channel master • https://github.com/flutter/flutter.git',
+        ),
+      );
+      expect(run1.stdout.toString(), isNot(contains('(unknown)')));
+      expect(run1.stdout.toString(), contains('ago)'));
+      expect(
+        run1.stdout.toString(),
+        isNot(contains(parentAppSha.substring(0, 10))),
+      );
+
+      final run2 = Process.runSync(
+        p.join(extractedSdk.path, 'bin', 'flutter'),
+        ['--version', '--machine', '--suppress-analytics'],
+        workingDirectory: parentGitRepo.path,
+      );
+      expect(
+        run2.exitCode,
+        equals(0),
+        reason: 'stdout: ${run2.stdout}\nstderr: ${run2.stderr}',
+      );
+      final machineJson =
+          jsonDecode(run2.stdout.toString()) as Map<String, dynamic>;
+      expect(machineJson['frameworkVersion'], equals('3.43.0-1.0.pre-12'));
+      expect(machineJson['channel'], equals('master'));
+      expect(verJsonFile.existsSync(), isTrue);
+    });
+
+    test('17. Slash branches, explicit channels, engineCommitDate, multi-branch detached HEAD, and git-less 0.0.0-unknown repair', () async {
+      final repo = Directory(p.join(tempDir.path, 'channel_edge_cases_sdk'))
+        ..createSync(recursive: true);
+      Process.runSync('git', [
+        'init',
+        '-b',
+        'master',
+      ], workingDirectory: repo.path);
+      Process.runSync('git', [
+        'config',
+        'user.email',
+        'test@flutter.dev',
+      ], workingDirectory: repo.path);
+      Process.runSync('git', [
+        'config',
+        'user.name',
+        'Flutter Test',
+      ], workingDirectory: repo.path);
+      File(p.join(repo.path, 'bin', 'cache', 'engine_stamp.json'))
+        ..parent.createSync(recursive: true)
+        ..writeAsStringSync(
+          jsonEncode({
+            'git_revision': '11223344556677889900aabbccddeeff00112233',
+            'git_revision_date': '2026-10-07T11:09:12-06:00',
+            'content_hash': 'ffeeddccbbaa99887766554433221100ffeeddcc',
+          }),
+        );
+
+      // Historical master commit with dev tag 3.41.0-0.0.pre
+      File(p.join(repo.path, 'f.txt')).writeAsStringSync('c1\n');
+      Process.runSync('git', ['add', '.'], workingDirectory: repo.path);
+      Process.runSync('git', [
+        'commit',
+        '-m',
+        'dev base',
+      ], workingDirectory: repo.path);
+      Process.runSync('git', [
+        'tag',
+        '3.41.0-0.0.pre',
+      ], workingDirectory: repo.path);
+      final oldMasterSha =
+          (Process.runSync('git', [
+                    'rev-parse',
+                    'HEAD',
+                  ], workingDirectory: repo.path).stdout
+                  as String)
+              .trim();
+
+      // Advance branch off into origin/stable and origin/beta
+      File(p.join(repo.path, 'f.txt')).writeAsStringSync('stable_release\n');
+      Process.runSync('git', [
+        'commit',
+        '-am',
+        'stable tip',
+      ], workingDirectory: repo.path);
+      final stableTip =
+          (Process.runSync('git', [
+                    'rev-parse',
+                    'HEAD',
+                  ], workingDirectory: repo.path).stdout
+                  as String)
+              .trim();
+      Process.runSync('git', [
+        'update-ref',
+        'refs/remotes/origin/stable',
+        stableTip,
+      ], workingDirectory: repo.path);
+
+      File(p.join(repo.path, 'f.txt')).writeAsStringSync('beta_release\n');
+      Process.runSync('git', [
+        'commit',
+        '-am',
+        'beta tip',
+      ], workingDirectory: repo.path);
+      final betaTip =
+          (Process.runSync('git', [
+                    'rev-parse',
+                    'HEAD',
+                  ], workingDirectory: repo.path).stdout
+                  as String)
+              .trim();
+      Process.runSync('git', [
+        'update-ref',
+        'refs/remotes/origin/beta',
+        betaTip,
+      ], workingDirectory: repo.path);
+
+      File(p.join(repo.path, 'f.txt')).writeAsStringSync('master_head\n');
+      Process.runSync('git', [
+        'commit',
+        '-am',
+        'master tip',
+      ], workingDirectory: repo.path);
+      final masterTip =
+          (Process.runSync('git', [
+                    'rev-parse',
+                    'HEAD',
+                  ], workingDirectory: repo.path).stdout
+                  as String)
+              .trim();
+      Process.runSync('git', [
+        'update-ref',
+        'refs/remotes/origin/master',
+        masterTip,
+      ], workingDirectory: repo.path);
+
+      // 1. Detached HEAD at exact tips resolves stable / beta / master accurately
+      Process.runSync('git', [
+        'checkout',
+        stableTip,
+      ], workingDirectory: repo.path);
+      final atStable =
+          await FlutterIngestHooks.extractOrGenerateVersionMetadata(
+            repo,
+            '3.41.5',
+          );
+      expect(atStable['channel'], equals('stable'));
+      expect(atStable['engineCommitDate'], equals('2026-10-07 17:09:12.000Z'));
+
+      Process.runSync('git', [
+        'checkout',
+        betaTip,
+      ], workingDirectory: repo.path);
+      final atBeta = await FlutterIngestHooks.extractOrGenerateVersionMetadata(
+        repo,
+        '3.42.0-0.1.pre',
+      );
+      expect(atBeta['channel'], equals('beta'));
+
+      // 2. Detached HEAD at historical commit contained in BOTH origin/stable AND origin/master resolves master (not stable!)
+      Process.runSync('git', [
+        'checkout',
+        oldMasterSha,
+      ], workingDirectory: repo.path);
+      final atOldMaster =
+          await FlutterIngestHooks.extractOrGenerateVersionMetadata(
+            repo,
+            '3.41.0-0.0.pre',
+          );
+      expect(atOldMaster['channel'], equals('master'));
+
+      // 3. Slash branch name with cached [user-branch] does not crash or leak branch name, unless explicit channel passed
+      Process.runSync('git', [
+        'checkout',
+        '-b',
+        'feature/slash/test',
+      ], workingDirectory: repo.path);
+      File(p.join(repo.path, 'bin', 'cache', 'flutter.version.json'))
+          .writeAsStringSync(
+            jsonEncode({
+              'frameworkVersion': '0.0.0-unknown',
+              'channel': '[user-branch]',
+              'repositoryUrl': 'https://github.com/flutter/flutter.git',
+              'frameworkRevision': oldMasterSha,
+              'frameworkCommitDate': '2026-10-01 00:00:00 +0000',
+              'engineRevision': '11223344556677889900aabbccddeeff00112233',
+              'dartSdkVersion': '3.12.0',
+              'devToolsVersion': '2.55.0',
+              'flutterVersion': '0.0.0-unknown',
+            }),
+          );
+      final slashRedacted =
+          await FlutterIngestHooks.extractOrGenerateVersionMetadata(
+            repo,
+            '3.41.0-0.0.pre',
+          );
+      expect(slashRedacted['channel'], equals('[user-branch]'));
+      expect(
+        slashRedacted['engineCommitDate'],
+        equals('2026-10-07 17:09:12.000Z'),
+      );
+
+      final slashOverridden =
+          await FlutterIngestHooks.extractOrGenerateVersionMetadata(
+            repo,
+            '3.41.0-0.0.pre',
+            channel: 'beta',
+          );
+      expect(slashOverridden['channel'], equals('beta'));
+
+      // 4. Git-less directory with poisoned 0.0.0-unknown repairs version WITHOUT wiping valid frameworkRevision
+      Directory(p.join(repo.path, '.git')).deleteSync(recursive: true);
+      final gitlessRepaired =
+          await FlutterIngestHooks.extractOrGenerateVersionMetadata(
+            repo,
+            '3.41.5',
+            channel: 'stable',
+          );
+      expect(gitlessRepaired['frameworkVersion'], equals('3.41.5'));
+      expect(gitlessRepaired['flutterVersion'], equals('3.41.5'));
+      expect(gitlessRepaired['frameworkRevision'], equals(oldMasterSha));
+      expect(gitlessRepaired['channel'], equals('stable'));
+    });
+
+    test('18. Deterministic zero-file-URI flutter_tools.dill compilation, run/run_windows helper parity, and Bazel 7.4+ runfiles unescaping', () async {
+      // 1. Verify run: and run_windows: in flutter_profile.yaml embed byte-identical Dart helpers with valid PowerShell closure
+      for (final cmdName in [
+        'generate_flutter_version_json',
+        'compile_flutter_tools_dill',
+      ]) {
+        final cmd = FlutterProjectProfile
+            .yamlProfile
+            .spec
+            .trimMutations
+            .preIngestCommands
+            .firstWhere((c) => c.name == cmdName);
+        final posixMatch = RegExp(r"<<'DART_EOF'\n([\s\S]*?)\nDART_EOF\n")
+            .firstMatch(cmd.run);
+        final winMatch = RegExp(r"@'\n([\s\S]*?)\n'@\n")
+            .firstMatch(cmd.runWindows ?? '');
+        expect(posixMatch, isNotNull, reason: 'Missing DART_EOF in $cmdName');
+        expect(
+          winMatch,
+          isNotNull,
+          reason: 'Missing column-0 PowerShell here-string in $cmdName',
+        );
+        expect(winMatch!.group(1), equals(posixMatch!.group(1)));
+      }
+
+      // 2. Compile identical source across two distinct temp directories (including spaces) and verify byte-identical output + zero host file:// URIs
+      Uint8List? firstDill;
+      for (final dirName in ['synth_alpha', 'synth beta with spaces 999']) {
+        final synth = Directory(p.join(tempDir.path, dirName))
+          ..createSync(recursive: true);
+        await FlutterProjectProfile.yamlProfile.ingestHooks.prepareIngestItems(
+          sourceDir: sourceSdkDir,
+          scannedEntities: [
+            File(
+              p.join(
+                sourceSdkDir.path,
+                'packages',
+                'flutter_tools',
+                'bin',
+                'flutter_tools.dart',
+              ),
+            ),
+          ],
+          version: '3.44.8',
+          trim: true,
+          stripCache: false,
+          strategy: IngestStrategy.sealed,
+          ensureSyntheticDir: () => synth,
+        );
+        final bytes = File(
+          p.join(synth.path, 'bin', 'cache', 'flutter_tools.dill'),
+        ).readAsBytesSync();
+        final text = latin1.decode(bytes);
+        final fileUris = RegExp(r'file:///[A-Za-z0-9_./~:-]{1,80}')
+            .allMatches(text)
+            .map((m) => m.group(0)!)
+            .where((u) => !u.startsWith('file:///80443'))
+            .toList();
+        expect(fileUris, isEmpty);
+        expect(text, isNot(contains(tempDir.path)));
+        expect(text, isNot(contains('pachunk_vroot_')));
+        if (firstDill == null) {
+          firstDill = bytes;
+        } else {
+          expect(bytes, equals(firstDill));
+        }
+      }
+
+      // 3. Verify Bazel >=7.4 space-prefixed escaped runfiles manifest parsing (\s, \n, \b, and \bs order safety)
+      expect(
+        parseRunfilesManifestEntry(
+          '_main/pachunk/lib/profiles/flutter/flutter_profile.yaml /abs/path/flutter_profile.yaml',
+        ),
+        equals((
+          key: '_main/pachunk/lib/profiles/flutter/flutter_profile.yaml',
+          target: '/abs/path/flutter_profile.yaml',
+        )),
+      );
+      expect(
+        parseRunfilesManifestEntry(
+          r' _main/dir\swith\sspace/file.yaml C:\bUsers\bJohn\sDoe\bfoo\bs\bfile.yaml',
+        ),
+        equals((
+          key: '_main/dir with space/file.yaml',
+          target: r'C:\Users\John Doe\foo\s\file.yaml',
+        )),
       );
     });
   });

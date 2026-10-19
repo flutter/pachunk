@@ -127,6 +127,7 @@ class CiManifestBuilder {
   final IngestStrategy strategy;
   final bool trim;
   final bool stripCache;
+  final String? channel;
   final ProjectProfile? _profile;
   final PathFilter? pathFilter;
 
@@ -145,6 +146,7 @@ class CiManifestBuilder {
     this.strategy = IngestStrategy.sealed,
     this.trim = false,
     this.stripCache = false,
+    this.channel,
     this._profile,
     this.pathFilter,
   }) {
@@ -623,6 +625,7 @@ class CiManifestBuilder {
     IngestStrategy? strategy,
     bool? trim,
     bool? stripCache,
+    String? channel,
     ProjectProfile? profile,
     PathFilter? filter,
     List<String>? aliases,
@@ -634,6 +637,7 @@ class CiManifestBuilder {
     final effectiveStrategy = strategy ?? this.strategy;
     final effectiveTrim = trim ?? this.trim;
     final effectiveStripCache = stripCache ?? this.stripCache;
+    final effectiveChannel = channel ?? this.channel;
     final effectiveFilter = filter ?? pathFilter;
     final effectiveProfile = _resolveProfile(
       sourceDir,
@@ -664,6 +668,7 @@ class CiManifestBuilder {
       final items = await _scanAndPrepareItems(
         sourceDir: sourceDir,
         version: version,
+        effectiveChannel: effectiveChannel,
         effectiveTrim: effectiveTrim,
         effectiveStripCache: effectiveStripCache,
         effectiveStrategy: effectiveStrategy,
@@ -768,6 +773,7 @@ class CiManifestBuilder {
   Future<List<IngestFileItem>> _scanAndPrepareItems({
     required Directory sourceDir,
     required String version,
+    String? effectiveChannel,
     required bool effectiveTrim,
     required bool effectiveStripCache,
     required IngestStrategy effectiveStrategy,
@@ -802,6 +808,7 @@ class CiManifestBuilder {
       sourceDir: sourceDir,
       scannedEntities: scannedEntities,
       version: version,
+      channel: effectiveChannel,
       trim: effectiveTrim,
       stripCache: effectiveStripCache,
       strategy: effectiveStrategy,

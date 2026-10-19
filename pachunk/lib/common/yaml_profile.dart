@@ -1446,6 +1446,7 @@ class YamlIngestHooks implements IngestHooks {
     required bool stripCache,
     required IngestStrategy strategy,
     required Directory Function() ensureSyntheticDir,
+    String? channel,
   }) async {
     final prefixLength = IngestHooks.sourcePrefixLength(sourceDir);
     final relPathToEntity = <String, FileSystemEntity>{};
@@ -1478,6 +1479,7 @@ class YamlIngestHooks implements IngestHooks {
       await _runPreIngestCommands(
         sourceDir: sourceDir,
         version: version,
+        channel: channel,
         trim: trim,
         stripCache: stripCache,
         strategy: strategy,
@@ -1616,6 +1618,7 @@ class YamlIngestHooks implements IngestHooks {
   Future<void> _runPreIngestCommands({
     required Directory sourceDir,
     required String version,
+    String? channel,
     required bool trim,
     required bool stripCache,
     required IngestStrategy strategy,
@@ -1639,6 +1642,7 @@ class YamlIngestHooks implements IngestHooks {
         absSourceDir: absSourceDir,
         absSyntheticDir: absSyntheticDir,
         version: version,
+        channel: channel,
         trim: trim,
         stripCache: stripCache,
         strategy: strategy,
@@ -1652,6 +1656,7 @@ class YamlIngestHooks implements IngestHooks {
     required Directory absSourceDir,
     required Directory absSyntheticDir,
     required String version,
+    String? channel,
     required bool trim,
     required bool stripCache,
     required IngestStrategy strategy,
@@ -1671,6 +1676,7 @@ class YamlIngestHooks implements IngestHooks {
           'PACHUNK_SOURCE_DIR': absSourceDir.path,
           'PACHUNK_SYNTHETIC_DIR': absSyntheticDir.path,
           'PACHUNK_VERSION': version,
+          if (channel != null && channel.isNotEmpty) 'PACHUNK_CHANNEL': channel,
           'PACHUNK_STRATEGY': strategy.name,
           'PACHUNK_TRIM': trim.toString(),
           'PACHUNK_STRIP_CACHE': stripCache.toString(),

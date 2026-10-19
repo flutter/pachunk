@@ -854,6 +854,11 @@ class FlutterPrecacher {
     final validRef = _validateCheckoutRef(checkoutRef);
     final previousEngineRev =
         _readCachedEngineRevision(sdkDir) ?? _readSourceEngineRevision(sdkDir);
+    await _tryFetchTagsIfRemoteConfigured(
+      sdkDir: sdkDir,
+      runner: runner,
+      progress: progress,
+    );
     progress?.log('🌿 [FlutterPrecacher] Checking out git ref: $validRef');
 
     final gitResult = await runner('git', [
@@ -899,6 +904,56 @@ class FlutterPrecacher {
         } catch (_) {}
       }
     }
+  }
+
+  /// Fetches upstream git tags when [sdkDir] has a configured git remote so
+  /// detached-HEAD checkouts compute accurate `GitTagVersion` strings instead
+  /// of `0.0.0-unknown` or stale release tags.
+  static Future<void> _tryFetchTagsIfRemoteConfigured({
+    required Directory sdkDir,
+    required ProcessRunner runner,
+    required ProgressViewModel? progress,
+  }) async {
+    if (FileSystemEntity.typeSync(p.join(sdkDir.path, '.git')) ==
+        FileSystemEntityType.notFound) {
+      return;
+    }
+
+    String? targetRemote;
+    try {
+      final remoteRes = await runner('git', [
+        'remote',
+      ], workingDirectory: sdkDir.path);
+      if (remoteRes.exitCode != 0) return;
+      final remotes = const LineSplitter()
+          .convert(remoteRes.stdout.toString())
+          .map((s) => s.trim())
+          .where((s) => s.isNotEmpty)
+          .toList();
+      if (remotes.isEmpty) return;
+      if (remotes.contains('origin')) {
+        targetRemote = 'origin';
+      } else if (remotes.contains('upstream')) {
+        targetRemote = 'upstream';
+      } else {
+        targetRemote = remotes.first;
+      }
+    } catch (_) {
+      return;
+    }
+
+    progress?.log(
+      '🏷️  [FlutterPrecacher] Fetching upstream git tags from $targetRemote...',
+    );
+    try {
+      await runner('git', [
+        'fetch',
+        '--tags',
+        '--force',
+        '--quiet',
+        targetRemote,
+      ], workingDirectory: sdkDir.path);
+    } catch (_) {}
   }
 
   static Future<bool> _bootstrapAndRunStandardPrecache({

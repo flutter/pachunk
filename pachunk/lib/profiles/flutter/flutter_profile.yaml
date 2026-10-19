@@ -298,8 +298,11 @@ filters:
     - "packages/*/example/**"
     - "packages/flutter_tools/{doc,tool}/**"
     - "packages/*/gradle/*/test/**"
+    # Drop all top-level entries except LICENSE, pubspec.{yaml,lock}, version, dev/, examples/, bin/, and packages/.
     - "re:^(?!LICENSE$|pubspec\\.yaml$|pubspec\\.lock$|version$|dev(?:/\\.dartignore)?$|examples(?:/\\.dartignore)?$|bin(?:/|$)|packages(?:/|$)).*"
+    # Under bin/, drop subdirectories other than bin/internal/ and bin/cache/ (e.g. bin/mingit/).
     - "re:^bin/(?!internal(?:/|$)|cache(?:/|$))[^/]+/.+"
+    # Under packages/, drop everything except analysis_options.yaml and the 7 core SDK packages.
     - "re:^packages/(?!analysis_options\\.yaml$|(?:flutter|flutter_tools|flutter_localizations|flutter_test|flutter_driver|integration_test|flutter_web_plugins)(?:/|$)).+"
 
   client_default: [".git/**", ".tmp_*", ".old_*", "*.pack", "manifest_*.db"]
@@ -315,6 +318,7 @@ trim_mutations:
           with: |
             # TRUNCATED_FALLBACK_CHECK
             elif [ -f "$FLUTTER_ROOT/bin/internal/engine.version" ]; then
+        # Matches: if [[ "$1" == "--indexing" ]]; then
         - regex: '([ \t]*)if\s+\[\[?\s*"?\$1"?\s*={1,2}\s*"--indexing"\s*\]\]?;\s*then'
           with: |
             $1# TRUNCATED_FALLBACK_CHECK
@@ -334,10 +338,16 @@ trim_mutations:
               if [[ -f "$FLUTTER_ROOT/bin/cache/flutter.version.json" && -f "$FLUTTER_ROOT/bin/cache/flutter_tools.snapshot" ]]; then
                 exit 0
               fi
+        # Matches: if [[ ! -e "$FLUTTER_ROOT/.git" ]]; then
         - regex: '([ \t]*)if\s+\[\[?\s*!\s*-e\s*"?\$FLUTTER_ROOT/\.git"?\s*\]\]?;\s*then'
           with: |
             $1# TRUNCATED_GIT_BYPASS
             $1if [[ ! -e "$FLUTTER_ROOT/.git" && ! -f "$FLUTTER_ROOT/bin/cache/flutter.version.json" ]]; then
+        # Matches: rm -f "$FLUTTER_ROOT/bin/cache/flutter.version.json"
+        - regex: '([ \t]*)rm\s+-f\s+"\$FLUTTER_ROOT/bin/cache/flutter\.version\.json"'
+          with: |
+            $1# TRUNCATED_GIT_BYPASS
+            $1if [[ -e "$FLUTTER_ROOT/.git" ]]; then rm -f "$FLUTTER_ROOT/bin/cache/flutter.version.json"; fi
     - path: bin/internal/update_engine_version.ps1
       skip_if_contains: "# TRUNCATED_FALLBACK_CHECK"
       replacements:
@@ -345,6 +355,7 @@ trim_mutations:
           with: |
             elseif (Test-Path "$flutterRoot\bin\internal\engine.version") {
               # TRUNCATED_FALLBACK_CHECK
+        # Matches: if ($args[0] -eq "--indexing") {
         - regex: '([ \t]*)if\s*\(\s*\$args\[0\]\s*-eq\s*"--indexing"\s*\)\s*\{'
           with: |
             $1# TRUNCATED_FALLBACK_CHECK
@@ -356,6 +367,7 @@ trim_mutations:
     - path: bin/flutter.bat
       skip_if_contains: "REM TRUNCATED_GIT_BYPASS"
       replacements:
+        # Matches (case-insensitive): if not exist "%flutter_root%\.git" (
         - regex: '([ \t]*)[iI][fF]\s+[nN][oO][tT]\s+[eE][xX][iI][sS][tT]\s+"?%[fF][lL][uU][tT][tT][eE][rR]_[rR][oO][oO][tT]%[\\\/]\.git"?\s*\('
           with: |
             $1REM TRUNCATED_GIT_BYPASS
@@ -363,6 +375,7 @@ trim_mutations:
     - path: bin/flutter-dev.bat
       skip_if_contains: "REM TRUNCATED_GIT_BYPASS"
       replacements:
+        # Matches (case-insensitive): if not exist "%flutter_root%\.git" (
         - regex: '([ \t]*)[iI][fF]\s+[nN][oO][tT]\s+[eE][xX][iI][sS][tT]\s+"?%[fF][lL][uU][tT][tT][eE][rR]_[rR][oO][oO][tT]%[\\\/]\.git"?\s*\('
           with: |
             $1REM TRUNCATED_GIT_BYPASS
@@ -370,20 +383,76 @@ trim_mutations:
     - path: bin/internal/shared.bat
       skip_if_contains: "REM TRUNCATED_GIT_BYPASS"
       replacements:
-        - regex: '([ \t]*):subroutine\b'
+        # Matches label: :subroutine
+        - regex: '^([ \t]*):subroutine\b'
           first_only: true
           with: |
             $1:subroutine
             $1  REM TRUNCATED_GIT_BYPASS
             $1  IF EXIST "%FLUTTER_ROOT%\bin\cache\flutter.version.json" IF EXIST "%FLUTTER_ROOT%\bin\cache\flutter_tools.snapshot" EXIT /B 0
+        # Matches (case-insensitive): if not exist "%flutter_root%\.git" (
         - regex: '([ \t]*)[iI][fF]\s+[nN][oO][tT]\s+[eE][xX][iI][sS][tT]\s+"?%[fF][lL][uU][tT][tT][eE][rR]_[rR][oO][oO][tT]%[\\\/]\.git"?\s*\('
           with: |
             $1REM TRUNCATED_GIT_BYPASS
             $1IF NOT EXIST "%FLUTTER_ROOT%\.git" IF NOT EXIST "%FLUTTER_ROOT%\bin\cache\flutter.version.json" (
+        # Matches (case-insensitive): call :do_ensure_engine_version
         - regex: '([ \t]*)[cC][aA][lL][lL]\s+:do_ensure_engine_version\b'
           with: |
             $1REM TRUNCATED_GIT_BYPASS
             $1IF NOT EXIST "%FLUTTER_ROOT%\bin\cache\flutter.version.json" CALL :do_ensure_engine_version
+        # Matches (case-insensitive): if exist "%flutter_root%\bin\cache\flutter.version.json" del "%flutter_root%\bin\cache\flutter.version.json"
+        - regex: '([ \t]*)[iI][fF]\s+[eE][xX][iI][sS][tT]\s+"%[fF][lL][uU][tT][tT][eE][rR]_[rR][oO][oO][tT]%\\bin\\cache\\flutter\.version\.json"\s+[dD][eE][lL]\s+"%[fF][lL][uU][tT][tT][eE][rR]_[rR][oO][oO][tT]%\\bin\\cache\\flutter\.version\.json"'
+          with: |
+            $1REM TRUNCATED_GIT_BYPASS
+            $1IF EXIST "%FLUTTER_ROOT%\.git" IF EXIST "%FLUTTER_ROOT%\bin\cache\flutter.version.json" DEL "%FLUTTER_ROOT%\bin\cache\flutter.version.json"
+    - path: packages/flutter_tools/lib/src/version.dart
+      skip_if_contains: "// TRUNCATED_GIT_BYPASS"
+      replacements:
+        # Matches: FlutterVersion fetchTagsAndGetVersion({SystemClock clock = const SystemClock()}) {
+        - regex: '(\n[ \t]*FlutterVersion\s+fetchTagsAndGetVersion\b[\s\S]*?\)\s*\{)'
+          first_only: true
+          with: |
+            $1
+                // TRUNCATED_GIT_BYPASS
+                final String gitPath = fs.path.join(flutterRoot, '.git');
+                if (!fs.directory(gitPath).existsSync() && !fs.file(gitPath).existsSync()) {
+                  return this;
+                }
+        # Matches: String _getTimeSinceCommit({String? revision}) {
+        - regex: '(\n[ \t]*String\s+_getTimeSinceCommit\b[\s\S]*?\)\s*\{)'
+          first_only: true
+          with: |
+            $1
+                // TRUNCATED_GIT_BYPASS
+                final String gitPath = fs.path.join(flutterRoot, '.git');
+                if (!fs.directory(gitPath).existsSync() && !fs.file(gitPath).existsSync()) {
+                  final String? dateStr = (revision == null ? frameworkCommitDate : engineCommitDate) ?? frameworkCommitDate;
+                  final DateTime? parsed = dateStr == null ? null : DateTime.tryParse(dateStr);
+                  if (parsed == null) {
+                    return 'unknown';
+                  }
+                  final Duration diff = _clock.now().difference(parsed);
+                  if (diff.inDays > 31) {
+                    return '${diff.inDays ~/ 31} months ago';
+                  }
+                  if (diff.inDays > 1) {
+                    return '${diff.inDays} days ago';
+                  }
+                  if (diff.inHours > 1) {
+                    return '${diff.inHours} hours ago';
+                  }
+                  return '${diff.inMinutes} minutes ago';
+                }
+        # Matches: Future<void> checkFlutterVersionFreshness() async {
+        - regex: '([ \t]*Future<void>\s+checkFlutterVersionFreshness\s*\(\s*\)\s+async\s*\{)'
+          first_only: true
+          with: |
+            $1
+                // TRUNCATED_GIT_BYPASS
+                final String gitPath = fs.path.join(flutterRoot, '.git');
+                if (!fs.directory(gitPath).existsSync() && !fs.file(gitPath).existsSync()) {
+                  return;
+                }
 
   pre_ingest_commands:
     - name: generate_flutter_version_json
@@ -393,124 +462,741 @@ trim_mutations:
         set -e
         OUT="$PACHUNK_SYNTHETIC_DIR/bin/cache/flutter.version.json"
         mkdir -p "$(dirname "$OUT")"
-        if [ -f "$PACHUNK_SOURCE_DIR/bin/cache/flutter.version.json" ]; then
-          cp "$PACHUNK_SOURCE_DIR/bin/cache/flutter.version.json" "$OUT"
-          exit 0
-        fi
-        FRAMEWORK_REV=""
-        COMMIT_DATE=""
-        CHANNEL="stable"
-        if [ -e "$PACHUNK_SOURCE_DIR/.git" ]; then
-          FRAMEWORK_REV=$(git -C "$PACHUNK_SOURCE_DIR" rev-parse HEAD 2>/dev/null || true)
-          COMMIT_DATE=$(git -C "$PACHUNK_SOURCE_DIR" log -n 1 --pretty=format:%ad --date=iso 2>/dev/null || true)
-          BRANCH=$(git -C "$PACHUNK_SOURCE_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
-          if [ -n "$BRANCH" ] && [ "$BRANCH" != "HEAD" ]; then
-            CHANNEL="$BRANCH"
+        DART_EXE=""
+        for CAND in "$PACHUNK_DART_EXECUTABLE" "$PACHUNK_SOURCE_DIR/bin/cache/dart-sdk/bin/dart"; do
+          if [ -n "$CAND" ] && "$CAND" --version >/dev/null 2>&1; then
+            DART_EXE="$CAND"
+            break
           fi
+        done
+        if [ -z "$DART_EXE" ]; then
+          echo "Unable to locate a runnable Dart VM for generate_flutter_version_json." >&2
+          exit 1
         fi
-        [ -n "$FRAMEWORK_REV" ] || FRAMEWORK_REV="0000000000000000000000000000000000000000"
-        [ -n "$COMMIT_DATE" ] || COMMIT_DATE="2026-01-01 00:00:00 +0000"
-        ENGINE_REV=""
-        if [ -f "$PACHUNK_SOURCE_DIR/bin/cache/engine.stamp" ]; then
-          ENGINE_REV=$(tr -d '[:space:]' < "$PACHUNK_SOURCE_DIR/bin/cache/engine.stamp")
-        elif [ -f "$PACHUNK_SOURCE_DIR/bin/cache/engine_stamp.json" ]; then
-          ENGINE_REV=$(sed -n 's/.*"git_revision"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$PACHUNK_SOURCE_DIR/bin/cache/engine_stamp.json" | head -n 1)
-          if [ -z "$ENGINE_REV" ]; then
-            ENGINE_REV=$(sed -n 's/.*"content_hash"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$PACHUNK_SOURCE_DIR/bin/cache/engine_stamp.json" | head -n 1)
-          fi
-        fi
-        if [ -z "$ENGINE_REV" ] && [ -f "$PACHUNK_SOURCE_DIR/bin/internal/engine.version" ]; then
-          ENGINE_REV=$(tr -d '[:space:]' < "$PACHUNK_SOURCE_DIR/bin/internal/engine.version")
-        fi
-        if [ -z "$ENGINE_REV" ] && [ -x "$PACHUNK_SOURCE_DIR/bin/internal/content_aware_hash.sh" ]; then
-          ENGINE_REV=$("$PACHUNK_SOURCE_DIR/bin/internal/content_aware_hash.sh" 2>/dev/null | tr -d '[:space:]' || true)
-        fi
-        DART_VER=""
-        if [ -f "$PACHUNK_SOURCE_DIR/bin/cache/dart-sdk/version" ]; then
-          DART_VER=$(tr -d '[:space:]' < "$PACHUNK_SOURCE_DIR/bin/cache/dart-sdk/version")
-        elif [ -f "$PACHUNK_SOURCE_DIR/bin/internal/dart-sdk.version" ]; then
-          DART_VER=$(tr -d '[:space:]' < "$PACHUNK_SOURCE_DIR/bin/internal/dart-sdk.version")
-        fi
-        DEVTOOLS_VER=""
-        if [ -f "$PACHUNK_SOURCE_DIR/bin/internal/devtools.version" ]; then
-          DEVTOOLS_VER=$(tr -d '[:space:]' < "$PACHUNK_SOURCE_DIR/bin/internal/devtools.version")
-        elif [ -f "$PACHUNK_SOURCE_DIR/bin/cache/dart-sdk/bin/resources/devtools/version.json" ]; then
-          DEVTOOLS_VER=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$PACHUNK_SOURCE_DIR/bin/cache/dart-sdk/bin/resources/devtools/version.json" | head -n 1)
-        fi
-        [ -n "$DEVTOOLS_VER" ] || DEVTOOLS_VER="unknown"
-        cat > "$OUT" <<EOF
-        {
-          "frameworkVersion": "$PACHUNK_VERSION",
-          "channel": "$CHANNEL",
-          "repositoryUrl": "https://github.com/flutter/flutter.git",
-          "frameworkRevision": "$FRAMEWORK_REV",
-          "frameworkCommitDate": "$COMMIT_DATE",
-          "engineRevision": "$ENGINE_REV",
-          "dartSdkVersion": "$DART_VER",
-          "devToolsVersion": "$DEVTOOLS_VER",
-          "flutterVersion": "$PACHUNK_VERSION"
+        HELPER="$PACHUNK_SYNTHETIC_DIR/.gen_flutter_version.dart"
+        cat > "$HELPER" <<'DART_EOF'
+        import 'dart:convert';
+        import 'dart:io';
+
+        String runGit(String repoDir, List<String> args) {
+          try {
+            final res = Process.runSync('git', ['-C', repoDir, ...args]);
+            if (res.exitCode != 0) return '';
+            return res.stdout.toString().trim();
+          } catch (_) {
+            return '';
+          }
         }
-        EOF
+
+        bool gitRefEquals(String repoDir, String ref, String sha) {
+          final resolved = runGit(repoDir, [
+            'rev-parse',
+            '--verify',
+            '-q',
+            '$ref^{commit}',
+          ]);
+          return resolved.isNotEmpty && resolved == sha;
+        }
+
+        void main() {
+          const officialChannels = <String>{'stable', 'beta', 'master', 'main'};
+          final sep = Platform.pathSeparator;
+          final srcRoot = Platform.environment['PACHUNK_SOURCE_DIR']!;
+          final synthRoot = Platform.environment['PACHUNK_SYNTHETIC_DIR']!;
+          final rawVer = Platform.environment['PACHUNK_VERSION'] ?? '';
+          final explicitChannel =
+              (Platform.environment['PACHUNK_CHANNEL'] ?? '').trim();
+
+          final outFile =
+              File('$synthRoot${sep}bin${sep}cache${sep}flutter.version.json');
+          outFile.parent.createSync(recursive: true);
+          final srcJsonFile =
+              File('$srcRoot${sep}bin${sep}cache${sep}flutter.version.json');
+
+          var frameworkRev = '';
+          var commitDate = '';
+          var gitChannel = '';
+          var gitTagVer = '';
+
+          final dotGit = '$srcRoot$sep.git';
+          final hasGit =
+              FileSystemEntity.typeSync(dotGit, followLinks: true) !=
+                  FileSystemEntityType.notFound;
+
+          if (hasGit) {
+            frameworkRev = runGit(srcRoot, ['rev-parse', 'HEAD']);
+            if (frameworkRev.isNotEmpty) {
+              commitDate = runGit(srcRoot, [
+                'log',
+                '-n',
+                '1',
+                '--pretty=format:%ad',
+                '--date=iso',
+              ]);
+              final branch =
+                  runGit(srcRoot, ['symbolic-ref', '-q', '--short', 'HEAD']);
+              if (branch.isNotEmpty && branch != 'HEAD') {
+                if (officialChannels.contains(branch)) {
+                  gitChannel = branch;
+                }
+              } else {
+                for (final ch in const ['stable', 'beta', 'master', 'main']) {
+                  if (gitRefEquals(srcRoot, 'refs/remotes/origin/$ch', frameworkRev) ||
+                      gitRefEquals(srcRoot, 'refs/remotes/upstream/$ch', frameworkRev) ||
+                      gitRefEquals(srcRoot, 'refs/heads/$ch', frameworkRev)) {
+                    gitChannel = ch;
+                    break;
+                  }
+                }
+                if (gitChannel.isEmpty) {
+                  final containsOut = runGit(srcRoot, [
+                    'for-each-ref',
+                    '--contains',
+                    frameworkRev,
+                    '--format=%(refname:short)',
+                    'refs/remotes/origin',
+                    'refs/remotes/upstream',
+                    'refs/heads',
+                  ]);
+                  final refs = containsOut
+                      .split('\n')
+                      .map((s) => s.trim())
+                      .where((s) => s.isNotEmpty)
+                      .toSet();
+                  for (final ch in const ['master', 'main', 'beta', 'stable']) {
+                    if (refs.contains('origin/$ch') ||
+                        refs.contains('upstream/$ch') ||
+                        refs.contains(ch)) {
+                      gitChannel = ch;
+                      break;
+                    }
+                  }
+                }
+              }
+
+              final pointTagsOut =
+                  runGit(srcRoot, ['tag', '--points-at', frameworkRev]);
+              final pointTags = pointTagsOut
+                  .split('\n')
+                  .map((s) => s.trim())
+                  .where((s) => s.isNotEmpty)
+                  .toList()
+                ..sort((a, b) => b.compareTo(a));
+              final stableTagRe = RegExp(r'^\d+\.\d+\.\d+$');
+              final preTagRe = RegExp(r'^(\d+)\.(\d+)\.(\d+)-(\d+)\.(\d+)\.pre$');
+              for (final t in pointTags) {
+                if (stableTagRe.hasMatch(t)) {
+                  gitTagVer = t;
+                  break;
+                }
+              }
+              if (gitTagVer.isEmpty) {
+                for (final t in pointTags) {
+                  if (preTagRe.hasMatch(t)) {
+                    gitTagVer = t;
+                    break;
+                  }
+                }
+              }
+              if (gitTagVer.isEmpty) {
+                final latestTag = runGit(srcRoot, [
+                  'for-each-ref',
+                  '--sort=-v:refname',
+                  '--count=1',
+                  '--format=%(refname:short)',
+                  'refs/tags/[0-9]*.*.*',
+                ]);
+                if (latestTag.isNotEmpty) {
+                  final ancestor =
+                      runGit(srcRoot, ['merge-base', frameworkRev, latestTag]);
+                  if (ancestor.isNotEmpty) {
+                    final commitsStr = runGit(srcRoot, [
+                      'rev-list',
+                      '--count',
+                      '$ancestor..$frameworkRev',
+                    ]);
+                    final commits = int.tryParse(commitsStr);
+                    if (commits != null) {
+                      if (commits == 0) {
+                        gitTagVer = latestTag;
+                      } else if (preTagRe.firstMatch(latestTag) case final m?) {
+                        gitTagVer =
+                            '${m.group(1)}.${m.group(2)}.0-${int.parse(m.group(4)!) + 1}.0.pre-$commits';
+                      } else if (RegExp(r'^(\d+)\.(\d+)\.(\d+)$')
+                          .firstMatch(latestTag)
+                          case final m?) {
+                        gitTagVer =
+                            '${m.group(1)}.${m.group(2)}.${int.parse(m.group(3)!) + 1}-0.0.pre-$commits';
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          final cleanVer =
+              RegExp(r'^v(\d+\.\d+\.\d+.*)$').firstMatch(rawVer)?.group(1) ??
+                  rawVer;
+          final resolvedVer = gitTagVer.isNotEmpty ? gitTagVer : cleanVer;
+          final fallbackCommitDate =
+              commitDate.isNotEmpty ? commitDate : '2026-01-01 00:00:00 +0000';
+
+          var engineRev = '';
+          var engineCommitDate = '';
+          var engineContentHash = '';
+          final engStampFile =
+              File('$srcRoot${sep}bin${sep}cache${sep}engine.stamp');
+          final engStampJsonFile =
+              File('$srcRoot${sep}bin${sep}cache${sep}engine_stamp.json');
+          if (engStampFile.existsSync()) {
+            engineRev = engStampFile.readAsStringSync().trim();
+          }
+          if (engStampJsonFile.existsSync()) {
+            try {
+              final ej = jsonDecode(engStampJsonFile.readAsStringSync());
+              if (ej is Map) {
+                final gr = ej['git_revision']?.toString().trim() ?? '';
+                final ch = ej['content_hash']?.toString().trim() ?? '';
+                final grDate = ej['git_revision_date']?.toString().trim() ?? '';
+                if (engineRev.isEmpty) {
+                  engineRev = gr.isNotEmpty ? gr : ch;
+                }
+                if (ch.isNotEmpty) {
+                  engineContentHash = ch;
+                }
+                if (grDate.isNotEmpty) {
+                  engineCommitDate =
+                      DateTime.tryParse(grDate)?.toUtc().toString() ?? grDate;
+                }
+              }
+            } catch (_) {}
+          }
+          final engVerFile =
+              File('$srcRoot${sep}bin${sep}internal${sep}engine.version');
+          if (engineRev.isEmpty && engVerFile.existsSync()) {
+            engineRev = engVerFile.readAsStringSync().trim();
+          }
+          if (engineRev.isEmpty && !Platform.isWindows) {
+            final hashScript = File(
+              '$srcRoot${sep}bin${sep}internal${sep}content_aware_hash.sh',
+            );
+            if (hashScript.existsSync()) {
+              try {
+                final r = Process.runSync(hashScript.path, const []);
+                if (r.exitCode == 0) engineRev = r.stdout.toString().trim();
+              } catch (_) {}
+            }
+          }
+          if (engineCommitDate.isEmpty && hasGit && engineRev.isNotEmpty) {
+            final gitEngDate = runGit(srcRoot, [
+              'log',
+              '-n',
+              '1',
+              '--pretty=format:%ad',
+              '--date=iso',
+              engineRev,
+            ]);
+            if (gitEngDate.isNotEmpty) {
+              engineCommitDate = gitEngDate;
+            }
+          }
+          if (engineCommitDate.isEmpty) {
+            engineCommitDate = fallbackCommitDate;
+          }
+
+          if (srcJsonFile.existsSync()) {
+            try {
+              var rawSrc = srcJsonFile.readAsStringSync();
+              if (rawSrc.startsWith('\uFEFF')) rawSrc = rawSrc.substring(1);
+              final decoded = jsonDecode(rawSrc);
+              if (decoded is Map<String, dynamic>) {
+                final srcFwVer = decoded['frameworkVersion']?.toString() ?? '';
+                final srcFwRev = decoded['frameworkRevision']?.toString() ?? '';
+                final srcCh = decoded['channel']?.toString() ?? '';
+                final srcEngDate = decoded['engineCommitDate']?.toString() ?? '';
+                final validVer = srcFwVer.isNotEmpty &&
+                    srcFwVer != '0.0.0-unknown' &&
+                    RegExp(r'^\d+\.\d+\.\d+').hasMatch(srcFwVer);
+
+                if (frameworkRev.isEmpty) {
+                  if (validVer &&
+                      explicitChannel.isEmpty &&
+                      srcEngDate.isNotEmpty) {
+                    outFile.writeAsStringSync(rawSrc);
+                    return;
+                  }
+                  if (!validVer && resolvedVer.isNotEmpty) {
+                    decoded['frameworkVersion'] = resolvedVer;
+                    decoded['flutterVersion'] = resolvedVer;
+                  }
+                  if (explicitChannel.isNotEmpty) {
+                    decoded['channel'] = explicitChannel;
+                  }
+                  if (srcEngDate.isEmpty) {
+                    decoded['engineCommitDate'] =
+                        decoded['frameworkCommitDate'] ?? engineCommitDate;
+                  }
+                  outFile.writeAsStringSync(
+                    '${const JsonEncoder.withIndent('  ').convert(decoded)}\n',
+                  );
+                  return;
+                } else if (srcFwRev == frameworkRev) {
+                  if (!validVer && resolvedVer.isNotEmpty) {
+                    decoded['frameworkVersion'] = resolvedVer;
+                    decoded['flutterVersion'] = resolvedVer;
+                  }
+                  if (explicitChannel.isNotEmpty) {
+                    decoded['channel'] = explicitChannel;
+                  } else if ((srcCh.isEmpty || srcCh == '[user-branch]') &&
+                      gitChannel.isNotEmpty) {
+                    decoded['channel'] = gitChannel;
+                  }
+                  if (srcEngDate.isEmpty) {
+                    decoded['engineCommitDate'] = engineCommitDate;
+                  }
+                  outFile.writeAsStringSync(
+                    '${const JsonEncoder.withIndent('  ').convert(decoded)}\n',
+                  );
+                  return;
+                }
+              }
+            } catch (_) {}
+          }
+
+          final channel = explicitChannel.isNotEmpty
+              ? explicitChannel
+              : (gitChannel.isNotEmpty ? gitChannel : 'stable');
+          if (frameworkRev.isEmpty) {
+            frameworkRev = '0000000000000000000000000000000000000000';
+          }
+          final effectiveCommitDate = fallbackCommitDate;
+
+          var dartVer = '';
+          for (final rel in [
+            'bin${sep}cache${sep}dart-sdk${sep}version',
+            'bin${sep}internal${sep}dart-sdk.version',
+          ]) {
+            final f = File('$srcRoot$sep$rel');
+            if (f.existsSync()) {
+              dartVer = f.readAsStringSync().trim();
+              if (dartVer.isNotEmpty) break;
+            }
+          }
+
+          var devToolsVer = '';
+          final dtVerFile =
+              File('$srcRoot${sep}bin${sep}internal${sep}devtools.version');
+          final dtJsonFile = File(
+            '$srcRoot${sep}bin${sep}cache${sep}dart-sdk${sep}bin${sep}resources${sep}devtools${sep}version.json',
+          );
+          if (dtVerFile.existsSync()) {
+            devToolsVer = dtVerFile.readAsStringSync().trim();
+          } else if (dtJsonFile.existsSync()) {
+            try {
+              final dj = jsonDecode(dtJsonFile.readAsStringSync());
+              if (dj is Map && dj['version'] != null) {
+                devToolsVer = dj['version'].toString().trim();
+              }
+            } catch (_) {}
+          }
+          if (devToolsVer.isEmpty) devToolsVer = 'unknown';
+
+          final payload = <String, dynamic>{
+            'frameworkVersion': resolvedVer,
+            'channel': channel,
+            'repositoryUrl': 'https://github.com/flutter/flutter.git',
+            'frameworkRevision': frameworkRev,
+            'frameworkCommitDate': effectiveCommitDate,
+            'engineRevision': engineRev,
+            'engineCommitDate': engineCommitDate,
+            if (engineContentHash.isNotEmpty)
+              'engineContentHash': engineContentHash,
+            'dartSdkVersion': dartVer,
+            'devToolsVersion': devToolsVer,
+            'flutterVersion': resolvedVer,
+          };
+          outFile.writeAsStringSync(
+            '${const JsonEncoder.withIndent('  ').convert(payload)}\n',
+          );
+        }
+        DART_EOF
+        RC=0
+        "$DART_EXE" "$HELPER" || RC=$?
+        rm -f "$HELPER"
+        exit $RC
       run_windows: |
         $out = Join-Path $env:PACHUNK_SYNTHETIC_DIR "bin\cache\flutter.version.json"
         New-Item -ItemType Directory -Force -Path (Split-Path $out) | Out-Null
-        $srcJson = Join-Path $env:PACHUNK_SOURCE_DIR "bin\cache\flutter.version.json"
-        if (Test-Path $srcJson) {
-          Copy-Item $srcJson $out -Force
-          exit 0
+        $dartExe = ""
+        foreach ($cand in @($env:PACHUNK_DART_EXECUTABLE, (Join-Path $env:PACHUNK_SOURCE_DIR "bin\cache\dart-sdk\bin\dart.exe"))) {
+          if ($cand) {
+            try {
+              $verOut = & $cand --version 2>&1 | Out-String
+              if ($LASTEXITCODE -eq 0 -and ($verOut -match "Dart")) {
+                $dartExe = $cand
+                break
+              }
+            } catch {}
+          }
         }
-        $frameworkRev = "0000000000000000000000000000000000000000"
-        $commitDate = "2026-01-01 00:00:00 +0000"
-        $channel = "stable"
-        if (Test-Path (Join-Path $env:PACHUNK_SOURCE_DIR ".git")) {
-          $r = (git -C $env:PACHUNK_SOURCE_DIR rev-parse HEAD 2>$null)
-          if ($r) { $frameworkRev = $r.Trim() }
-          $d = (git -C $env:PACHUNK_SOURCE_DIR log -n 1 --pretty=format:%ad --date=iso 2>$null)
-          if ($d) { $commitDate = $d.Trim() }
-          $b = (git -C $env:PACHUNK_SOURCE_DIR rev-parse --abbrev-ref HEAD 2>$null)
-          if ($b -and $b.Trim() -ne "HEAD") { $channel = $b.Trim() }
+        if (-not $dartExe) {
+          [Console]::Error.WriteLine("Unable to locate a runnable Dart VM for generate_flutter_version_json.")
+          exit 1
         }
-        $engineRev = ""
-        $engStampPath = Join-Path $env:PACHUNK_SOURCE_DIR "bin\cache\engine.stamp"
-        $engStampJsonPath = Join-Path $env:PACHUNK_SOURCE_DIR "bin\cache\engine_stamp.json"
-        if (Test-Path $engStampPath) {
-          $engineRev = ([string](Get-Content $engStampPath -Raw)).Trim()
-        } elseif (Test-Path $engStampJsonPath) {
+        $helper = Join-Path $env:PACHUNK_SYNTHETIC_DIR ".gen_flutter_version.dart"
+        $helperSrc = @'
+        import 'dart:convert';
+        import 'dart:io';
+
+        String runGit(String repoDir, List<String> args) {
           try {
-            $ej = Get-Content $engStampJsonPath -Raw | ConvertFrom-Json
-            if ($ej.git_revision) { $engineRev = ([string]$ej.git_revision).Trim() }
-            elseif ($ej.content_hash) { $engineRev = ([string]$ej.content_hash).Trim() }
-          } catch {}
+            final res = Process.runSync('git', ['-C', repoDir, ...args]);
+            if (res.exitCode != 0) return '';
+            return res.stdout.toString().trim();
+          } catch (_) {
+            return '';
+          }
         }
-        $engVerPath = Join-Path $env:PACHUNK_SOURCE_DIR "bin\internal\engine.version"
-        if ((-not $engineRev) -and (Test-Path $engVerPath)) {
-          $engineRev = ([string](Get-Content $engVerPath -Raw)).Trim()
+
+        bool gitRefEquals(String repoDir, String ref, String sha) {
+          final resolved = runGit(repoDir, [
+            'rev-parse',
+            '--verify',
+            '-q',
+            '$ref^{commit}',
+          ]);
+          return resolved.isNotEmpty && resolved == sha;
         }
-        $dartVer = ""
-        foreach ($rel in @("bin\cache\dart-sdk\version", "bin\internal\dart-sdk.version")) {
-          $p = Join-Path $env:PACHUNK_SOURCE_DIR $rel
-          if ((!$dartVer) -and (Test-Path $p)) { $dartVer = ([string](Get-Content $p -Raw)).Trim() }
+
+        void main() {
+          const officialChannels = <String>{'stable', 'beta', 'master', 'main'};
+          final sep = Platform.pathSeparator;
+          final srcRoot = Platform.environment['PACHUNK_SOURCE_DIR']!;
+          final synthRoot = Platform.environment['PACHUNK_SYNTHETIC_DIR']!;
+          final rawVer = Platform.environment['PACHUNK_VERSION'] ?? '';
+          final explicitChannel =
+              (Platform.environment['PACHUNK_CHANNEL'] ?? '').trim();
+
+          final outFile =
+              File('$synthRoot${sep}bin${sep}cache${sep}flutter.version.json');
+          outFile.parent.createSync(recursive: true);
+          final srcJsonFile =
+              File('$srcRoot${sep}bin${sep}cache${sep}flutter.version.json');
+
+          var frameworkRev = '';
+          var commitDate = '';
+          var gitChannel = '';
+          var gitTagVer = '';
+
+          final dotGit = '$srcRoot$sep.git';
+          final hasGit =
+              FileSystemEntity.typeSync(dotGit, followLinks: true) !=
+                  FileSystemEntityType.notFound;
+
+          if (hasGit) {
+            frameworkRev = runGit(srcRoot, ['rev-parse', 'HEAD']);
+            if (frameworkRev.isNotEmpty) {
+              commitDate = runGit(srcRoot, [
+                'log',
+                '-n',
+                '1',
+                '--pretty=format:%ad',
+                '--date=iso',
+              ]);
+              final branch =
+                  runGit(srcRoot, ['symbolic-ref', '-q', '--short', 'HEAD']);
+              if (branch.isNotEmpty && branch != 'HEAD') {
+                if (officialChannels.contains(branch)) {
+                  gitChannel = branch;
+                }
+              } else {
+                for (final ch in const ['stable', 'beta', 'master', 'main']) {
+                  if (gitRefEquals(srcRoot, 'refs/remotes/origin/$ch', frameworkRev) ||
+                      gitRefEquals(srcRoot, 'refs/remotes/upstream/$ch', frameworkRev) ||
+                      gitRefEquals(srcRoot, 'refs/heads/$ch', frameworkRev)) {
+                    gitChannel = ch;
+                    break;
+                  }
+                }
+                if (gitChannel.isEmpty) {
+                  final containsOut = runGit(srcRoot, [
+                    'for-each-ref',
+                    '--contains',
+                    frameworkRev,
+                    '--format=%(refname:short)',
+                    'refs/remotes/origin',
+                    'refs/remotes/upstream',
+                    'refs/heads',
+                  ]);
+                  final refs = containsOut
+                      .split('\n')
+                      .map((s) => s.trim())
+                      .where((s) => s.isNotEmpty)
+                      .toSet();
+                  for (final ch in const ['master', 'main', 'beta', 'stable']) {
+                    if (refs.contains('origin/$ch') ||
+                        refs.contains('upstream/$ch') ||
+                        refs.contains(ch)) {
+                      gitChannel = ch;
+                      break;
+                    }
+                  }
+                }
+              }
+
+              final pointTagsOut =
+                  runGit(srcRoot, ['tag', '--points-at', frameworkRev]);
+              final pointTags = pointTagsOut
+                  .split('\n')
+                  .map((s) => s.trim())
+                  .where((s) => s.isNotEmpty)
+                  .toList()
+                ..sort((a, b) => b.compareTo(a));
+              final stableTagRe = RegExp(r'^\d+\.\d+\.\d+$');
+              final preTagRe = RegExp(r'^(\d+)\.(\d+)\.(\d+)-(\d+)\.(\d+)\.pre$');
+              for (final t in pointTags) {
+                if (stableTagRe.hasMatch(t)) {
+                  gitTagVer = t;
+                  break;
+                }
+              }
+              if (gitTagVer.isEmpty) {
+                for (final t in pointTags) {
+                  if (preTagRe.hasMatch(t)) {
+                    gitTagVer = t;
+                    break;
+                  }
+                }
+              }
+              if (gitTagVer.isEmpty) {
+                final latestTag = runGit(srcRoot, [
+                  'for-each-ref',
+                  '--sort=-v:refname',
+                  '--count=1',
+                  '--format=%(refname:short)',
+                  'refs/tags/[0-9]*.*.*',
+                ]);
+                if (latestTag.isNotEmpty) {
+                  final ancestor =
+                      runGit(srcRoot, ['merge-base', frameworkRev, latestTag]);
+                  if (ancestor.isNotEmpty) {
+                    final commitsStr = runGit(srcRoot, [
+                      'rev-list',
+                      '--count',
+                      '$ancestor..$frameworkRev',
+                    ]);
+                    final commits = int.tryParse(commitsStr);
+                    if (commits != null) {
+                      if (commits == 0) {
+                        gitTagVer = latestTag;
+                      } else if (preTagRe.firstMatch(latestTag) case final m?) {
+                        gitTagVer =
+                            '${m.group(1)}.${m.group(2)}.0-${int.parse(m.group(4)!) + 1}.0.pre-$commits';
+                      } else if (RegExp(r'^(\d+)\.(\d+)\.(\d+)$')
+                          .firstMatch(latestTag)
+                          case final m?) {
+                        gitTagVer =
+                            '${m.group(1)}.${m.group(2)}.${int.parse(m.group(3)!) + 1}-0.0.pre-$commits';
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          final cleanVer =
+              RegExp(r'^v(\d+\.\d+\.\d+.*)$').firstMatch(rawVer)?.group(1) ??
+                  rawVer;
+          final resolvedVer = gitTagVer.isNotEmpty ? gitTagVer : cleanVer;
+          final fallbackCommitDate =
+              commitDate.isNotEmpty ? commitDate : '2026-01-01 00:00:00 +0000';
+
+          var engineRev = '';
+          var engineCommitDate = '';
+          var engineContentHash = '';
+          final engStampFile =
+              File('$srcRoot${sep}bin${sep}cache${sep}engine.stamp');
+          final engStampJsonFile =
+              File('$srcRoot${sep}bin${sep}cache${sep}engine_stamp.json');
+          if (engStampFile.existsSync()) {
+            engineRev = engStampFile.readAsStringSync().trim();
+          }
+          if (engStampJsonFile.existsSync()) {
+            try {
+              final ej = jsonDecode(engStampJsonFile.readAsStringSync());
+              if (ej is Map) {
+                final gr = ej['git_revision']?.toString().trim() ?? '';
+                final ch = ej['content_hash']?.toString().trim() ?? '';
+                final grDate = ej['git_revision_date']?.toString().trim() ?? '';
+                if (engineRev.isEmpty) {
+                  engineRev = gr.isNotEmpty ? gr : ch;
+                }
+                if (ch.isNotEmpty) {
+                  engineContentHash = ch;
+                }
+                if (grDate.isNotEmpty) {
+                  engineCommitDate =
+                      DateTime.tryParse(grDate)?.toUtc().toString() ?? grDate;
+                }
+              }
+            } catch (_) {}
+          }
+          final engVerFile =
+              File('$srcRoot${sep}bin${sep}internal${sep}engine.version');
+          if (engineRev.isEmpty && engVerFile.existsSync()) {
+            engineRev = engVerFile.readAsStringSync().trim();
+          }
+          if (engineRev.isEmpty && !Platform.isWindows) {
+            final hashScript = File(
+              '$srcRoot${sep}bin${sep}internal${sep}content_aware_hash.sh',
+            );
+            if (hashScript.existsSync()) {
+              try {
+                final r = Process.runSync(hashScript.path, const []);
+                if (r.exitCode == 0) engineRev = r.stdout.toString().trim();
+              } catch (_) {}
+            }
+          }
+          if (engineCommitDate.isEmpty && hasGit && engineRev.isNotEmpty) {
+            final gitEngDate = runGit(srcRoot, [
+              'log',
+              '-n',
+              '1',
+              '--pretty=format:%ad',
+              '--date=iso',
+              engineRev,
+            ]);
+            if (gitEngDate.isNotEmpty) {
+              engineCommitDate = gitEngDate;
+            }
+          }
+          if (engineCommitDate.isEmpty) {
+            engineCommitDate = fallbackCommitDate;
+          }
+
+          if (srcJsonFile.existsSync()) {
+            try {
+              var rawSrc = srcJsonFile.readAsStringSync();
+              if (rawSrc.startsWith('\uFEFF')) rawSrc = rawSrc.substring(1);
+              final decoded = jsonDecode(rawSrc);
+              if (decoded is Map<String, dynamic>) {
+                final srcFwVer = decoded['frameworkVersion']?.toString() ?? '';
+                final srcFwRev = decoded['frameworkRevision']?.toString() ?? '';
+                final srcCh = decoded['channel']?.toString() ?? '';
+                final srcEngDate = decoded['engineCommitDate']?.toString() ?? '';
+                final validVer = srcFwVer.isNotEmpty &&
+                    srcFwVer != '0.0.0-unknown' &&
+                    RegExp(r'^\d+\.\d+\.\d+').hasMatch(srcFwVer);
+
+                if (frameworkRev.isEmpty) {
+                  if (validVer &&
+                      explicitChannel.isEmpty &&
+                      srcEngDate.isNotEmpty) {
+                    outFile.writeAsStringSync(rawSrc);
+                    return;
+                  }
+                  if (!validVer && resolvedVer.isNotEmpty) {
+                    decoded['frameworkVersion'] = resolvedVer;
+                    decoded['flutterVersion'] = resolvedVer;
+                  }
+                  if (explicitChannel.isNotEmpty) {
+                    decoded['channel'] = explicitChannel;
+                  }
+                  if (srcEngDate.isEmpty) {
+                    decoded['engineCommitDate'] =
+                        decoded['frameworkCommitDate'] ?? engineCommitDate;
+                  }
+                  outFile.writeAsStringSync(
+                    '${const JsonEncoder.withIndent('  ').convert(decoded)}\n',
+                  );
+                  return;
+                } else if (srcFwRev == frameworkRev) {
+                  if (!validVer && resolvedVer.isNotEmpty) {
+                    decoded['frameworkVersion'] = resolvedVer;
+                    decoded['flutterVersion'] = resolvedVer;
+                  }
+                  if (explicitChannel.isNotEmpty) {
+                    decoded['channel'] = explicitChannel;
+                  } else if ((srcCh.isEmpty || srcCh == '[user-branch]') &&
+                      gitChannel.isNotEmpty) {
+                    decoded['channel'] = gitChannel;
+                  }
+                  if (srcEngDate.isEmpty) {
+                    decoded['engineCommitDate'] = engineCommitDate;
+                  }
+                  outFile.writeAsStringSync(
+                    '${const JsonEncoder.withIndent('  ').convert(decoded)}\n',
+                  );
+                  return;
+                }
+              }
+            } catch (_) {}
+          }
+
+          final channel = explicitChannel.isNotEmpty
+              ? explicitChannel
+              : (gitChannel.isNotEmpty ? gitChannel : 'stable');
+          if (frameworkRev.isEmpty) {
+            frameworkRev = '0000000000000000000000000000000000000000';
+          }
+          final effectiveCommitDate = fallbackCommitDate;
+
+          var dartVer = '';
+          for (final rel in [
+            'bin${sep}cache${sep}dart-sdk${sep}version',
+            'bin${sep}internal${sep}dart-sdk.version',
+          ]) {
+            final f = File('$srcRoot$sep$rel');
+            if (f.existsSync()) {
+              dartVer = f.readAsStringSync().trim();
+              if (dartVer.isNotEmpty) break;
+            }
+          }
+
+          var devToolsVer = '';
+          final dtVerFile =
+              File('$srcRoot${sep}bin${sep}internal${sep}devtools.version');
+          final dtJsonFile = File(
+            '$srcRoot${sep}bin${sep}cache${sep}dart-sdk${sep}bin${sep}resources${sep}devtools${sep}version.json',
+          );
+          if (dtVerFile.existsSync()) {
+            devToolsVer = dtVerFile.readAsStringSync().trim();
+          } else if (dtJsonFile.existsSync()) {
+            try {
+              final dj = jsonDecode(dtJsonFile.readAsStringSync());
+              if (dj is Map && dj['version'] != null) {
+                devToolsVer = dj['version'].toString().trim();
+              }
+            } catch (_) {}
+          }
+          if (devToolsVer.isEmpty) devToolsVer = 'unknown';
+
+          final payload = <String, dynamic>{
+            'frameworkVersion': resolvedVer,
+            'channel': channel,
+            'repositoryUrl': 'https://github.com/flutter/flutter.git',
+            'frameworkRevision': frameworkRev,
+            'frameworkCommitDate': effectiveCommitDate,
+            'engineRevision': engineRev,
+            'engineCommitDate': engineCommitDate,
+            if (engineContentHash.isNotEmpty)
+              'engineContentHash': engineContentHash,
+            'dartSdkVersion': dartVer,
+            'devToolsVersion': devToolsVer,
+            'flutterVersion': resolvedVer,
+          };
+          outFile.writeAsStringSync(
+            '${const JsonEncoder.withIndent('  ').convert(payload)}\n',
+          );
         }
-        $devToolsVer = ""
-        $dtVerPath = Join-Path $env:PACHUNK_SOURCE_DIR "bin\internal\devtools.version"
-        $dtJsonPath = Join-Path $env:PACHUNK_SOURCE_DIR "bin\cache\dart-sdk\bin\resources\devtools\version.json"
-        if (Test-Path $dtVerPath) {
-          $devToolsVer = ([string](Get-Content $dtVerPath -Raw)).Trim()
-        } elseif (Test-Path $dtJsonPath) {
-          try { $devToolsVer = ([string]((Get-Content $dtJsonPath -Raw | ConvertFrom-Json).version)).Trim() } catch {}
-        }
-        if (-not $devToolsVer) { $devToolsVer = "unknown" }
-        @{
-          frameworkVersion = $env:PACHUNK_VERSION
-          channel = $channel
-          repositoryUrl = "https://github.com/flutter/flutter.git"
-          frameworkRevision = $frameworkRev
-          frameworkCommitDate = $commitDate
-          engineRevision = $engineRev
-          dartSdkVersion = $dartVer
-          devToolsVersion = $devToolsVer
-          flutterVersion = $env:PACHUNK_VERSION
-        } | ConvertTo-Json | Set-Content -Path $out -Encoding UTF8
+        '@
+        [System.IO.File]::WriteAllText($helper, $helperSrc, [System.Text.UTF8Encoding]::new($false))
+        & $dartExe $helper
+        $rc = $LASTEXITCODE
+        if (Test-Path $helper) { Remove-Item $helper -Force }
+        exit $rc
 
     - name: compile_flutter_tools_dill
       when: {trim: true, strip_cache: false, strategy: sealed}
@@ -518,68 +1204,532 @@ trim_mutations:
       run: |
         OUT="$PACHUNK_SYNTHETIC_DIR/bin/cache/flutter_tools.dill"
         mkdir -p "$(dirname "$OUT")"
-        if [ -f "$PACHUNK_SOURCE_DIR/bin/cache/flutter_tools.dill" ]; then
+        TOOLS_DART="$PACHUNK_SOURCE_DIR/packages/flutter_tools/bin/flutter_tools.dart"
+        if [ ! -f "$TOOLS_DART" ] && [ -f "$PACHUNK_SOURCE_DIR/bin/cache/flutter_tools.dill" ]; then
           cp "$PACHUNK_SOURCE_DIR/bin/cache/flutter_tools.dill" "$OUT"
           exit 0
         fi
-        TOOLS_DART="$PACHUNK_SOURCE_DIR/packages/flutter_tools/bin/flutter_tools.dart"
         COMPILED=0
+        ERR_LOG="$PACHUNK_SYNTHETIC_DIR/.compile_tools_dill.err"
         if [ -f "$TOOLS_DART" ]; then
-          DART_EXE="$PACHUNK_SOURCE_DIR/bin/cache/dart-sdk/bin/dart"
-          [ -x "$DART_EXE" ] || DART_EXE="$PACHUNK_SOURCE_DIR/bin/cache/dart-sdk/bin/dart.exe"
-          [ -x "$DART_EXE" ] || DART_EXE="$PACHUNK_SOURCE_DIR/bin/dart"
-          [ -x "$DART_EXE" ] || DART_EXE="$PACHUNK_SOURCE_DIR/bin/dart.bat"
-          [ -x "$DART_EXE" ] || DART_EXE="$PACHUNK_DART_EXECUTABLE"
-          PKG_ARG=""
-          if [ -f "$PACHUNK_SOURCE_DIR/packages/flutter_tools/.dart_tool/package_config.json" ]; then
-            PKG_ARG="--packages=$PACHUNK_SOURCE_DIR/packages/flutter_tools/.dart_tool/package_config.json"
-          elif [ -f "$PACHUNK_SOURCE_DIR/.dart_tool/package_config.json" ]; then
-            PKG_ARG="--packages=$PACHUNK_SOURCE_DIR/.dart_tool/package_config.json"
-          fi
-          if FLUTTER_ROOT="$PACHUNK_SOURCE_DIR" "$DART_EXE" compile kernel $PKG_ARG "$TOOLS_DART" -o "$OUT" 2>/dev/null && [ -s "$OUT" ]; then
+          DART_EXE=""
+          for CAND in "$PACHUNK_SOURCE_DIR/bin/cache/dart-sdk/bin/dart" "$PACHUNK_DART_EXECUTABLE"; do
+            if [ -n "$CAND" ] && "$CAND" --version >/dev/null 2>&1; then
+              DART_EXE="$CAND"
+              break
+            fi
+          done
+          HELPER="$PACHUNK_SYNTHETIC_DIR/.compile_tools_dill.dart"
+          cat > "$HELPER" <<'DART_EOF'
+        import 'dart:convert';
+        import 'dart:io';
+
+        void copyDir(Directory src, Directory dst) {
+          if (!src.existsSync()) return;
+          dst.createSync(recursive: true);
+          for (final entity in src.listSync(followLinks: false)) {
+            final name = entity.uri.pathSegments
+                .where((s) => s.isNotEmpty)
+                .last;
+            if (entity is Directory) {
+              copyDir(
+                entity,
+                Directory('${dst.path}${Platform.pathSeparator}$name'),
+              );
+            } else if (entity is File) {
+              entity.copySync('${dst.path}${Platform.pathSeparator}$name');
+            } else if (entity is Link) {
+              Link('${dst.path}${Platform.pathSeparator}$name')
+                  .createSync(entity.targetSync());
+            }
+          }
+        }
+
+        void linkOrCopyDir(
+          Directory target,
+          String linkPath,
+          List<Link> dartLinks,
+          List<String> winJunctions,
+        ) {
+          if (!target.existsSync()) return;
+          File(linkPath).parent.createSync(recursive: true);
+          try {
+            final l = Link(linkPath)..createSync(target.path);
+            dartLinks.add(l);
+            return;
+          } catch (_) {}
+          if (Platform.isWindows) {
+            final j = Process.runSync('cmd', [
+              '/c',
+              'mklink',
+              '/J',
+              linkPath,
+              target.path,
+            ]);
+            if (j.exitCode == 0) {
+              winJunctions.add(linkPath);
+              return;
+            }
+          }
+          copyDir(target, Directory(linkPath));
+        }
+
+        void main() {
+          final srcRoot = Platform.environment['PACHUNK_SOURCE_DIR']!;
+          final synthRoot = Platform.environment['PACHUNK_SYNTHETIC_DIR']!;
+          final sep = Platform.pathSeparator;
+          final outPath = '$synthRoot${sep}bin${sep}cache${sep}flutter_tools.dill';
+          File(outPath).parent.createSync(recursive: true);
+          final synthTools =
+              Directory('$synthRoot${sep}packages${sep}flutter_tools');
+          File? pkgCfg;
+          for (final rel in [
+            'packages${sep}flutter_tools$sep.dart_tool${sep}package_config.json',
+            '.dart_tool${sep}package_config.json',
+          ]) {
+            final f = File('$srcRoot$sep$rel');
+            if (f.existsSync()) {
+              pkgCfg = f;
+              break;
+            }
+          }
+          final dartLinks = <Link>[];
+          final winJunctions = <String>[];
+          Directory? vRoot;
+          try {
+            vRoot = Directory.systemTemp.createTempSync('pachunk_vroot_');
+            final vToolsPath = '${vRoot.path}${sep}pkgs${sep}flutter_tools';
+            final srcTools =
+                Directory('$srcRoot${sep}packages${sep}flutter_tools');
+            if (synthTools.existsSync()) {
+              Directory(vToolsPath).createSync(recursive: true);
+              for (final sub in ['bin', 'lib']) {
+                copyDir(
+                  Directory('${srcTools.path}$sep$sub'),
+                  Directory('$vToolsPath$sep$sub'),
+                );
+              }
+              final pubspec = File('${srcTools.path}${sep}pubspec.yaml');
+              if (pubspec.existsSync()) {
+                pubspec.copySync('$vToolsPath${sep}pubspec.yaml');
+              }
+              copyDir(synthTools, Directory(vToolsPath));
+            } else {
+              linkOrCopyDir(srcTools, vToolsPath, dartLinks, winJunctions);
+            }
+
+            Map<String, dynamic> outCfg = <String, dynamic>{
+              'configVersion': 2,
+              'packages': <Map<String, dynamic>>[],
+            };
+            final outPkgs = <Map<String, dynamic>>[];
+            var seenFlutterTools = false;
+            if (pkgCfg != null) {
+              final decoded =
+                  jsonDecode(pkgCfg.readAsStringSync()) as Map<String, dynamic>;
+              outCfg = Map<String, dynamic>.from(decoded);
+              final baseUri = pkgCfg.absolute.uri;
+              final pkgs = decoded['packages'];
+              if (pkgs is List) {
+                for (final item in pkgs) {
+                  if (item is Map<String, dynamic>) {
+                    final copy = Map<String, dynamic>.from(item);
+                    final name = copy['name'] as String?;
+                    final rootUri = copy['rootUri'] as String?;
+                    if (name == 'flutter_tools') {
+                      copy['rootUri'] = '../pkgs/flutter_tools';
+                      copy.putIfAbsent('packageUri', () => 'lib/');
+                      seenFlutterTools = true;
+                    } else if (name != null && rootUri != null) {
+                      final targetDir =
+                          Directory.fromUri(baseUri.resolveUri(Uri.parse(rootUri)));
+                      linkOrCopyDir(
+                        targetDir,
+                        '${vRoot.path}${sep}pkgs$sep$name',
+                        dartLinks,
+                        winJunctions,
+                      );
+                      copy['rootUri'] = '../pkgs/$name';
+                    }
+                    outPkgs.add(copy);
+                  }
+                }
+              }
+            }
+            if (!seenFlutterTools) {
+              outPkgs.add(<String, dynamic>{
+                'name': 'flutter_tools',
+                'rootUri': '../pkgs/flutter_tools',
+                'packageUri': 'lib/',
+              });
+            }
+            outCfg['packages'] = outPkgs;
+            File('${vRoot.path}$sep.dart_tool${sep}package_config.json')
+              ..parent.createSync(recursive: true)
+              ..writeAsStringSync(jsonEncode(outCfg));
+
+            final dartBinDir = File(Platform.resolvedExecutable).parent;
+            final sdkRoot = dartBinDir.parent.path;
+            final exeExt = Platform.isWindows ? '.exe' : '';
+            final aotRuntime =
+                File('${dartBinDir.path}${sep}dartaotruntime$exeExt');
+            final genKernel = File(
+              '$sdkRoot${sep}bin${sep}snapshots${sep}gen_kernel_aot.dart.snapshot',
+            );
+            final platformDill = File(
+              '$sdkRoot${sep}lib${sep}_internal${sep}vm_platform_strong.dill',
+            );
+
+            final env = <String, String>{
+              ...Platform.environment,
+              'FLUTTER_ROOT': srcRoot,
+            };
+            ProcessResult res;
+            if (aotRuntime.existsSync() &&
+                genKernel.existsSync() &&
+                platformDill.existsSync()) {
+              res = Process.runSync(
+                aotRuntime.path,
+                [
+                  genKernel.path,
+                  '--platform=${platformDill.path}',
+                  '--no-embed-sources',
+                  '--filesystem-root=${vRoot.path}',
+                  '--filesystem-scheme=org-dartlang-app',
+                  '--packages=org-dartlang-app:///.dart_tool/package_config.json',
+                  '-o',
+                  outPath,
+                  'org-dartlang-app:///pkgs/flutter_tools/bin/flutter_tools.dart',
+                ],
+                environment: env,
+              );
+            } else {
+              res = Process.runSync(
+                Platform.resolvedExecutable,
+                [
+                  'compile',
+                  'kernel',
+                  '--packages=${vRoot.path}$sep.dart_tool${sep}package_config.json',
+                  '$vToolsPath${sep}bin${sep}flutter_tools.dart',
+                  '-o',
+                  outPath,
+                ],
+                environment: env,
+              );
+            }
+            if (res.exitCode != 0) {
+              stderr.write(res.stderr);
+              stderr.write(res.stdout);
+              exitCode = res.exitCode;
+              return;
+            }
+          } finally {
+            for (final jPath in winJunctions.reversed) {
+              try {
+                Process.runSync('cmd', ['/c', 'rmdir', jPath]);
+              } catch (_) {}
+            }
+            for (final l in dartLinks.reversed) {
+              try {
+                if (FileSystemEntity.typeSync(l.path, followLinks: false) !=
+                    FileSystemEntityType.notFound) {
+                  l.deleteSync();
+                }
+              } catch (_) {}
+            }
+            if (vRoot != null && vRoot.existsSync()) {
+              try {
+                vRoot.deleteSync(recursive: true);
+              } catch (_) {}
+            }
+          }
+        }
+        DART_EOF
+          if [ -n "$DART_EXE" ] && FLUTTER_ROOT="$PACHUNK_SOURCE_DIR" "$DART_EXE" "$HELPER" 2>"$ERR_LOG" && [ -s "$OUT" ]; then
             COMPILED=1
           fi
+          rm -f "$HELPER"
         fi
         if [ "$COMPILED" -eq 0 ]; then
           if [ "${PACHUNK_ALLOW_FAUX_DILL:-}" = "true" ]; then
+            rm -f "$ERR_LOG"
             printf '\x90\xab\xcd\xef\x00\x00\x00\x01flutter_tools_kernel_dill_payload' > "$OUT"
           else
+            if [ -f "$ERR_LOG" ]; then
+              cat "$ERR_LOG" >&2
+              rm -f "$ERR_LOG"
+            fi
             echo "Failed to compile flutter_tools.dill from $TOOLS_DART (set PACHUNK_ALLOW_FAUX_DILL=true only for synthetic offline test fixtures)." >&2
             exit 1
           fi
         fi
+        rm -f "$ERR_LOG"
       run_windows: |
         $out = Join-Path $env:PACHUNK_SYNTHETIC_DIR "bin\cache\flutter_tools.dill"
         New-Item -ItemType Directory -Force -Path (Split-Path $out) | Out-Null
+        $toolsDart = Join-Path $env:PACHUNK_SOURCE_DIR "packages\flutter_tools\bin\flutter_tools.dart"
         $srcDill = Join-Path $env:PACHUNK_SOURCE_DIR "bin\cache\flutter_tools.dill"
-        if (Test-Path $srcDill) {
+        if ((-not (Test-Path $toolsDart)) -and (Test-Path $srcDill)) {
           Copy-Item $srcDill $out -Force
           exit 0
         }
-        $toolsDart = Join-Path $env:PACHUNK_SOURCE_DIR "packages\flutter_tools\bin\flutter_tools.dart"
         $compiled = $false
+        $errLog = ""
         if (Test-Path $toolsDart) {
-          $dartExe = $env:PACHUNK_DART_EXECUTABLE
-          foreach ($rel in @("bin\cache\dart-sdk\bin\dart.exe", "bin\cache\dart-sdk\bin\dart.bat", "bin\dart.exe", "bin\dart.bat")) {
-            $cand = Join-Path $env:PACHUNK_SOURCE_DIR $rel
-            if (Test-Path $cand) { $dartExe = $cand; break }
+          $dartExe = ""
+          foreach ($cand in @((Join-Path $env:PACHUNK_SOURCE_DIR "bin\cache\dart-sdk\bin\dart.exe"), $env:PACHUNK_DART_EXECUTABLE)) {
+            if ($cand) {
+              try {
+                $verOut = & $cand --version 2>&1 | Out-String
+                if ($LASTEXITCODE -eq 0 -and ($verOut -match "Dart")) {
+                  $dartExe = $cand
+                  break
+                }
+              } catch {}
+            }
           }
-          $pkgArg = @()
-          foreach ($rel in @("packages\flutter_tools\.dart_tool\package_config.json", ".dart_tool\package_config.json")) {
-            $cand = Join-Path $env:PACHUNK_SOURCE_DIR $rel
-            if (Test-Path $cand) { $pkgArg = @("--packages=$cand"); break }
+          $helper = Join-Path $env:PACHUNK_SYNTHETIC_DIR ".compile_tools_dill.dart"
+          $helperSrc = @'
+        import 'dart:convert';
+        import 'dart:io';
+
+        void copyDir(Directory src, Directory dst) {
+          if (!src.existsSync()) return;
+          dst.createSync(recursive: true);
+          for (final entity in src.listSync(followLinks: false)) {
+            final name = entity.uri.pathSegments
+                .where((s) => s.isNotEmpty)
+                .last;
+            if (entity is Directory) {
+              copyDir(
+                entity,
+                Directory('${dst.path}${Platform.pathSeparator}$name'),
+              );
+            } else if (entity is File) {
+              entity.copySync('${dst.path}${Platform.pathSeparator}$name');
+            } else if (entity is Link) {
+              Link('${dst.path}${Platform.pathSeparator}$name')
+                  .createSync(entity.targetSync());
+            }
           }
+        }
+
+        void linkOrCopyDir(
+          Directory target,
+          String linkPath,
+          List<Link> dartLinks,
+          List<String> winJunctions,
+        ) {
+          if (!target.existsSync()) return;
+          File(linkPath).parent.createSync(recursive: true);
+          try {
+            final l = Link(linkPath)..createSync(target.path);
+            dartLinks.add(l);
+            return;
+          } catch (_) {}
+          if (Platform.isWindows) {
+            final j = Process.runSync('cmd', [
+              '/c',
+              'mklink',
+              '/J',
+              linkPath,
+              target.path,
+            ]);
+            if (j.exitCode == 0) {
+              winJunctions.add(linkPath);
+              return;
+            }
+          }
+          copyDir(target, Directory(linkPath));
+        }
+
+        void main() {
+          final srcRoot = Platform.environment['PACHUNK_SOURCE_DIR']!;
+          final synthRoot = Platform.environment['PACHUNK_SYNTHETIC_DIR']!;
+          final sep = Platform.pathSeparator;
+          final outPath = '$synthRoot${sep}bin${sep}cache${sep}flutter_tools.dill';
+          File(outPath).parent.createSync(recursive: true);
+          final synthTools =
+              Directory('$synthRoot${sep}packages${sep}flutter_tools');
+          File? pkgCfg;
+          for (final rel in [
+            'packages${sep}flutter_tools$sep.dart_tool${sep}package_config.json',
+            '.dart_tool${sep}package_config.json',
+          ]) {
+            final f = File('$srcRoot$sep$rel');
+            if (f.existsSync()) {
+              pkgCfg = f;
+              break;
+            }
+          }
+          final dartLinks = <Link>[];
+          final winJunctions = <String>[];
+          Directory? vRoot;
+          try {
+            vRoot = Directory.systemTemp.createTempSync('pachunk_vroot_');
+            final vToolsPath = '${vRoot.path}${sep}pkgs${sep}flutter_tools';
+            final srcTools =
+                Directory('$srcRoot${sep}packages${sep}flutter_tools');
+            if (synthTools.existsSync()) {
+              Directory(vToolsPath).createSync(recursive: true);
+              for (final sub in ['bin', 'lib']) {
+                copyDir(
+                  Directory('${srcTools.path}$sep$sub'),
+                  Directory('$vToolsPath$sep$sub'),
+                );
+              }
+              final pubspec = File('${srcTools.path}${sep}pubspec.yaml');
+              if (pubspec.existsSync()) {
+                pubspec.copySync('$vToolsPath${sep}pubspec.yaml');
+              }
+              copyDir(synthTools, Directory(vToolsPath));
+            } else {
+              linkOrCopyDir(srcTools, vToolsPath, dartLinks, winJunctions);
+            }
+
+            Map<String, dynamic> outCfg = <String, dynamic>{
+              'configVersion': 2,
+              'packages': <Map<String, dynamic>>[],
+            };
+            final outPkgs = <Map<String, dynamic>>[];
+            var seenFlutterTools = false;
+            if (pkgCfg != null) {
+              final decoded =
+                  jsonDecode(pkgCfg.readAsStringSync()) as Map<String, dynamic>;
+              outCfg = Map<String, dynamic>.from(decoded);
+              final baseUri = pkgCfg.absolute.uri;
+              final pkgs = decoded['packages'];
+              if (pkgs is List) {
+                for (final item in pkgs) {
+                  if (item is Map<String, dynamic>) {
+                    final copy = Map<String, dynamic>.from(item);
+                    final name = copy['name'] as String?;
+                    final rootUri = copy['rootUri'] as String?;
+                    if (name == 'flutter_tools') {
+                      copy['rootUri'] = '../pkgs/flutter_tools';
+                      copy.putIfAbsent('packageUri', () => 'lib/');
+                      seenFlutterTools = true;
+                    } else if (name != null && rootUri != null) {
+                      final targetDir =
+                          Directory.fromUri(baseUri.resolveUri(Uri.parse(rootUri)));
+                      linkOrCopyDir(
+                        targetDir,
+                        '${vRoot.path}${sep}pkgs$sep$name',
+                        dartLinks,
+                        winJunctions,
+                      );
+                      copy['rootUri'] = '../pkgs/$name';
+                    }
+                    outPkgs.add(copy);
+                  }
+                }
+              }
+            }
+            if (!seenFlutterTools) {
+              outPkgs.add(<String, dynamic>{
+                'name': 'flutter_tools',
+                'rootUri': '../pkgs/flutter_tools',
+                'packageUri': 'lib/',
+              });
+            }
+            outCfg['packages'] = outPkgs;
+            File('${vRoot.path}$sep.dart_tool${sep}package_config.json')
+              ..parent.createSync(recursive: true)
+              ..writeAsStringSync(jsonEncode(outCfg));
+
+            final dartBinDir = File(Platform.resolvedExecutable).parent;
+            final sdkRoot = dartBinDir.parent.path;
+            final exeExt = Platform.isWindows ? '.exe' : '';
+            final aotRuntime =
+                File('${dartBinDir.path}${sep}dartaotruntime$exeExt');
+            final genKernel = File(
+              '$sdkRoot${sep}bin${sep}snapshots${sep}gen_kernel_aot.dart.snapshot',
+            );
+            final platformDill = File(
+              '$sdkRoot${sep}lib${sep}_internal${sep}vm_platform_strong.dill',
+            );
+
+            final env = <String, String>{
+              ...Platform.environment,
+              'FLUTTER_ROOT': srcRoot,
+            };
+            ProcessResult res;
+            if (aotRuntime.existsSync() &&
+                genKernel.existsSync() &&
+                platformDill.existsSync()) {
+              res = Process.runSync(
+                aotRuntime.path,
+                [
+                  genKernel.path,
+                  '--platform=${platformDill.path}',
+                  '--no-embed-sources',
+                  '--filesystem-root=${vRoot.path}',
+                  '--filesystem-scheme=org-dartlang-app',
+                  '--packages=org-dartlang-app:///.dart_tool/package_config.json',
+                  '-o',
+                  outPath,
+                  'org-dartlang-app:///pkgs/flutter_tools/bin/flutter_tools.dart',
+                ],
+                environment: env,
+              );
+            } else {
+              res = Process.runSync(
+                Platform.resolvedExecutable,
+                [
+                  'compile',
+                  'kernel',
+                  '--packages=${vRoot.path}$sep.dart_tool${sep}package_config.json',
+                  '$vToolsPath${sep}bin${sep}flutter_tools.dart',
+                  '-o',
+                  outPath,
+                ],
+                environment: env,
+              );
+            }
+            if (res.exitCode != 0) {
+              stderr.write(res.stderr);
+              stderr.write(res.stdout);
+              exitCode = res.exitCode;
+              return;
+            }
+          } finally {
+            for (final jPath in winJunctions.reversed) {
+              try {
+                Process.runSync('cmd', ['/c', 'rmdir', jPath]);
+              } catch (_) {}
+            }
+            for (final l in dartLinks.reversed) {
+              try {
+                if (FileSystemEntity.typeSync(l.path, followLinks: false) !=
+                    FileSystemEntityType.notFound) {
+                  l.deleteSync();
+                }
+              } catch (_) {}
+            }
+            if (vRoot != null && vRoot.existsSync()) {
+              try {
+                vRoot.deleteSync(recursive: true);
+              } catch (_) {}
+            }
+          }
+        }
+        '@
+          [System.IO.File]::WriteAllText($helper, $helperSrc, [System.Text.UTF8Encoding]::new($false))
           if ($dartExe) {
             $env:FLUTTER_ROOT = $env:PACHUNK_SOURCE_DIR
-            & $dartExe compile kernel @pkgArg $toolsDart -o $out 2>$null
-            if ((Test-Path $out) -and ((Get-Item $out).Length -gt 0)) { $compiled = $true }
+            $errLog = (& $dartExe $helper 2>&1 | Out-String)
+            if (($LASTEXITCODE -eq 0) -and (Test-Path $out) -and ((Get-Item $out).Length -gt 0)) {
+              $compiled = $true
+            }
           }
+          if (Test-Path $helper) { Remove-Item $helper -Force }
         }
         if (-not $compiled) {
           if ($env:PACHUNK_ALLOW_FAUX_DILL -eq "true") {
             $stub = [byte[]](0x90,0xAB,0xCD,0xEF,0x00,0x00,0x00,0x01) + [System.Text.Encoding]::ASCII.GetBytes("flutter_tools_kernel_dill_payload")
             [System.IO.File]::WriteAllBytes($out, $stub)
           } else {
+            if ($errLog) { [Console]::Error.WriteLine($errLog) }
             [Console]::Error.WriteLine("Failed to compile flutter_tools.dill from $toolsDart (set PACHUNK_ALLOW_FAUX_DILL=true only for synthetic offline test fixtures).")
             exit 1
           }

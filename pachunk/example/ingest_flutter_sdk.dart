@@ -60,6 +60,31 @@ ArgParser _buildArgParser() {
       help: 'Ingestion strategy: sealed, head.',
     )
     ..addOption(
+      'channel',
+      allowed: const ['stable', 'beta', 'master', 'main'],
+      help: 'Flutter SDK release channel: stable, beta, master, main.',
+    )
+    ..addFlag(
+      'stable',
+      negatable: false,
+      help: 'Set release channel to stable (shorthand for --channel=stable).',
+    )
+    ..addFlag(
+      'beta',
+      negatable: false,
+      help: 'Set release channel to beta (shorthand for --channel=beta).',
+    )
+    ..addFlag(
+      'master',
+      negatable: false,
+      help: 'Set release channel to master (shorthand for --channel=master).',
+    )
+    ..addFlag(
+      'main',
+      negatable: false,
+      help: 'Set release channel to main (shorthand for --channel=main).',
+    )
+    ..addOption(
       'compression',
       abbr: 'c',
       valueHelp: 'C',
@@ -548,6 +573,21 @@ Future<int> runIngestFlutterSdk(
   final concurrencySpecified = parsed.wasParsed('concurrency');
   final compression = parsed.option('compression')!;
   final strategy = parsed.option('strategy')!;
+  final channelSelections = <String>[
+    if (parsed.wasParsed('channel') &&
+        parsed.option('channel')?.isNotEmpty == true)
+      parsed.option('channel')!,
+    for (final ch in const ['stable', 'beta', 'master', 'main'])
+      if (parsed.flag(ch)) ch,
+  ];
+  if (channelSelections.length > 1) {
+    stderrSink.writeln(
+      'Error: Conflicting channel flags (${channelSelections.join(', ')}); '
+      'specify at most one of --channel, --stable, --beta, --master, or --main.',
+    );
+    return 1;
+  }
+  final resolvedChannel = channelSelections.singleOrNull;
   final force = parsed.flag('force');
   final clean = parsed.flag('clean');
   final trace = parsed.flag('trace');
@@ -732,6 +772,7 @@ Future<int> runIngestFlutterSdk(
       '--trim',
       '--compression=$compression',
       '--strategy=$strategy',
+      if (resolvedChannel != null) '--channel=$resolvedChannel',
       if (casPool != null && casPool.trim().isNotEmpty)
         '--cas-pool=${casPool.trim()}',
       if (keepCasPool) '--keep-cas-pool',
