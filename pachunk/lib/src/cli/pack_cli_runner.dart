@@ -141,17 +141,14 @@ void _addCommonPackOptions(ArgParser parser) {
       'compression',
       abbr: 'c',
       help:
-          'Compression profile balancing build speed vs deliverable wire size:\n'
-          '  fast     - Fast creation (<30s): Zstd L9 + Libdeflate L6 (Default for local development and CI presubmits)\n'
-          '  balanced - Space considerate: Zstd L15 (btopt) + Libdeflate L9 + FastCover 110KB dictionary\n'
-          '  ultra    - Maximum space savings (~12m): Zstd L22 + Libdeflate L12 (14MB smaller deliverable for public SDK downloads)',
+          'Compression profile (defaults to "balanced" for --stable/--beta, "fast" otherwise). '
+          'On a ~6.4 GB SDK: fast -> ~1.82 GB (~1.8m), balanced -> ~1.72 GB (~2.5m), ultra -> ~1.71 GB (~3.9m).',
       allowed: ['fast', 'balanced', 'ultra'],
       allowedHelp: {
-        'fast': 'Fast creation (<30s): Zstd Level 9 + Libdeflate Level 6 (Default for local dev & presubmits)',
-        'balanced': 'Balanced release: Zstd Level 15 (btopt) + Libdeflate Level 9 + FastCover 110KB dictionary',
-        'ultra': 'Ultra release (~12m): Zstd Level 22 + Libdeflate Level 12 (14MB smaller for public downloads)',
+        'fast': 'Zstd Level 9 + Libdeflate Level 6 (~1.82 GB in ~1.8m; default for main/master & dev)',
+        'balanced': 'Zstd Level 15 (btopt) + Libdeflate Level 9 (~1.72 GB in ~2.5m; default for --stable/--beta)',
+        'ultra': 'Zstd Level 22 + Libdeflate Level 12 (~1.71 GB in ~3.9m; ~13 MB smaller than balanced)',
       },
-      defaultsTo: 'fast',
     )
     ..addOption(
       'strategy',
@@ -549,9 +546,16 @@ class _BuildPipelineConfig {
               ? ProjectProfile.flutter
               : ProjectProfile.detectForDirectory(sdkDir))
         : ProjectProfile.byId(profileOpt, sourceDir: sdkDir);
+    final channel = _parseChannelOption(args);
+    final defaultCompression = (channel == 'stable' || channel == 'beta')
+        ? 'balanced'
+        : 'fast';
     return _BuildPipelineConfig(
       compressionLevel: CompressionLevel.fromString(
-        args?['compression'] as String? ?? 'fast',
+        (args?.wasParsed('compression') == true
+                ? args!['compression'] as String?
+                : null) ??
+            defaultCompression,
       ),
       ingestStrategy: IngestStrategy.fromString(
         args?['strategy'] as String? ?? 'sealed',
@@ -559,7 +563,7 @@ class _BuildPipelineConfig {
       enableTrace: args?['trace'] as bool? ?? false,
       trim: trim,
       stripCache: args?['strip-cache'] as bool? ?? false,
-      channel: _parseChannelOption(args),
+      channel: channel,
       profile: profile,
       pathFilter: parseCliPathFilter(args),
       concurrency: _parseConcurrencyOption(args),

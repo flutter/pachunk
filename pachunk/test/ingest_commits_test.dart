@@ -824,11 +824,13 @@ void main() {
       }
 
       for (final entry in [
-        (['--stable', '3.44.8'], 'stable'),
-        (['--beta', '3.44.8'], 'beta'),
-        (['--master', '3.44.8'], 'master'),
-        (['--main', '3.44.8'], 'main'),
-        (['--channel=beta', '3.44.8'], 'beta'),
+        (['--stable', '3.44.8'], 'stable', 'balanced'),
+        (['--beta', '3.44.8'], 'beta', 'balanced'),
+        (['--master', '3.44.8'], 'master', 'fast'),
+        (['--main', '3.44.8'], 'main', 'fast'),
+        (['--channel=beta', '3.44.8'], 'beta', 'balanced'),
+        (['--stable', '-c', 'fast', '3.44.8'], 'stable', 'fast'),
+        (['--beta', '-c', 'ultra', '3.44.8'], 'beta', 'ultra'),
       ]) {
         final captured = <List<String>>[];
         final res = await runExample(
@@ -840,6 +842,7 @@ void main() {
         );
         expect(res.exitCode, equals(0), reason: 'stderr: ${res.stderr}');
         expect(captured.single, contains('--channel=${entry.$2}'));
+        expect(captured.single, contains('--compression=${entry.$3}'));
       }
     });
   });

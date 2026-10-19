@@ -89,8 +89,10 @@ ArgParser _buildArgParser() {
       abbr: 'c',
       valueHelp: 'C',
       allowed: const ['fast', 'balanced', 'ultra'],
-      defaultsTo: 'fast',
-      help: 'Compression profile: fast, balanced, ultra.',
+      help:
+          'Compression profile (defaults to "balanced" for --stable/--beta, '
+          '"fast" otherwise). On a ~6.4 GB SDK: fast -> ~1.82 GB (~1.8m), '
+          'balanced -> ~1.72 GB (~2.5m), ultra -> ~1.71 GB (~3.9m).',
     )
     ..addOption(
       'sdk-dir',
@@ -571,7 +573,6 @@ Future<int> runIngestFlutterSdk(
   final keepCasPool = parsed.flag('keep-cas-pool');
   final concurrencyRaw = parsed.option('concurrency');
   final concurrencySpecified = parsed.wasParsed('concurrency');
-  final compression = parsed.option('compression')!;
   final strategy = parsed.option('strategy')!;
   final channelSelections = <String>[
     if (parsed.wasParsed('channel') &&
@@ -588,6 +589,11 @@ Future<int> runIngestFlutterSdk(
     return 1;
   }
   final resolvedChannel = channelSelections.singleOrNull;
+  final compression = parsed.wasParsed('compression')
+      ? parsed.option('compression')!
+      : (resolvedChannel == 'stable' || resolvedChannel == 'beta')
+      ? 'balanced'
+      : 'fast';
   final force = parsed.flag('force');
   final clean = parsed.flag('clean');
   final trace = parsed.flag('trace');
