@@ -24,9 +24,41 @@ import 'manifest_pipeline_core.dart';
 export '../common/project_profile.dart' show IngestStrategy;
 
 /// Compression profile modes for manifest build:
-/// - [fast]: Zstd Level 9, Libdeflate Level 6 (fast creation for local dev / presubmit).
-/// - [balanced]: Zstd Level 15 (`btopt`), Libdeflate Level 9 (balanced default for release builds).
-/// - [ultra]: Zstd Level 22, Libdeflate Level 12 (maximum space savings for public SDK releases).
+/// - [fast]: Zstd Level 9 (fast creation for local dev / presubmit).
+/// - [balanced]: Zstd Level 15 (`ZSTD_btopt`) (balanced default for release builds).
+/// - [ultra]: Zstd Level 22 (maximum space savings for monolithic blobs/manifests).
+///
+/// ### Empirical Codec & Level Notes (`Flutter 3.47.7` Benchmark)
+/// 1. **Why Zstd-15 (`balanced`) is optimal for independent `4–24 KiB` FastCDC chunks:**
+///    Zstd Level 15 already runs full backward-optimal parsing (`ZSTD_btopt`)
+///    across each chunk. Higher levels (`L19` / `L22 --ultra`) primarily expand
+///    `windowLog` (`2 MiB`–`128 MiB`), which `libzstd` clamps to `chunk.length`
+///    on independent chunk frames—doubling CI CPU (`93.9s -> 192.4s` on `C8K`
+///    `linux-x64`) while saving only `-0.96 MB` (`< 0.5%`). By contrast, on
+///    multi-megabyte `.fb.zst` manifest TOCs, `L19` (`btultra2`) shrinks wire
+///    size by `-15%` to `-19.4%` and is enforced automatically by
+///    `ManifestPipelineCore`.
+/// 2. **Why alternative per-chunk codecs (`Deflate`, `LZMA2/XZ`, `Brotli`) were rejected:**
+///    On `8 KiB` (`C8K`) chunks (`222.75 MB` with `Zstd L15 + 112 KiB zdict` at
+///    `636 MB/s` single-core decompression):
+///    - `Deflate` (`libdeflate L12` / `zlib L9`) is `+17.7 MB` / `+24.0 MB` larger.
+///    - `LZMA2 / XZ preset 6` beats Zstd at `24 KiB` (`-5.88 MB`), but regresses
+///      badly on `8 KiB` (`+6.31 MB` larger) and `4 KiB` (`+19.49 MB` larger)
+///      while decompressing `7.2x` slower (`88 MB/s` vs `636 MB/s`).
+///    - `Brotli q11` saves `-3.15 MB` on `8 KiB` chunks (`219.60 MB`), but costs
+///      `11.7x` more CI CPU (`1,100.6s`) and decompresses `2.6x` slower (`241 MB/s`).
+/// 3. **`libzstd` `256 KiB` Dictionary Strategy Cliff:**
+///    Stock `ZSTD_createCDict(dict, dictSize, 15)` silently downgrades its match
+///    finder from `ZSTD_btopt` (`minMatch = 3, targetLength = 256`) to
+///    `ZSTD_btlazy2` (`minMatch = 5, targetLength = 32`) whenever
+///    `dictSize > 256 KiB`, causing a `512 KiB` or `1 MiB` dictionary to regress
+///    `.pack` size by `+7.5 MB` to `+10.5 MB` unless `ZSTD_createCDict_advanced`
+///    explicitly pins `ZSTD_btopt`.
+///
+/// [libdeflateLevel] is not applied to unrolled `.jar` / `.zip` archives:
+/// they are always canonicalized at
+/// [BuildInfoBlock.kCanonicalArchiveDeflateLevel] so clients reproduce the
+/// same archive `finalHash` whichever profile built the release.
 enum CompressionLevel {
   fast(zstdLevel: 9, libdeflateLevel: 6, name: 'fast'),
   balanced(zstdLevel: 15, libdeflateLevel: 9, name: 'balanced'),
@@ -131,6 +163,11 @@ class CiManifestBuilder {
   final ProjectProfile? _profile;
   final PathFilter? pathFilter;
 
+  /// FastCDC parameters used for every chunking route (raw CDC, partitioned
+  /// large binaries, unrolled archive members, Zucchini skeletons and
+  /// pointer tables) and recorded in the manifest and `.pack` info blocks.
+  final FastCdcConfig fastCdcConfig;
+
   ProjectProfile get profile => _profile ?? ProjectProfile.flutter;
 
   CiManifestBuilder({
@@ -149,6 +186,7 @@ class CiManifestBuilder {
     this.channel,
     this._profile,
     this.pathFilter,
+    this.fastCdcConfig = const FastCdcConfig(),
   }) {
     if (blobDir != null && !blobDir!.existsSync()) {
       blobDir!.createSync(recursive: true);
@@ -614,6 +652,9 @@ class CiManifestBuilder {
 
   /// Builds a release manifest FlatBuffer, packfile, and populates CAS pool.
   /// Parallelized across CPU cores using [WorkerPool] isolates.
+  ///
+  /// [fastCdcConfig] overrides the builder's [CiManifestBuilder.fastCdcConfig]
+  /// for this build.
   Future<CiManifestBuildResult> buildManifest({
     required Directory sourceDir,
     required String version,
@@ -630,10 +671,20 @@ class CiManifestBuilder {
     PathFilter? filter,
     List<String>? aliases,
     bool createEngineAlias = true,
+    FastCdcConfig? fastCdcConfig,
     ProgressViewModel? progress,
     void Function(String step, dynamic details)? onStatus,
   }) async {
     final effectiveCompression = compression ?? this.compression;
+    final effectiveFastCdc = fastCdcConfig ?? this.fastCdcConfig;
+    final fastCdcError = effectiveFastCdc.validationError;
+    if (fastCdcError != null) {
+      throw ArgumentError.value(
+        effectiveFastCdc,
+        'fastCdcConfig',
+        fastCdcError,
+      );
+    }
     final effectiveStrategy = strategy ?? this.strategy;
     final effectiveTrim = trim ?? this.trim;
     final effectiveStripCache = stripCache ?? this.stripCache;
@@ -658,6 +709,7 @@ class CiManifestBuilder {
         'strategy': effectiveStrategy.name,
         'compression': effectiveCompression.name,
         'profile': effectiveProfile.id,
+        'fastcdc': effectiveFastCdc.toString(),
       },
     );
 
@@ -685,6 +737,7 @@ class CiManifestBuilder {
         version: version,
         effectiveCompression: effectiveCompression,
         effectiveProfile: effectiveProfile,
+        effectiveFastCdc: effectiveFastCdc,
         pool: pool,
         trace: trace,
         vm: vm,
@@ -729,6 +782,7 @@ class CiManifestBuilder {
         packUrl: packUrl,
         effectiveCompression: effectiveCompression,
         effectiveProfile: effectiveProfile,
+        effectiveFastCdc: effectiveFastCdc,
         aliases: aliases,
         createEngineAlias: createEngineAlias,
         packWriter: packWriter,
@@ -833,6 +887,7 @@ class CiManifestBuilder {
     required String version,
     required CompressionLevel effectiveCompression,
     required ProjectProfile effectiveProfile,
+    required FastCdcConfig effectiveFastCdc,
     required WorkerPool pool,
     required TraceRecorder trace,
     required ProgressViewModel? vm,
@@ -846,6 +901,7 @@ class CiManifestBuilder {
       recordTrace: tracer != null,
       zstdLevel: effectiveCompression.zstdLevel,
       profileId: effectiveProfile.sourcePath ?? effectiveProfile.id,
+      fastCdcConfig: effectiveFastCdc,
       casDirPath: casPool.storageDir.path,
     );
 
@@ -1231,6 +1287,7 @@ class CiManifestBuilder {
     required String? packUrl,
     required CompressionLevel effectiveCompression,
     required ProjectProfile effectiveProfile,
+    required FastCdcConfig effectiveFastCdc,
     required List<String>? aliases,
     required bool createEngineAlias,
     required PackfileWriter packWriter,
@@ -1259,10 +1316,15 @@ class CiManifestBuilder {
       packWriter.setSourcePackages(upstreamMeta.sourcePackages!);
     }
 
+    // Recorded in both the `.pack` header and the manifest: every fastcdc.*
+    // key comes from the config the chunks were cut with, and
+    // `zip.compression_level` records the canonical archive level (always
+    // L9, see ManifestPipelineCore.prepareIngestJobs), not the profile's.
     final buildInfoBlock = BuildInfoBlock.createDefault(
       zstdChunkLevel: effectiveCompression.zstdLevel,
-      zipCompressionLevel: effectiveCompression.libdeflateLevel,
+      zipCompressionLevel: BuildInfoBlock.kCanonicalArchiveDeflateLevel,
       zstdDictSize: zdict.isNotEmpty ? zdict.length : 112_640,
+      fastCdcConfig: effectiveFastCdc,
     );
     packWriter.setInfoBlock(buildInfoBlock);
 

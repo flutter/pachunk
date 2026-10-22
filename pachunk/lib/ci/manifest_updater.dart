@@ -250,6 +250,10 @@ class ManifestUpdater {
   }
 
   /// Incrementally updates the release manifest and packfile.
+  ///
+  /// Added files are chunked with the existing release's FastCDC parameters
+  /// (read from its info block) unless [fastCdcConfig] explicitly overrides
+  /// them, so the updated release stays self-consistent.
   Future<ManifestUpdateResult> update({
     required File manifestFile,
     required File packFile,
@@ -268,6 +272,7 @@ class ManifestUpdater {
     String? engineContentSha,
     ProjectProfile? profile,
     PathFilter? filter,
+    FastCdcConfig? fastCdcConfig,
     ProgressViewModel? progress,
     void Function(String step, dynamic details)? onStatus,
   }) async {
@@ -301,6 +306,23 @@ class ManifestUpdater {
     final existingManifest = ManifestConverter.load(manifestFile.path);
     final targetVersion = version ?? existingManifest.releaseId;
     final oldHeader = PackfileReader.readHeaderFromFileSync(packFile);
+    final existingInfoBlock = resolveExistingInfoBlock(
+      existingManifest: existingManifest,
+      oldHeader: oldHeader,
+    );
+    final existingFastCdc = FastCdcConfig.fromInfoBlock(existingInfoBlock);
+    final resolvedFastCdc = fastCdcConfig ?? existingFastCdc;
+    final fastCdcError = resolvedFastCdc.validationError;
+    if (fastCdcError != null) {
+      throw ArgumentError.value(resolvedFastCdc, 'fastCdcConfig', fastCdcError);
+    }
+    if (resolvedFastCdc != existingFastCdc) {
+      final msg =
+          '⚠️ Overriding release FastCDC parameters ($existingFastCdc) with '
+          '$resolvedFastCdc: only added files use the new parameters.';
+      vm?.log(msg);
+      onStatus?.call('fastcdc_override', msg);
+    }
     final oldRaf = packFile.openSync(mode: FileMode.read);
     final pool = workerPool ?? WorkerPool(concurrency: concurrency);
 
@@ -318,6 +340,7 @@ class ManifestUpdater {
         effectiveCompression: effectiveCompression,
         effectiveProfile: effectiveProfile,
         effectiveFilter: effectiveFilter,
+        fastCdcConfig: resolvedFastCdc,
         pool: pool,
         trace: trace,
         vm: vm,
@@ -350,6 +373,7 @@ class ManifestUpdater {
         oldHeader: oldHeader,
         effectiveCompression: effectiveCompression,
         zdict: dictInfo.zdict,
+        fastCdcConfig: resolvedFastCdc,
       );
 
       final targetPackPath = outputPackPath ?? packFile.path;
@@ -460,6 +484,7 @@ class ManifestUpdater {
     required CompressionLevel effectiveCompression,
     required ProjectProfile effectiveProfile,
     required PathFilter? effectiveFilter,
+    required FastCdcConfig fastCdcConfig,
     required WorkerPool pool,
     required TraceRecorder trace,
     required ProgressViewModel? vm,
@@ -515,6 +540,7 @@ class ManifestUpdater {
       recordTrace: tracer != null,
       zstdLevel: effectiveCompression.zstdLevel,
       profileId: effectiveProfile.sourcePath ?? effectiveProfile.id,
+      fastCdcConfig: fastCdcConfig,
       casDirPath: casPool?.storageDir.path,
     );
 
@@ -867,19 +893,42 @@ class ManifestUpdater {
     return false;
   }
 
+  /// Returns the build parameters of an existing release: the `.pack` header
+  /// info block overlaid with the manifest info block (the manifest wins when
+  /// both record a key).
+  static Map<String, String> resolveExistingInfoBlock({
+    required ReleaseManifest existingManifest,
+    required PackfileHeader oldHeader,
+  }) => <String, String>{...oldHeader.infoBlock, ...existingManifest.infoBlock};
+
   /// Builds the merged info block (`[HIGH-8]`): existing/old keys are spread first, and
   /// current runtime compression parameters are overlaid on top (preserving `zstd.version`
   /// from `oldHeader` when `zdict` is reused).
+  ///
+  /// FastCDC parameters describe chunks already in the pack, so they are
+  /// never replaced by runtime defaults: every `fastcdc.*` key comes from
+  /// [fastCdcConfig] (the existing release's config when null).
+  /// `zip.compression_level` records the canonical archive level
+  /// ([BuildInfoBlock.kCanonicalArchiveDeflateLevel]), not the profile's
+  /// libdeflate level.
   static Map<String, String> buildMergedInfoBlock({
     required ReleaseManifest existingManifest,
     required PackfileHeader oldHeader,
     required CompressionLevel effectiveCompression,
     required Uint8List zdict,
+    FastCdcConfig? fastCdcConfig,
   }) {
+    final existingInfo = resolveExistingInfoBlock(
+      existingManifest: existingManifest,
+      oldHeader: oldHeader,
+    );
+    final resolvedFastCdc =
+        fastCdcConfig ?? FastCdcConfig.fromInfoBlock(existingInfo);
     final currentDefaults = BuildInfoBlock.createDefault(
       zstdChunkLevel: effectiveCompression.zstdLevel,
-      zipCompressionLevel: effectiveCompression.libdeflateLevel,
+      zipCompressionLevel: BuildInfoBlock.kCanonicalArchiveDeflateLevel,
       zstdDictSize: zdict.isNotEmpty ? zdict.length : 112_640,
+      fastCdcConfig: resolvedFastCdc,
     );
     final preservedZstdVersion = zdict.isNotEmpty
         ? (oldHeader.infoBlock[BuildInfoBlock.kZstdVersion] ??

@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
@@ -141,6 +142,8 @@ abstract final class ManifestPipelineCore {
 
   /// Prepares [FileIngestJob]s for regular files and direct [FileIngestResult]s
   /// for symlinks and empty directories.
+  ///
+  /// Every job chunks with [fastCdcConfig].
   static ({
     List<FileIngestJob> jobs,
     Map<int, FileIngestResult> directResults,
@@ -219,7 +222,11 @@ abstract final class ManifestPipelineCore {
             recordTrace: recordTrace,
             fileSize: fSize,
             zstdLevel: zstdLevel,
-            deflateLevel: 9,
+            // Canonical archives are always re-deflated at L9, never at the
+            // profile's libdeflate level: clients re-roll at this fixed level
+            // to reproduce each archive's `finalHash`, and identical archives
+            // keep the same hash across fast / balanced / ultra builds.
+            deflateLevel: BuildInfoBlock.kCanonicalArchiveDeflateLevel,
             hostOs: tag.hostOs,
             hostArch: tag.hostArch,
             profileId: profileId,
@@ -675,7 +682,16 @@ abstract final class ManifestPipelineCore {
     return (fbPath: '$requestedPath.fb', fbZstPath: '$requestedPath.fb.zst');
   }
 
+  /// Minimum zstd level for `.fb.zst` manifests.
+  ///
+  /// Every client downloads the manifest, so it is compressed at L19 or above
+  /// even for `fast` / `balanced` chunk profiles, which saves 15-19% on
+  /// production manifests.
+  static const int kMinManifestZstdLevel = 19;
+
   /// Serializes and atomically commits [manifest] to disk (.fb, .fb.zst, and/or .json).
+  ///
+  /// The `.fb.zst` is compressed at `max(zstdLevel, kMinManifestZstdLevel)`.
   static ({String fbPath, String fbZstPath, String manifestSha256Hex})
   writeManifestAtomically({
     required ReleaseManifest manifest,
@@ -708,7 +724,7 @@ abstract final class ManifestPipelineCore {
     );
     final compressedFb = TriPathDispatcher.compressZstd(
       fbBytes,
-      level: zstdLevel,
+      level: math.max(zstdLevel, kMinManifestZstdLevel),
     );
     final sha256Hex = sha256.convert(compressedFb).toString();
     writeBytesAtomically(File(paths.fbZstPath), compressedFb);

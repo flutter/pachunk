@@ -121,7 +121,80 @@ void _addArchiveMismatchAndTraceFlags(
   }
 }
 
+const String _kCoalesceGapOption = 'coalesce-gap';
+const String _kMaxConcurrentRequestsOption = 'max-concurrent-requests';
+
+void _addCoalesceGapOption(ArgParser parser) {
+  parser
+    ..addOption(
+      _kCoalesceGapOption,
+      valueHelp: 'bytes',
+      defaultsTo: '${PackDownloader.kDefaultCoalesceGapThreshold}',
+      help:
+          'Maximum byte gap bridged when coalescing missing chunks into one HTTP '
+          'Range request (0 = adjacent chunks only, -1 = never coalesce). Over '
+          'multiplexed HTTP/2 an extra Range costs ~65 B of headers, so bridging '
+          'large gaps downloads and discards unchanged bytes.',
+    )
+    ..addOption(
+      _kMaxConcurrentRequestsOption,
+      valueHelp: 'count',
+      defaultsTo: '${PackDownloader.kDefaultMaxConcurrentRequests}',
+      help:
+          'Maximum concurrent HTTP Range requests multiplexed over HTTP/2 '
+          '(must be >= 1).',
+    );
+}
+
+/// Parses `--coalesce-gap`, defaulting to
+/// [PackDownloader.kDefaultCoalesceGapThreshold] when the command does not
+/// define or receive the option.
+int _parseCoalesceGap(ArgResults? args) {
+  if (args == null || !args.options.contains(_kCoalesceGapOption)) {
+    return PackDownloader.kDefaultCoalesceGapThreshold;
+  }
+  final raw = args[_kCoalesceGapOption] as String?;
+  if (raw == null) return PackDownloader.kDefaultCoalesceGapThreshold;
+  final parsed = int.tryParse(raw.trim());
+  if (parsed == null || parsed < -1) {
+    throw UsageException(
+      'Invalid --$_kCoalesceGapOption value "$raw": expected an integer >= -1.',
+      '',
+    );
+  }
+  return parsed;
+}
+
+/// Parses `--max-concurrent-requests`, defaulting to
+/// [PackDownloader.kDefaultMaxConcurrentRequests] when the command does not
+/// define or receive the option.
+int _parseMaxConcurrentRequests(ArgResults? args) {
+  if (args == null || !args.options.contains(_kMaxConcurrentRequestsOption)) {
+    return PackDownloader.kDefaultMaxConcurrentRequests;
+  }
+  final raw = args[_kMaxConcurrentRequestsOption] as String?;
+  if (raw == null) return PackDownloader.kDefaultMaxConcurrentRequests;
+  final parsed = int.tryParse(raw.trim());
+  if (parsed == null || parsed < 1) {
+    throw UsageException(
+      'Invalid --$_kMaxConcurrentRequestsOption value "$raw": expected an integer >= 1.',
+      '',
+    );
+  }
+  return parsed;
+}
+
+PackDownloader _createPackDownloader(
+  ArgResults? args, {
+  TraceRecorder? tracer,
+}) => PackDownloader(
+  tracer: tracer,
+  defaultCoalesceGapThreshold: _parseCoalesceGap(args),
+  defaultMaxConcurrentRequests: _parseMaxConcurrentRequests(args),
+);
+
 void _addDualModeClientOptions(ArgParser parser) {
+  _addCoalesceGapOption(parser);
   parser
     ..addOption('db', abbr: 'd', help: 'Path to local cas.db (for --cas mode)')
     ..addFlag(
@@ -434,7 +507,10 @@ Future<void> _runCasServerDownload({
   final engineContentSha = profile.clientHooks.readInstalledEngineRevision(
     ctx.targetDir,
   );
-  final downloader = PackDownloader(tracer: ctx.traceRecorder);
+  final downloader = _createPackDownloader(
+    argResults,
+    tracer: ctx.traceRecorder,
+  );
   try {
     await _withClientCasDb(argResults, tracer: ctx.traceRecorder, (
       clientDb,
@@ -526,7 +602,7 @@ Future<void> _executeZeroCasFlow({
       .readInstalledEngineRevision(ctx.targetDir);
   final progress = ProgressViewModel(view: ProgressView.detect());
   final downloader = serverUrl != null
-      ? PackDownloader(tracer: ctx.traceRecorder)
+      ? _createPackDownloader(argResults, tracer: ctx.traceRecorder)
       : null;
 
   try {
@@ -1029,6 +1105,7 @@ class AddCommand extends Command<void> {
         negatable: false,
         help: 'Record Perfetto execution trace',
       );
+    _addCoalesceGapOption(argParser);
     _addComponentFilterOptions(argParser);
   }
 
@@ -1087,7 +1164,7 @@ class AddCommand extends Command<void> {
     );
 
     final serverUrl = serverUrlStr != null ? Uri.parse(serverUrlStr) : null;
-    final downloader = PackDownloader();
+    final downloader = _createPackDownloader(argResults);
     final progress = ProgressViewModel(view: ProgressView.detect());
     try {
       final manifest = await _loadOrFetchManifest(

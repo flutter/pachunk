@@ -354,6 +354,7 @@ class ZeroCasEngine {
     Set<String>? preservedPaths,
     Set<String>? tamperedKeptPaths,
     ArtifactClassifier? classifier,
+    FastCdcConfig? localFastCdc,
     ProgressViewModel? progress,
   }) {
     final indexer = _LocalDonorIndexer(
@@ -375,6 +376,7 @@ class ZeroCasEngine {
       classifier: classifier ?? profile.classifier,
       progress: progress,
       tracer: tracer,
+      localFastCdc: localFastCdc,
     );
     return indexer.buildIndex();
   }
@@ -551,6 +553,10 @@ class _UpgradeSession {
   ReleaseManifest? effectiveSourceManifest;
   bool effectiveAllowArchiveSizeMismatch = false;
 
+  /// FastCDC config of the chunk coordinates the client knew for its local
+  /// files before this upgrade (see [_validateFastCacheFastCdc]).
+  FastCdcConfig localFastCdc = const FastCdcConfig();
+
   int localSlicesUsed = 0;
   int localSlicesReusedBytes = 0;
   int downloadedChunksCount = 0;
@@ -691,9 +697,9 @@ class _UpgradeSession {
       resolved = clientHooks.normalizeManifestForFilter(resolved, sourceFilter);
       priorSourceRelease ??= resolved.releaseId;
       priorEngineRevision ??= resolved.engineRevision;
-      fastCache.preloadFromManifest(resolved);
     }
     effectiveSourceManifest = resolved;
+    _validateFastCacheFastCdc(resolved);
 
     final targetVer =
         effectiveTargetManifest.infoBlock[BuildInfoBlock.kLibdeflateVersion];
@@ -704,6 +710,34 @@ class _UpgradeSession {
         _isDifferentLibdeflate(targetVer) ||
         _isDifferentLibdeflate(sourceVer);
     effectiveAllowArchiveSizeMismatch = allowArchiveSizeMismatch || hasMismatch;
+  }
+
+  /// Keeps `.fast_cache.fb` chunk coordinates only when they were computed
+  /// with the target FastCDC config, stamps the cache with that config, and
+  /// preloads [source] coordinates only when [source] used the same config.
+  ///
+  /// Caches written before the stamp existed only ever held coordinates for
+  /// the production defaults, so they are treated as default-config caches.
+  /// [localFastCdc] is resolved before the stamp is overwritten: without a
+  /// source manifest, the stamp is the only record of the local config.
+  void _validateFastCacheFastCdc(ReleaseManifest? source) {
+    final targetFastCdc = _LocalDonorIndexer.resolveTargetFastCdc(
+      effectiveTargetManifest,
+      source,
+    );
+    localFastCdc = _LocalDonorIndexer.resolveLocalFastCdc(source, fastCache);
+    final cachedFastCdc = fastCache.fastCdcConfig ?? const FastCdcConfig();
+    if (cachedFastCdc != targetFastCdc) {
+      fastCache.clearChunkCoordinates();
+    }
+    fastCache.fastCdcConfig = targetFastCdc;
+    if (source != null) {
+      fastCache.preloadFromManifest(
+        source,
+        includeChunkCoords:
+            FastCdcConfig.fromInfoBlock(source.infoBlock) == targetFastCdc,
+      );
+    }
   }
 
   static bool _isDifferentLibdeflate(String? version) =>
@@ -1015,6 +1049,7 @@ class _UpgradeSession {
         preservedPaths: preservedPaths.difference(tamperedKeptPaths),
         tamperedKeptPaths: tamperedKeptPaths,
         classifier: classifier,
+        localFastCdc: localFastCdc,
         progress: vm,
       ),
       category: 'indexing',
@@ -1430,26 +1465,37 @@ class _UpgradeSession {
   ) async {
     final pool = WorkerPool();
     final results = await pool.decompressChunksParallel(jobs);
-    for (final res in results) {
-      if (!res.success) continue;
-      final clean = cleanHashPrefix(res.hash);
-      final entry =
-          manifestChunkEntries.getCanonical(res.hash) ??
-          header?.getEntry(res.hash);
-      final int chunkLen;
-      if (res.offHeapRef != null) {
-        inMemoryOffHeapChunks.putOffHeap(res.hash, res.offHeapRef!);
-        chunkLen = res.offHeapRef!.length;
-      } else {
-        inMemoryChunks.putCanonical(res.hash, res.data);
-        chunkLen = res.data.length;
+    for (var i = 0; i < results.length; i++) {
+      final res = results[i];
+      if (!res.success) {
+        res.offHeapRef?.free();
+        continue;
       }
-      missingHashes.removeWhere((h) => cleanHashPrefix(h) == clean);
-      downloadedChunksCount++;
-      downloadedBytesCount += chunkLen;
-      vm?.incrementItems(1, chunkLen, res.hash);
-      if (entry != null) {
-        _trackDownloaded(res.hash, entry.length, chunkLen);
+      try {
+        final clean = cleanHashPrefix(res.hash);
+        final entry =
+            manifestChunkEntries.getCanonical(res.hash) ??
+            header?.getEntry(res.hash);
+        final int chunkLen;
+        if (res.offHeapRef != null) {
+          inMemoryOffHeapChunks.putOffHeap(res.hash, res.offHeapRef!);
+          chunkLen = res.offHeapRef!.length;
+        } else {
+          inMemoryChunks.putCanonical(res.hash, res.data);
+          chunkLen = res.data.length;
+        }
+        missingHashes.removeWhere((h) => cleanHashPrefix(h) == clean);
+        downloadedChunksCount++;
+        downloadedBytesCount += chunkLen;
+        vm?.incrementItems(1, chunkLen, res.hash);
+        if (entry != null) {
+          _trackDownloaded(res.hash, entry.length, chunkLen);
+        }
+      } catch (_) {
+        for (var j = i + 1; j < results.length; j++) {
+          results[j].offHeapRef?.free();
+        }
+        rethrow;
       }
     }
   }
@@ -1941,6 +1987,10 @@ class _UpgradeSession {
 }
 
 class _LocalDonorIndexer {
+  /// Largest local file the no-source-manifest fallback re-chunks. Cross-config
+  /// upgrades re-chunk every local file, since no local coordinates match.
+  static const int _kFallbackMaxDonorBytes = 128 * 1024 * 1024;
+
   final Map<String, File> existingFiles;
   final ReleaseManifest? sourceManifest;
   final ReleaseManifest? targetManifest;
@@ -1965,11 +2015,25 @@ class _LocalDonorIndexer {
   late final bool filterByNeededHashes = artifactsToUpdate != null;
   late final Set<String> neededHashes = _computeNeededHashes();
   final Set<String> claimedHashes = <String>{};
-  late final FastCdcConfig fastCdcConfig = FastCdcConfig.fromInfoBlock(
-    targetManifest != null && targetManifest!.infoBlock.isNotEmpty
-        ? targetManifest!.infoBlock
-        : sourceManifest?.infoBlock,
+
+  /// FastCDC config every needed chunk was cut with.
+  late final FastCdcConfig targetFastCdc = resolveTargetFastCdc(
+    targetManifest,
+    sourceManifest,
   );
+
+  /// FastCDC config of the chunk coordinates the client knows for its local
+  /// files (see [resolveLocalFastCdc]).
+  final FastCdcConfig localFastCdc;
+
+  /// The local coordinates describe chunks the target never references, so
+  /// every local donor must be re-chunked with [targetFastCdc].
+  late final bool isCrossConfig = localFastCdc != targetFastCdc;
+
+  /// Cached `.fast_cache.fb` coordinates are only valid for the config they
+  /// were stamped with (unstamped legacy caches hold default-config ones).
+  late final bool cachedCoordsMatchTarget =
+      (fastCache?.fastCdcConfig ?? const FastCdcConfig()) == targetFastCdc;
   final List<LocalIndexingJob> jobs = <LocalIndexingJob>[];
 
   _LocalDonorIndexer({
@@ -1989,13 +2053,40 @@ class _LocalDonorIndexer {
     required this.classifier,
     required this.progress,
     required this.tracer,
-  }) : warningSet = warningSet ?? warnings.toSet();
+    FastCdcConfig? localFastCdc,
+  }) : warningSet = warningSet ?? warnings.toSet(),
+       localFastCdc =
+           localFastCdc ?? resolveLocalFastCdc(sourceManifest, fastCache);
+
+  /// Resolves the FastCDC config of the chunk coordinates known for the local
+  /// files: [source]'s config, else the `.fast_cache.fb` stamp of [cache].
+  ///
+  /// Unstamped caches (written before the stamp existed) and installs without
+  /// a cache (for example unpacked from a zip or tarball) count as the
+  /// production defaults.
+  static FastCdcConfig resolveLocalFastCdc(
+    ReleaseManifest? source,
+    FastPathCache? cache,
+  ) => source != null
+      ? FastCdcConfig.fromInfoBlock(source.infoBlock)
+      : (cache?.fastCdcConfig ?? const FastCdcConfig());
+
+  /// Resolves the FastCDC config of [target] (falling back to [source] for
+  /// legacy targets without an info block).
+  static FastCdcConfig resolveTargetFastCdc(
+    ReleaseManifest? target,
+    ReleaseManifest? source,
+  ) => FastCdcConfig.fromInfoBlock(
+    target != null && target.infoBlock.isNotEmpty
+        ? target.infoBlock
+        : source?.infoBlock,
+  );
 
   Future<void> buildIndex() async {
-    if (sourceManifest != null) {
+    if (sourceManifest != null && !isCrossConfig) {
       _collectSourceManifestJobs();
     } else {
-      _collectFallbackJobs();
+      _collectFallbackJobs(reindexEverything: isCrossConfig);
     }
     if (jobs.isNotEmpty) {
       await _executeJobs();
@@ -2359,7 +2450,7 @@ class _LocalDonorIndexer {
             : null,
         recordTrace: tracer != null,
         returnOffHeap: localOffHeapChunks != null,
-        fastCdcConfig: fastCdcConfig,
+        fastCdcConfig: targetFastCdc,
       ),
     );
   }
@@ -2527,7 +2618,7 @@ class _LocalDonorIndexer {
         neededHashes: !filterByNeededHashes ? neededHashes : jobNeeded,
         recordTrace: tracer != null,
         returnOffHeap: localOffHeapChunks != null,
-        fastCdcConfig: fastCdcConfig,
+        fastCdcConfig: targetFastCdc,
       ),
     );
   }
@@ -2692,27 +2783,53 @@ class _LocalDonorIndexer {
     }
   }
 
-  void _collectFallbackJobs() {
+  /// Re-chunks local files with [targetFastCdc] when no usable source-manifest
+  /// coordinates exist.
+  ///
+  /// Same-config upgrades without a source manifest skip files of
+  /// [_kFallbackMaxDonorBytes] or more and archives (legacy behavior). With
+  /// [reindexEverything] (cross-config upgrades, with or without a source
+  /// manifest) every local file is re-chunked and every local `.jar` / `.zip`
+  /// is unrolled, because no chunk coordinate known for them matches the
+  /// target's chunks.
+  void _collectFallbackJobs({required bool reindexEverything}) {
     for (final entry in existingFiles.entries) {
       final file = entry.value;
       if (!file.existsSync()) continue;
       final fileLen = file.lengthSync();
-      if (fileLen > 0 && fileLen < 128 * 1024 * 1024) {
-        if (_processFallbackDonorFile(entry.key, file, fileLen)) continue;
+      final isEligible =
+          fileLen > 0 &&
+          (reindexEverything || fileLen < _kFallbackMaxDonorBytes);
+      if (isEligible &&
+          _processFallbackDonorFile(
+            entry.key,
+            file,
+            fileLen,
+            unrollArchives: reindexEverything,
+          )) {
+        continue;
       }
       progress?.incrementItems(1, 0, entry.key);
     }
   }
 
-  bool _processFallbackDonorFile(String relPath, File file, int fileLen) {
+  bool _processFallbackDonorFile(
+    String relPath,
+    File file,
+    int fileLen, {
+    required bool unrollArchives,
+  }) {
     final headerBytes = _readFallbackHeaderProbe(relPath, file, fileLen);
     final route = classifier.classifyRoutingType(
       relPath,
       headerBytes: headerBytes,
     );
+    // Blob-routed files (e.g. multi-hundred-MiB .pdb) can never donate chunks;
+    // indexing them would only read the whole file.
+    if (route == RoutingType.blob) return false;
     final cached = fastCache?.getEntry(relPath);
     final useCachedCoords =
-        fastCdcConfig.isDefault && cached != null && cached.size == fileLen;
+        cachedCoordsMatchTarget && cached != null && cached.size == fileLen;
 
     if (route == RoutingType.cdc &&
         useCachedCoords &&
@@ -2730,7 +2847,29 @@ class _LocalDonorIndexer {
       return true;
     }
 
-    if (route == RoutingType.archive) return false;
+    if (route == RoutingType.archive) {
+      if (!unrollArchives) return false;
+      final targetChildren = targetIndex.archiveChildren[relPath];
+      jobs.add(
+        LocalIndexingJob(
+          fileIndex: jobs.length,
+          filePath: file.path,
+          relativePath: relPath,
+          routingType: RoutingType.archive.value,
+          // No source artifact: the worker extracts and re-chunks every
+          // member. Target members only hint how same-named members are
+          // routed (Zucchini or raw CDC); other members are routed by magic.
+          childArtifacts: targetChildren != null && targetChildren.isNotEmpty
+              ? targetChildren
+              : null,
+          neededHashes: neededHashes,
+          recordTrace: tracer != null,
+          returnOffHeap: localOffHeapChunks != null,
+          fastCdcConfig: targetFastCdc,
+        ),
+      );
+      return true;
+    }
     jobs.add(
       LocalIndexingJob(
         fileIndex: jobs.length,
@@ -2741,7 +2880,7 @@ class _LocalDonorIndexer {
         cachedChunkCoords: useCachedCoords ? cached.chunkCoords : null,
         recordTrace: tracer != null,
         returnOffHeap: localOffHeapChunks != null,
-        fastCdcConfig: fastCdcConfig,
+        fastCdcConfig: targetFastCdc,
       ),
     );
     return true;

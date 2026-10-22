@@ -30,6 +30,17 @@ final RegExp _engineChangePathPattern = RegExp(
   r'^(DEPS|engine/.*|bin/internal/release-candidate-branch\.version)$',
 );
 
+/// FastCDC options forwarded verbatim to `pachunk_pack ingest`.
+const List<String> _kFastCdcOptionNames = [
+  'cdc-profile',
+  'cdc-min',
+  'cdc-avg',
+  'cdc-max',
+  'cdc-mask-s',
+  'cdc-mask-l',
+  'cdc-shift',
+];
+
 ArgParser _buildArgParser() {
   return ArgParser()
     ..addMultiOption(
@@ -130,6 +141,44 @@ ArgParser _buildArgParser() {
       abbr: 'j',
       valueHelp: 'N',
       help: 'Number of parallel worker isolate threads.',
+    )
+    ..addOption(
+      'cdc-profile',
+      valueHelp: 'PROFILE',
+      allowed: const ['t0', 'c32k', 'c16k', 'c8k', 'c4k', 'c2k'],
+      help:
+          'FastCDC chunking profile forwarded to pachunk_pack '
+          '(default: t0, the production ~24 KiB mean).',
+    )
+    ..addOption(
+      'cdc-min',
+      valueHelp: 'BYTES',
+      help: 'FastCDC minimum chunk size override.',
+    )
+    ..addOption(
+      'cdc-avg',
+      valueHelp: 'BYTES',
+      help: 'FastCDC normalization point (avg / mid) override.',
+    )
+    ..addOption(
+      'cdc-max',
+      valueHelp: 'BYTES',
+      help: 'FastCDC maximum chunk size override.',
+    )
+    ..addOption(
+      'cdc-mask-s',
+      valueHelp: 'MASK',
+      help: 'FastCDC small-phase mask override (e.g. 0x7fff).',
+    )
+    ..addOption(
+      'cdc-mask-l',
+      valueHelp: 'MASK',
+      help: 'FastCDC large-phase mask override (e.g. 0x0fff).',
+    )
+    ..addOption(
+      'cdc-shift',
+      valueHelp: 'BITS',
+      help: 'FastCDC Gear fingerprint shift override.',
     )
     ..addFlag(
       'force',
@@ -600,6 +649,11 @@ Future<int> runIngestFlutterSdk(
   final dryRun = parsed.flag('dry-run');
   final countRaw = parsed.option('count');
   final countSpecified = parsed.wasParsed('count');
+  // Forward only explicitly given FastCDC flags; pachunk_pack validates them.
+  final fastCdcArgs = <String>[
+    for (final name in _kFastCdcOptionNames)
+      if (parsed.wasParsed(name)) '--$name=${parsed.option(name)}',
+  ];
 
   if (casPoolSpecified && (casPool == null || casPool.trim().isEmpty)) {
     stderrSink.writeln('Error: --cas-pool cannot be empty.');
@@ -783,6 +837,7 @@ Future<int> runIngestFlutterSdk(
         '--cas-pool=${casPool.trim()}',
       if (keepCasPool) '--keep-cas-pool',
       if (concurrencyRaw != null) '--concurrency=$concurrencyRaw',
+      ...fastCdcArgs,
       '-o',
       manifestOut,
       '-p',

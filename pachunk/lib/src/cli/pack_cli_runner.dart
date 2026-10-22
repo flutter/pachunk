@@ -17,10 +17,13 @@ import 'package:pachunk/ci/flutter_precacher.dart';
 import 'package:pachunk/ci/manifest_differ.dart';
 import 'package:pachunk/ci/manifest_updater.dart';
 import 'package:pachunk/common/manifest_converter.dart';
+import 'package:pachunk/common/packfile.dart';
 import 'package:pachunk/common/progress_view.dart';
 import 'package:pachunk/common/progress_view_model.dart';
 import 'package:pachunk/common/project_profile.dart';
 import 'package:pachunk/common/sample_release_generator.dart';
+import 'package:pachunk/common/schema.dart'
+    show FastCdcConfig, parseFlexibleInt;
 import 'package:pachunk/common/tracing.dart';
 import 'package:pachunk/server/pack_server.dart';
 import 'package:pachunk/src/cli/exit_code.dart';
@@ -145,9 +148,11 @@ void _addCommonPackOptions(ArgParser parser) {
           'On a ~6.4 GB SDK: fast -> ~1.82 GB (~1.8m), balanced -> ~1.72 GB (~2.5m), ultra -> ~1.71 GB (~3.9m).',
       allowed: ['fast', 'balanced', 'ultra'],
       allowedHelp: {
-        'fast': 'Zstd Level 9 + Libdeflate Level 6 (~1.82 GB in ~1.8m; default for main/master & dev)',
-        'balanced': 'Zstd Level 15 (btopt) + Libdeflate Level 9 (~1.72 GB in ~2.5m; default for --stable/--beta)',
-        'ultra': 'Zstd Level 22 + Libdeflate Level 12 (~1.71 GB in ~3.9m; ~13 MB smaller than balanced)',
+        'fast':
+            'Zstd Level 9 (~1.82 GB in ~1.8m; default for main/master & dev)',
+        'balanced': 'Zstd Level 15 (btopt) (~1.72 GB in ~2.5m; default for --stable/--beta)',
+        'ultra':
+            'Zstd Level 22 (~1.71 GB in ~3.9m; ~13 MB smaller than balanced)',
       },
     )
     ..addOption(
@@ -175,6 +180,126 @@ void _addCommonPackOptions(ArgParser parser) {
       defaultsTo: 'auto',
     );
   addCliFilterOption(parser);
+  _addFastCdcOptions(parser);
+}
+
+const List<String> _kFastCdcOptionNames = [
+  'cdc-profile',
+  'cdc-min',
+  'cdc-avg',
+  'cdc-max',
+  'cdc-mask-s',
+  'cdc-mask-l',
+  'cdc-shift',
+];
+
+void _addFastCdcOptions(ArgParser parser) {
+  parser
+    ..addOption(
+      'cdc-profile',
+      help:
+          'FastCDC chunking profile (default: t0). Builds record it in the '
+          'manifest and .pack info blocks; updates keep the release config '
+          'unless a --cdc-* flag is given.',
+      allowed: FastCdcConfig.namedProfiles.keys,
+      allowedHelp: const {
+        't0': '4096 / 32768 / 262144, 0x7fff / 0x0fff (~24 KiB mean; production default)',
+        'c32k': '8192 / 26949 / 131072, 0x1ffff / 0x1fff (~34.6 KiB mean)',
+        'c16k': '4096 / 13474 / 65536, 0xffff / 0x0fff (~17.3 KiB mean)',
+        'c8k': '2048 / 6737 / 32768, 0x7fff / 0x07ff (~8.6 KiB mean)',
+        'c4k': '1024 / 3369 / 16384, 0x3fff / 0x03ff (~4.2 KiB mean)',
+        'c2k': '512 / 1684 / 8192, 0x1fff / 0x01ff (~2.1 KiB mean)',
+      },
+    )
+    ..addOption(
+      'cdc-min',
+      valueHelp: 'BYTES',
+      help: 'Override the FastCDC minimum chunk size',
+    )
+    ..addOption(
+      'cdc-avg',
+      valueHelp: 'BYTES',
+      help: 'Override the FastCDC normalization point (avg / mid)',
+    )
+    ..addOption(
+      'cdc-max',
+      valueHelp: 'BYTES',
+      help: 'Override the FastCDC maximum chunk size',
+    )
+    ..addOption(
+      'cdc-mask-s',
+      valueHelp: 'MASK',
+      help: 'Override the FastCDC small-phase (strict) mask, e.g. 0x7fff',
+    )
+    ..addOption(
+      'cdc-mask-l',
+      valueHelp: 'MASK',
+      help: 'Override the FastCDC large-phase (loose) mask, e.g. 0x0fff',
+    )
+    ..addOption(
+      'cdc-shift',
+      valueHelp: 'BITS',
+      help: 'Override the FastCDC Gear fingerprint shift (default: 16)',
+    );
+}
+
+/// Returns the FastCDC config selected by `--cdc-profile` plus any explicit
+/// `--cdc-*` overrides, or `null` when no `--cdc-*` flag was given.
+///
+/// Throws [UsageException] for malformed values or parameter combinations
+/// FastCDC cannot chunk with.
+FastCdcConfig? _parseFastCdcOptions(
+  ArgResults? args, [
+  String usage = '',
+  FastCdcConfig? baseConfig,
+]) {
+  if (args == null ||
+      !_kFastCdcOptionNames.any(
+        (name) => args.options.contains(name) && args.wasParsed(name),
+      )) {
+    return null;
+  }
+  final base = args.wasParsed('cdc-profile')
+      ? FastCdcConfig.namedProfiles[args['cdc-profile'] as String]!
+      : (baseConfig ?? FastCdcConfig.t0);
+  int? parseValue(String name) {
+    if (!args.wasParsed(name)) return null;
+    final raw = (args[name] as String?)?.trim() ?? '';
+    final value = parseFlexibleInt(raw);
+    if (value == null || value < 0) {
+      throw UsageException(
+        'Invalid --$name value "$raw": expected a non-negative decimal or '
+        '0x-prefixed hexadecimal integer.',
+        usage,
+      );
+    }
+    return value;
+  }
+
+  final parsedAvg = parseValue('cdc-avg');
+  final avgSize = parsedAvg ?? base.avgSize;
+  final (
+    defaultMaskS,
+    defaultMaskL,
+  ) = (parsedAvg != null && parsedAvg != base.avgSize)
+      ? FastCdcConfig.deriveMasks(avgSize)
+      : (base.maskS, base.maskL);
+
+  final config = FastCdcConfig(
+    minSize: parseValue('cdc-min') ?? base.minSize,
+    avgSize: avgSize,
+    maxSize: parseValue('cdc-max') ?? base.maxSize,
+    maskS: parseValue('cdc-mask-s') ?? defaultMaskS,
+    maskL: parseValue('cdc-mask-l') ?? defaultMaskL,
+    shift: parseValue('cdc-shift') ?? base.shift,
+    gearSeed: base.gearSeed,
+    pdbPageSize: base.pdbPageSize,
+  );
+  final error = config.validationError;
+  if (error != null) {
+    throw UsageException('Invalid FastCDC parameters: $error', usage);
+  }
+  return config;
 }
 
 void _addBuildPipelineOptions(ArgParser parser, {bool includeFormat = false}) {
@@ -445,6 +570,29 @@ Future<void> _runIncrementalUpdate({
     p.join(targetDir.path, '$version.pack'),
   ], 'Packfile');
 
+  FastCdcConfig? existingFastCdc;
+  if (argResults != null &&
+      _kFastCdcOptionNames.any(
+        (name) =>
+            argResults.options.contains(name) && argResults.wasParsed(name),
+      ) &&
+      !argResults.wasParsed('cdc-profile')) {
+    final existingManifest = ManifestConverter.load(manifestFile.path);
+    final oldHeader = PackfileReader.readHeaderFromFileSync(packFile);
+    final existingInfoBlock = ManifestUpdater.resolveExistingInfoBlock(
+      existingManifest: existingManifest,
+      oldHeader: oldHeader,
+    );
+    existingFastCdc = FastCdcConfig.fromInfoBlock(existingInfoBlock);
+  }
+  // Only an explicit --cdc-* flag overrides the release's recorded config;
+  // partial --cdc-* overrides inherit unspecified fields from existingFastCdc.
+  final fastCdcOverride = _parseFastCdcOptions(
+    argResults,
+    usage,
+    existingFastCdc,
+  );
+
   final (addDirectories, addFiles) = _collectUpdateAdditions(argResults, rest);
   final removeOptions = argResults?['remove'] as List<String>? ?? const [];
   final compact = argResults?['compact'] as bool? ?? false;
@@ -494,6 +642,7 @@ Future<void> _runIncrementalUpdate({
         sourceDir: firstAddDir,
         profile: profile,
         filter: pathFilter,
+        fastCdcConfig: fastCdcOverride,
       );
 
       final summary = StringBuffer()
@@ -525,6 +674,7 @@ class _BuildPipelineConfig {
   final ProjectProfile profile;
   final PathFilter? pathFilter;
   final int? concurrency;
+  final FastCdcConfig fastCdcConfig;
 
   const _BuildPipelineConfig({
     required this.compressionLevel,
@@ -536,10 +686,12 @@ class _BuildPipelineConfig {
     required this.profile,
     required this.pathFilter,
     required this.concurrency,
+    required this.fastCdcConfig,
   });
 
   factory _BuildPipelineConfig.fromArgs(ArgResults? args, Directory sdkDir) {
     final trim = args?['trim'] as bool? ?? false;
+    final fastCdcConfig = _parseFastCdcOptions(args) ?? FastCdcConfig.t0;
     final profileOpt = args?['profile'] as String? ?? 'auto';
     final profile = profileOpt == 'auto'
         ? (trim
@@ -567,6 +719,7 @@ class _BuildPipelineConfig {
       profile: profile,
       pathFilter: parseCliPathFilter(args),
       concurrency: _parseConcurrencyOption(args),
+      fastCdcConfig: fastCdcConfig,
     );
   }
 }
@@ -639,6 +792,9 @@ Future<void> _runBuildPipeline({
       );
 
       progress.log(startLogMessage(config.profile));
+      if (!config.fastCdcConfig.isDefault) {
+        progress.log('   FastCDC: ${config.fastCdcConfig}');
+      }
       final sw = clock.stopwatch()..start();
 
       final builder = CiManifestBuilder(
@@ -653,6 +809,7 @@ Future<void> _runBuildPipeline({
         channel: config.channel,
         profile: config.profile,
         pathFilter: config.pathFilter,
+        fastCdcConfig: config.fastCdcConfig,
       );
       final result = await builder.buildManifest(
         sourceDir: sdkDir,
@@ -667,6 +824,7 @@ Future<void> _runBuildPipeline({
         channel: config.channel,
         profile: config.profile,
         filter: config.pathFilter,
+        fastCdcConfig: config.fastCdcConfig,
       );
       sw.stop();
 
@@ -680,9 +838,38 @@ Future<void> _runBuildPipeline({
   );
 }
 
-String _stripFbZstExtension(String path) => p.withoutExtension(
-  path.endsWith('.fb.zst') ? path.substring(0, path.length - 7) : path,
-);
+/// Manifest container extensions, longest first.
+const List<String> _kManifestExtensions = [
+  '.fb.zst',
+  '.fb',
+  '.zst',
+  '.json',
+  '.db',
+  '.sqlite',
+];
+
+/// Strips one manifest container extension from [path] without touching
+/// dotted version segments (`manifest_3.47.5.fb.zst` -> `manifest_3.47.5`).
+String _stripFbZstExtension(String path) {
+  for (final ext in _kManifestExtensions) {
+    if (path.endsWith(ext)) return path.substring(0, path.length - ext.length);
+  }
+  return path;
+}
+
+/// Default packfile path next to [manifestPath], mirroring the
+/// `packs/<version>.pack` server layout: `<dir>/manifest_3.47.5.fb.zst` ->
+/// `<dir>/3.47.5.pack`.
+String _defaultPackPathFor(String manifestPath) {
+  final stem = _stripFbZstExtension(manifestPath);
+  final base = p.basename(stem);
+  const prefix = 'manifest_';
+  final packBase = base.startsWith(prefix) && base.length > prefix.length
+      ? base.substring(prefix.length)
+      : base;
+  final dir = p.dirname(stem);
+  return dir == '.' ? '$packBase.pack' : p.join(dir, '$packBase.pack');
+}
 
 /// Command to generate sample lightweight releases for testing.
 class SampleCommand extends Command<void> {
@@ -799,8 +986,7 @@ class BuildCommand extends Command<void> {
             ? rest[2]
             : 'manifest_$version.fb.zst');
     final outputPackPath =
-        argResults?['pack'] as String? ??
-        '${_stripFbZstExtension(outputDbPath)}.pack';
+        argResults?['pack'] as String? ?? _defaultPackPathFor(outputDbPath);
     final format = argResults?['format'] as String? ?? 'flatbuffer';
 
     await _runBuildPipeline(
@@ -1143,7 +1329,26 @@ void _addDiffFormatOptions(ArgParser parser) {
       'json',
       defaultsTo: false,
       help: 'Output comparison report in JSON format',
+    )
+    ..addOption(
+      'coalesce-gap',
+      defaultsTo: '4096',
+      help:
+          'Maximum byte gap between missing chunks merged into one HTTP '
+          'Range request when simulating manifest wire bytes (-1 to disable).',
     );
+}
+
+int _parseCoalesceGapOption(ArgResults? args, [String usage = '']) {
+  final raw = (args?['coalesce-gap'] as String?)?.trim() ?? '4096';
+  final parsed = int.tryParse(raw);
+  if (parsed == null || parsed < -1) {
+    throw UsageException(
+      'Invalid --coalesce-gap value "$raw": expected an integer >= -1.',
+      usage,
+    );
+  }
+  return parsed;
 }
 
 class ManifestDiffSubcommand extends Command<void> {
@@ -1165,6 +1370,7 @@ class ManifestDiffSubcommand extends Command<void> {
       'Usage: pachunk_pack manifest diff <manifest_a> <manifest_b> [--verbose] [--json]',
       usage,
     );
+    final coalesceGapThreshold = _parseCoalesceGapOption(argResults, usage);
     final fileA = _locateExistingFile(rest[0], [rest[0]], 'Manifest file');
     final fileB = _locateExistingFile(rest[1], [rest[1]], 'Manifest file');
     await ManifestDiffer.diffManifests(
@@ -1172,6 +1378,7 @@ class ManifestDiffSubcommand extends Command<void> {
       fileB,
       verbose: argResults?['verbose'] == true,
       jsonOutput: argResults?['json'] == true,
+      coalesceGapThreshold: coalesceGapThreshold,
     );
   }
 }
@@ -1192,6 +1399,7 @@ class DiffCommand extends Command<void> {
     );
     _addDiffFormatOptions(argParser);
     addCliFilterOption(argParser);
+    _addFastCdcOptions(argParser);
   }
 
   @override
@@ -1202,6 +1410,11 @@ class DiffCommand extends Command<void> {
       'Usage: pachunk_pack diff <source_file_or_dir> <target_file_or_dir>',
       usage,
     );
+    // Manifest diffs reuse the recorded chunks; file and directory diffs
+    // chunk with the selected FastCDC parameters.
+    final fastCdcConfig =
+        _parseFastCdcOptions(argResults, usage) ?? FastCdcConfig.t0;
+    final coalesceGapThreshold = _parseCoalesceGapOption(argResults, usage);
 
     final srcFile = File(rest[0]);
     final tgtFile = File(rest[1]);
@@ -1216,6 +1429,7 @@ class DiffCommand extends Command<void> {
           tgtFile,
           verbose: argResults?['verbose'] == true,
           jsonOutput: argResults?['json'] == true,
+          coalesceGapThreshold: coalesceGapThreshold,
         );
         return;
       }
@@ -1223,6 +1437,7 @@ class DiffCommand extends Command<void> {
         srcFile,
         tgtFile,
         evaluateZucchini: argResults?['zucchini'] == true,
+        fastCdcConfig: fastCdcConfig,
       );
       return;
     }
@@ -1232,6 +1447,8 @@ class DiffCommand extends Command<void> {
         srcDir,
         tgtDir,
         filter: parseCliPathFilter(argResults),
+        fastCdcConfig: fastCdcConfig,
+        evaluateZucchini: argResults?['zucchini'] == true,
       );
       return;
     }

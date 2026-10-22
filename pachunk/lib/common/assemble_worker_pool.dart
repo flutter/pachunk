@@ -2138,7 +2138,7 @@ extension AssembleWorkerPool on WorkerPool {
     return OffHeapBuffer.fromAddress(decomp.address, decomp.length);
   }
 
-  static void _applyZucchiniMerge(
+  static OffHeapBuffer _applyZucchiniMerge(
     ManifestArtifact artifact,
     OffHeapBuffer skelBuf,
     OffHeapBuffer refsBuf, {
@@ -2169,6 +2169,15 @@ extension AssembleWorkerPool on WorkerPool {
         'zucchini merge failed on ${artifact.path}: ${mergeResult.errorMessage}',
       );
     }
+    if (mergeResult.outputAddress != 0) {
+      final resized = OffHeapBuffer.fromAddress(
+        mergeResult.outputAddress,
+        mergeResult.outputLength,
+      );
+      skelBuf.free();
+      return resized;
+    }
+    return skelBuf;
   }
 
   static OffHeapBuffer _assembleNormalizedCdcToOffHeap({
@@ -2177,7 +2186,7 @@ extension AssembleWorkerPool on WorkerPool {
     required TraceRecorder? tracer,
     required int tid,
   }) {
-    final skelBuf = _concatChunksToOffHeap(
+    var outBuf = _concatChunksToOffHeap(
       artifact.chunks,
       requiredChunkRefs,
       missingErrorMessage: (h) =>
@@ -2190,7 +2199,7 @@ extension AssembleWorkerPool on WorkerPool {
           (norm.refsHash.isNotEmpty ||
               (norm.refsChunks != null && norm.refsChunks!.isNotEmpty));
       if (!hasRefs) {
-        return skelBuf;
+        return outBuf;
       }
 
       final refsBuf = _resolveNormalizedRefsBuffer(
@@ -2200,20 +2209,20 @@ extension AssembleWorkerPool on WorkerPool {
       );
       try {
         if (refsBuf.length > 0) {
-          _applyZucchiniMerge(
+          outBuf = _applyZucchiniMerge(
             artifact,
-            skelBuf,
+            outBuf,
             refsBuf,
             tracer: tracer,
             tid: tid,
           );
         }
-        return skelBuf;
+        return outBuf;
       } finally {
         refsBuf.free();
       }
     } catch (_) {
-      skelBuf.free();
+      outBuf.free();
       rethrow;
     }
   }

@@ -822,7 +822,9 @@ void main() {
       );
 
       expect(merged[BuildInfoBlock.kZstdChunkLevel], equals('22'));
-      expect(merged[BuildInfoBlock.kZipCompressionLevel], equals('12'));
+      // Archives are always canonicalized at L9, whatever the profile, so the
+      // merged block records that canonical level rather than ultra's L12.
+      expect(merged[BuildInfoBlock.kZipCompressionLevel], equals('9'));
       expect(merged[BuildInfoBlock.kZstdDictSize], equals('4'));
       expect(merged[BuildInfoBlock.kZstdVersion], equals('1.5.5-old-ci'));
       expect(merged['custom.metadata'], equals('retained_from_manifest'));

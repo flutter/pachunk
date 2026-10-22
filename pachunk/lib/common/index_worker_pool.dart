@@ -28,6 +28,15 @@ class LocalIndexingJob {
   final String relativePath;
   final String routingType;
   final ManifestArtifact? artifact;
+
+  /// Members of an archive job.
+  ///
+  /// With a source [artifact] they describe the local archive: their chunk
+  /// lists are trusted and only members with a needed hash are extracted.
+  /// Without one (fallback donors, for example in a cross-config upgrade)
+  /// they are the target's members: every local member is extracted and
+  /// re-chunked from scratch with [fastCdcConfig], and these members only
+  /// tell how same-named local members are routed.
   final List<ManifestArtifact>? childArtifacts;
   final Set<String> neededHashes;
   final List<FastPathChunkCoord>? cachedChunkCoords;
@@ -483,10 +492,19 @@ class _LocalIndexJobContext {
     final refsBuf = (split != null && split.success && split.refsAddress != 0)
         ? OffHeapBuffer.fromAddress(split.refsAddress, split.refsLength)
         : null;
+    final skelBuf =
+        (split != null && split.success && split.skeletonAddress != 0)
+        ? OffHeapBuffer.fromAddress(split.skeletonAddress, split.skeletonLength)
+        : null;
     try {
       final splitOk = split != null && split.success;
+      if (!splitOk &&
+          (job.artifact == null || job.artifact!.route == RoutingType.cdc)) {
+        indexCdcFile(fileBytes);
+        return;
+      }
       final skel = splitOk
-          ? fileBytes
+          ? (skelBuf?.asTypedList() ?? fileBytes)
           : (job.artifact?.normalization?.skeletonSize == fileSize
                 ? fileBytes
                 : null);
@@ -511,6 +529,7 @@ class _LocalIndexJobContext {
       );
     } finally {
       refsBuf?.free();
+      skelBuf?.free();
     }
   }
 
@@ -602,11 +621,19 @@ class _LocalIndexJobContext {
     return false;
   }
 
+  /// Whether [LocalIndexingJob.childArtifacts] describe the bytes of the
+  /// local archive (see [LocalIndexingJob.childArtifacts]).
+  bool get _childrenDescribeLocalArchive => job.artifact != null;
+
   bool _shouldExtractArchiveMember(
     String entryName,
     Map<String, ManifestArtifact> childMap,
   ) {
-    if (job.neededHashes.isEmpty) return true;
+    // Without a source artifact, renamed or changed members can still donate
+    // chunks, and names say nothing about which chunks they hold.
+    if (job.neededHashes.isEmpty || !_childrenDescribeLocalArchive) {
+      return true;
+    }
     final doubleEncoded = encodeArchivePath(job.relativePath, entryName);
     final child = childMap[doubleEncoded] ?? childMap[entryName];
     if (child == null) {
@@ -616,9 +643,10 @@ class _LocalIndexJobContext {
   }
 
   (List<FastPathChunkCoord>, String?) _indexNormalizedArchiveMember(
-    ArchiveEntry entry,
-    ManifestArtifact child,
-  ) {
+    ArchiveEntry entry, {
+    required List<ManifestChunk>? manifestChunks,
+    required NormalizationMetadata? normalization,
+  }) {
     final offHeap = entry.offHeapBuffer;
     if (offHeap == null) {
       return (const <FastPathChunkCoord>[], null);
@@ -630,27 +658,42 @@ class _LocalIndexJobContext {
       traceArgs: {'member': entry.name, 'size': entry.data.length},
     );
     if (split == null || !split.success) {
+      if (normalization == null) {
+        final isPdb = entry.name.toLowerCase().endsWith('.pdb');
+        return (
+          indexBytesToMemory(
+            entry.data,
+            isPdb: isPdb,
+            manifestChunks: manifestChunks,
+          ),
+          null,
+        );
+      }
       return (const <FastPathChunkCoord>[], null);
     }
     final refsBuf = split.refsAddress != 0
         ? OffHeapBuffer.fromAddress(split.refsAddress, split.refsLength)
         : null;
+    final skelBuf = split.skeletonAddress != 0
+        ? OffHeapBuffer.fromAddress(split.skeletonAddress, split.skeletonLength)
+        : null;
     try {
       final isPdb = entry.name.toLowerCase().endsWith('.pdb');
       final coords = indexBytesToMemory(
-        entry.data,
+        skelBuf?.asTypedList() ?? entry.data,
         isPdb: isPdb,
-        manifestChunks: child.chunks,
+        manifestChunks: manifestChunks,
       );
       final childRefsBytes = refsBuf?.asTypedList() ?? Uint8List(0);
       final memberRefsHash = indexRefsPayload(
         childRefsBytes,
-        child.normalization,
+        normalization,
         storeTopLevelCompressedRefs: false,
       );
       return (coords, memberRefsHash);
     } finally {
       refsBuf?.free();
+      skelBuf?.free();
     }
   }
 
@@ -666,16 +709,25 @@ class _LocalIndexJobContext {
     List<FastPathChunkCoord> memberChunkCoords;
     String? memberRefsHash;
 
-    if (child != null && child.route == RoutingType.normalizedCdc) {
+    // Target members' chunk lists describe other bytes, so fallback archives
+    // re-chunk every member from scratch (complete coordinates even when the
+    // member changed), and members unknown to the target are routed by magic.
+    final trustChild = _childrenDescribeLocalArchive;
+    final isNormalized = child != null
+        ? child.route == RoutingType.normalizedCdc
+        : !trustChild && TriPathDispatcher.hasExecutableMagic(entry.data);
+    final manifestChunks = trustChild ? child?.chunks : null;
+    if (isNormalized) {
       (memberChunkCoords, memberRefsHash) = _indexNormalizedArchiveMember(
         entry,
-        child,
+        manifestChunks: manifestChunks,
+        normalization: child?.normalization,
       );
     } else {
       memberChunkCoords = indexBytesToMemory(
         entry.data,
         isPdb: isPdb,
-        manifestChunks: child?.chunks,
+        manifestChunks: manifestChunks,
       );
     }
 

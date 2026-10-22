@@ -154,6 +154,14 @@ class FastPathCache {
 
   final Map<String, FastPathEntry> _entries = {};
 
+  /// FastCDC parameters that every cached chunk coordinate was computed with,
+  /// or `null` for caches written before this stamp existed.
+  ///
+  /// Persisted in `.fast_cache.fb` (root table field 2) so a client trusts
+  /// cached coordinates only for an upgrade that uses the same config; call
+  /// [clearChunkCoordinates] when the config changes.
+  FastCdcConfig? fastCdcConfig;
+
   FastPathCache();
 
   factory FastPathCache.fromJson(Map<String, dynamic> json) {
@@ -166,6 +174,13 @@ class FastPathCache {
           cache._entries[entry.path] = entry;
         }
       }
+    }
+    final stamp = json['fastcdc'];
+    if (stamp is Map<String, dynamic>) {
+      cache.fastCdcConfig = FastCdcConfig.fromInfoBlock({
+        for (final e in stamp.entries)
+          if (e.value is String) e.key: e.value as String,
+      });
     }
     return cache;
   }
@@ -242,12 +257,17 @@ class FastPathCache {
     final entriesVecOffset = entryOffsets.isNotEmpty
         ? builder.writeList(entryOffsets)
         : null;
+    final stamp = fastCdcConfig;
+    final fastCdcOffset = stamp != null
+        ? builder.writeString(jsonEncode(stamp.toInfoBlockEntries()))
+        : null;
 
-    builder.startTable(2);
+    builder.startTable(3);
     builder.addUint32(0, 1);
     if (entriesVecOffset != null) {
       builder.addOffset(1, entriesVecOffset);
     }
+    _addOptionalOffsetFb(builder, 2, fastCdcOffset);
     final rootOffset = builder.endTable();
     builder.finish(rootOffset, fileIdentifier);
     return builder.buffer;
@@ -270,7 +290,26 @@ class FastPathCache {
     for (final e in entries) {
       cache._entries[e.path] = e;
     }
+    cache.fastCdcConfig = _decodeFastCdcStamp(
+      FlatBufferTableReader.readStringNullable(bc, rootOffset, 2),
+    );
     return cache;
+  }
+
+  /// Decodes the JSON `fastcdc.*` info-block stamp, or returns `null` (legacy
+  /// cache) when it is absent or unreadable.
+  static FastCdcConfig? _decodeFastCdcStamp(String? stamp) {
+    if (stamp == null || stamp.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(stamp);
+      if (decoded is! Map<String, dynamic>) return null;
+      return FastCdcConfig.fromInfoBlock({
+        for (final e in decoded.entries)
+          if (e.value is String) e.key: e.value as String,
+      });
+    } catch (_) {
+      return null;
+    }
   }
 
   static bool _isCanonicalLowerHex(String s) {
@@ -513,8 +552,38 @@ class FastPathCache {
 
   Map<String, dynamic> toJson() => {
     'version': 1,
+    if (fastCdcConfig != null) 'fastcdc': fastCdcConfig!.toInfoBlockEntries(),
     'entries': _entries.values.map((e) => e.toJson()).toList(),
   };
+
+  /// Drops every cached chunk coordinate (including archive members') while
+  /// keeping the config-independent `(size, xxh3, sha256, mtime)` identity
+  /// used by the fast-stat scan.
+  ///
+  /// Called when the FastCDC config changes: coordinates cut with another
+  /// config never match the new chunk hashes, and trusting them would skip
+  /// re-chunking the only local donors.
+  void clearChunkCoordinates() {
+    for (final path in _entries.keys.toList()) {
+      _entries[path] = _withoutChunkCoords(_entries[path]!);
+    }
+  }
+
+  static FastPathEntry _withoutChunkCoords(FastPathEntry e) => FastPathEntry(
+    path: e.path,
+    size: e.size,
+    xxh3Hex: e.xxh3Hex,
+    sha256: e.sha256,
+    mode: e.mode,
+    cachedChunks: e.cachedChunks,
+    refsHash: e.refsHash,
+    compressedRefs: e.compressedRefs,
+    archiveMembers: e.archiveMembers?.map(
+      (name, member) => MapEntry(name, _withoutChunkCoords(member)),
+    ),
+    mtimeUs: e.mtimeUs,
+    isVerified: e.isVerified,
+  );
 
   /// Returns the cached entry for [relativePath], or null if absent.
   FastPathEntry? getEntry(String relativePath) => _entries[relativePath];
@@ -575,14 +644,28 @@ class FastPathCache {
   }
 
   /// Preloads entries into the cache from a [ReleaseManifest].
-  void preloadFromManifest(ReleaseManifest manifest) {
+  ///
+  /// Pass `includeChunkCoords: false` when [manifest] was chunked with a
+  /// different FastCDC config than the upgrade target, so its `cdc` chunk
+  /// coordinates are not mistaken for target-config coordinates.
+  void preloadFromManifest(
+    ReleaseManifest manifest, {
+    bool includeChunkCoords = true,
+  }) {
     for (final artifact in manifest.artifacts) {
       if (isArchivePath(artifact.path)) continue;
       final existing = _entries[artifact.path];
       if (existing == null) {
-        _entries[artifact.path] = _entryFromManifestArtifact(artifact);
+        _entries[artifact.path] = _entryFromManifestArtifact(
+          artifact,
+          includeChunkCoords: includeChunkCoords,
+        );
       } else if (existing.size == artifact.finalSize) {
-        _entries[artifact.path] = _mergeManifestArtifact(existing, artifact);
+        _entries[artifact.path] = _mergeManifestArtifact(
+          existing,
+          artifact,
+          includeChunkCoords: includeChunkCoords,
+        );
       }
     }
   }
@@ -615,17 +698,19 @@ class FastPathCache {
   }
 
   /// Builds an unverified entry (no `mtimeUs`) from manifest metadata.
-  static FastPathEntry _entryFromManifestArtifact(ManifestArtifact artifact) =>
-      FastPathEntry(
-        path: artifact.path,
-        size: artifact.finalSize,
-        xxh3Hex: _manifestXxh3(artifact),
-        sha256: _manifestSha256(artifact),
-        mode: artifact.mode,
-        chunkCoords: _manifestChunkCoords(artifact),
-        refsHash: artifact.normalization?.refsHash,
-        isVerified: false,
-      );
+  static FastPathEntry _entryFromManifestArtifact(
+    ManifestArtifact artifact, {
+    required bool includeChunkCoords,
+  }) => FastPathEntry(
+    path: artifact.path,
+    size: artifact.finalSize,
+    xxh3Hex: _manifestXxh3(artifact),
+    sha256: _manifestSha256(artifact),
+    mode: artifact.mode,
+    chunkCoords: includeChunkCoords ? _manifestChunkCoords(artifact) : null,
+    refsHash: artifact.normalization?.refsHash,
+    isVerified: false,
+  );
 
   /// Fills metadata gaps in [existing] from [artifact].
   ///
@@ -634,8 +719,9 @@ class FastPathCache {
   /// stat-only fast path vouch for content that was never hashed locally.
   static FastPathEntry _mergeManifestArtifact(
     FastPathEntry existing,
-    ManifestArtifact artifact,
-  ) {
+    ManifestArtifact artifact, {
+    required bool includeChunkCoords,
+  }) {
     final graftHashes = !existing.isVerified;
     final xxh3Hex = graftHashes && existing.xxh3Hex.isEmpty
         ? _manifestXxh3(artifact)
@@ -650,7 +736,9 @@ class FastPathCache {
       sha256: sha256,
       mode: existing.mode ?? artifact.mode,
       mtimeUs: existing.mtimeUs,
-      chunkCoords: existing.chunkCoords ?? _manifestChunkCoords(artifact),
+      chunkCoords:
+          existing.chunkCoords ??
+          (includeChunkCoords ? _manifestChunkCoords(artifact) : null),
       cachedChunks: existing.cachedChunks,
       refsHash: existing.refsHash ?? artifact.normalization?.refsHash,
       compressedRefs: existing.compressedRefs,

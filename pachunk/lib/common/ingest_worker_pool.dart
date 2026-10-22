@@ -686,11 +686,14 @@ extension IngestWorkerPool on WorkerPool {
     return chunks;
   }
 
+  /// Content-defined boundaries of [bytes] under [cdc] (MSF page slicing for
+  /// `.pdb`). [cdc] is required so no ingestion route can silently fall back
+  /// to the production defaults.
   static List<(int, int)> _computeCdcBoundaries(
     String path,
-    Uint8List bytes, [
-    FastCdcConfig cdc = const FastCdcConfig(),
-  ]) {
+    Uint8List bytes,
+    FastCdcConfig cdc,
+  ) {
     return path.toLowerCase().endsWith('.pdb')
         ? FastCDC.computeMsfPageBoundaries(bytes, pageSize: cdc.pdbPageSize)
         : FastCDC.computeBoundaries(
@@ -761,7 +764,7 @@ extension IngestWorkerPool on WorkerPool {
     required String cdnBaseUrl,
     required String version,
     required int zstdLevel,
-    FastCdcConfig fastCdcConfig = const FastCdcConfig(),
+    required FastCdcConfig fastCdcConfig,
     String? casDirPath,
     Set<String>? knownStagedHashes,
   }) {
@@ -1709,6 +1712,7 @@ extension IngestWorkerPool on WorkerPool {
     Uint8List? skeletonBytes,
     Uint8List? refsBytes,
     OffHeapBuffer? refsOffHeap,
+    OffHeapBuffer? skeletonOffHeap,
   })
   _runZucchiniSplit({
     required String path,
@@ -1740,6 +1744,7 @@ extension IngestWorkerPool on WorkerPool {
           skeletonBytes: null,
           refsBytes: null,
           refsOffHeap: null,
+          skeletonOffHeap: null,
         );
       }
       OffHeapBuffer? refsOffHeap;
@@ -1753,11 +1758,23 @@ extension IngestWorkerPool on WorkerPool {
       } else {
         refsBytes = Uint8List(0);
       }
+      OffHeapBuffer? skeletonOffHeap;
+      final Uint8List skelBytes;
+      if (ptrResult.skeletonAddress != 0 && ptrResult.skeletonLength > 0) {
+        skeletonOffHeap = OffHeapBuffer.fromAddress(
+          ptrResult.skeletonAddress,
+          ptrResult.skeletonLength,
+        );
+        skelBytes = skeletonOffHeap.asTypedList();
+      } else {
+        skelBytes = bytes;
+      }
       return (
         success: true,
-        skeletonBytes: bytes,
+        skeletonBytes: skelBytes,
         refsBytes: refsBytes,
         refsOffHeap: refsOffHeap,
+        skeletonOffHeap: skeletonOffHeap,
       );
     }
 
@@ -1778,6 +1795,7 @@ extension IngestWorkerPool on WorkerPool {
         skeletonBytes: splitResult.skeletonBytes!,
         refsBytes: splitResult.refsBytes!,
         refsOffHeap: null,
+        skeletonOffHeap: null,
       );
     }
     return (
@@ -1785,6 +1803,7 @@ extension IngestWorkerPool on WorkerPool {
       skeletonBytes: null,
       refsBytes: null,
       refsOffHeap: null,
+      skeletonOffHeap: null,
     );
   }
 
@@ -1816,6 +1835,7 @@ extension IngestWorkerPool on WorkerPool {
     );
 
     OffHeapBuffer? refsOffHeap;
+    OffHeapBuffer? skeletonOffHeap;
     try {
       final split = _runZucchiniSplit(
         path: path,
@@ -1826,6 +1846,7 @@ extension IngestWorkerPool on WorkerPool {
         tid: tid,
       );
       refsOffHeap = split.refsOffHeap;
+      skeletonOffHeap = split.skeletonOffHeap;
       if (!split.success ||
           split.skeletonBytes == null ||
           split.refsBytes == null) {
@@ -1864,6 +1885,8 @@ extension IngestWorkerPool on WorkerPool {
         casDirPath: casDirPath,
         knownStagedHashes: knownStagedHashes,
       );
+      final skeletonHash = WorkerPool.computeSha256(skeletonBytes);
+      final skeletonLength = skeletonBytes.length;
 
       return ProcessedArtifactPayload(
         path: path,
@@ -1880,8 +1903,8 @@ extension IngestWorkerPool on WorkerPool {
         isRequired: tag.isRequired,
         isDebugSymbol: tag.isDebugSymbol,
         engineName: engineName,
-        skeletonSize: skeletonBytes.length,
-        skeletonHash: WorkerPool.computeSha256(skeletonBytes),
+        skeletonSize: skeletonLength,
+        skeletonHash: skeletonHash,
         refsSize: refsSize,
         refsHash: refsHashHex,
         refsUrl: refsUrl,
@@ -1892,6 +1915,7 @@ extension IngestWorkerPool on WorkerPool {
       );
     } finally {
       refsOffHeap?.free();
+      skeletonOffHeap?.free();
     }
   }
 
@@ -2024,7 +2048,7 @@ extension IngestWorkerPool on WorkerPool {
     String? hostOs,
     String? hostArch,
     String profileId = 'flutter',
-    FastCdcConfig fastCdcConfig = const FastCdcConfig(),
+    required FastCdcConfig fastCdcConfig,
     String? casDirPath,
     Set<String>? knownStagedHashes,
     TraceRecorder? tracer,
