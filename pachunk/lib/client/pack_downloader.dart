@@ -33,10 +33,18 @@ typedef BadCertificateHandler = bool Function(
   int port,
 );
 
+/// A verified chunk extracted from an HTTP Range response.
+///
+/// [wireLength] is the number of response bytes attributed to this chunk:
+/// its compressed payload plus [gapBytes], the unneeded bytes between the
+/// previous entry of the same coalesced Range and this one. Summing
+/// [wireLength] over all chunks of a Range therefore yields exactly the bytes
+/// transferred for that Range.
 typedef _DownloadedChunk = ({
   Uint8List hashBlob,
   String hashHex,
   int wireLength,
+  int gapBytes,
   Uint8List data,
   OffHeapChunkRef? offHeapRef,
 });
@@ -71,8 +79,18 @@ class ManifestVerificationException extends StateError
 class PackDownloadStats {
   final int totalChunks;
   final int totalBytes;
+
+  /// Exact chunk payload bytes received over HTTP Range responses, including
+  /// [coalescedGapBytes].
   final int totalWireBytes;
   final int httpRequests;
+
+  /// Unneeded bytes downloaded and discarded because coalescing bridged the
+  /// gap between two missing chunks into one Range request.
+  final int coalescedGapBytes;
+
+  /// Number of bridged gaps contributing to [coalescedGapBytes].
+  final int coalescedGapCount;
   final Duration duration;
   final DownloadCategoryStats deltaChunks;
   final DownloadCategoryStats pointerTables;
@@ -84,6 +102,8 @@ class PackDownloadStats {
     required this.totalBytes,
     this.totalWireBytes = 0,
     required this.httpRequests,
+    this.coalescedGapBytes = 0,
+    this.coalescedGapCount = 0,
     required this.duration,
     this.deltaChunks = const DownloadCategoryStats(),
     this.pointerTables = const DownloadCategoryStats(),
@@ -97,6 +117,7 @@ class PackDownloadStats {
       'bytes: ${(totalBytes / (1024 * 1024)).toStringAsFixed(2)} MB, '
       'wire: ${(totalWireBytes / (1024 * 1024)).toStringAsFixed(2)} MB, '
       'requests: $httpRequests, '
+      'gaps: $coalescedGapCount (${(coalescedGapBytes / 1024).toStringAsFixed(1)} KB), '
       'time: ${duration.inMilliseconds} ms)';
 }
 
@@ -122,6 +143,25 @@ class PackDownloader {
   /// Default HTTP/2 maximum inbound frame payload size (1 MiB).
   static const int kDefaultH2MaxFrameSize = 1024 * 1024;
 
+  /// Default maximum byte gap bridged when coalescing two missing pack
+  /// entries into one HTTP Range request.
+  ///
+  /// Ranges are multiplexed over a single HTTP/2 connection, where an extra
+  /// request costs roughly 65 bytes of HPACK-compressed headers. Bridging a
+  /// larger gap downloads and discards more unchanged bytes than a separate
+  /// request costs, so only strictly adjacent entries and tiny gaps of up to
+  /// 64 bytes are merged.
+  static const int kDefaultCoalesceGapThreshold = 64;
+
+  /// Default number of concurrent HTTP Range requests issued over multiplexed
+  /// HTTP/2 (or pooled HTTP/1.1 connections).
+  ///
+  /// With fine-grained coalescing ([kDefaultCoalesceGapThreshold] = 64 B), a
+  /// minor SDK upgrade issues ~3,000 small Range requests. Multiplexing 64
+  /// concurrent HTTP/2 streams hides WAN round-trip latency (~8x fewer RTT
+  /// waves than 8 streams) at zero additional wire-byte cost.
+  static const int kDefaultMaxConcurrentRequests = 64;
+
   /// Default HTTP/2 client settings for high-BDP multiplexed range transport.
   static const h2.ClientSettings defaultH2ClientSettings = h2.ClientSettings(
     streamWindowSize: kDefaultH2StreamWindowSize,
@@ -138,12 +178,29 @@ class PackDownloader {
   final BadCertificateHandler? onBadCertificate;
   final H2ConnectionFactory? h2ConnectionFactory;
   final Duration connectionTimeout;
+
+  /// Maximum byte gap bridged by range coalescing when a download call does
+  /// not pass an explicit `coalesceGapThreshold`.
+  ///
+  /// Two entries are merged into one Range request when the number of bytes
+  /// between them is at most this value: `0` merges only strictly adjacent
+  /// entries and a negative value disables coalescing of distinct entries.
+  final int defaultCoalesceGapThreshold;
+
+  /// Maximum concurrent HTTP Range requests used when a download call does not
+  /// pass an explicit `maxConcurrentRequests`.
+  final int defaultMaxConcurrentRequests;
   final Map<String, _PooledH2Connection> _h2Pool = {};
   final Map<String, Future<_PooledH2Connection?>> _h2Connecting = {};
   final Set<String> _h1FallbackOrigins = {};
   final Set<String> _h2ConfirmedOrigins = {};
   bool _isClosed = false;
   int lastManifestWireBytes = 0;
+
+  /// Exact HTTP bytes spent fetching the packfile header and TOC during the
+  /// most recent header fetch, or `0` when the last download used Zero-TOC
+  /// manifest offsets.
+  int lastTocWireBytes = 0;
   List<SourcePackageEntry> lastPackHeaderSourcePackages = const [];
   Map<String, String> lastPackHeaderInfoBlock = const {};
 
@@ -157,6 +214,8 @@ class PackDownloader {
     this.onBadCertificate,
     this.h2ConnectionFactory,
     this.connectionTimeout = const Duration(seconds: 30),
+    this.defaultCoalesceGapThreshold = kDefaultCoalesceGapThreshold,
+    this.defaultMaxConcurrentRequests = kDefaultMaxConcurrentRequests,
   }) : httpClient =
            httpClient ??
            _createDefaultHttpClient(
@@ -872,15 +931,30 @@ class PackDownloader {
     String? engineContentSha,
     bool? allowCrossOriginPackUrl,
   }) async {
-    final trace = tracer ?? TraceRecorder.instance;
-    return trace.traceAsync('fetch_pack_header', () async {
-      final targetUris = _buildCandidatePackUris(
+    final (header, _, _) = await _fetchPackHeaderWithUri(
+      serverUrl: serverUrl,
+      version: version,
+      targetUris: _buildCandidatePackUris(
         serverUrl,
         version,
         packUrl: packUrl,
         engineContentSha: engineContentSha,
         allowCrossOriginPackUrl: allowCrossOriginPackUrl,
-      );
+      ),
+    );
+    return header;
+  }
+
+  /// Fetches the [PackfileHeader] from the first responsive candidate in
+  /// [targetUris], returning the header together with the URI that served it
+  /// and the number of TOC wire bytes transferred.
+  Future<(PackfileHeader, Uri, int)> _fetchPackHeaderWithUri({
+    required Uri serverUrl,
+    required String version,
+    required List<Uri> targetUris,
+  }) async {
+    final trace = tracer ?? TraceRecorder.instance;
+    return trace.traceAsync('fetch_pack_header', () async {
       final (initialBytes, matchedUri) = await _fetchInitialPackHeaderPrefix(
         version,
         serverUrl,
@@ -891,22 +965,35 @@ class PackDownloader {
         matchedUri,
       );
       if (expectedHeaderSize == kPackHeaderFixedSize) {
-        return PackfileReader.parseHeader(
-          initialBytes.sublist(0, kPackHeaderFixedSize),
+        final tocWireBytes = initialBytes.length;
+        lastTocWireBytes = tocWireBytes;
+        return (
+          PackfileReader.parseHeader(
+            initialBytes.sublist(0, kPackHeaderFixedSize),
+          ),
+          matchedUri,
+          tocWireBytes,
         );
       }
 
-      final fullHeaderBytes = initialBytes.length >= expectedHeaderSize
-          ? Uint8List.sublistView(initialBytes, 0, expectedHeaderSize)
-          : await _fetchRemainingPackHeaderBytes(
+      final needsRemainder = initialBytes.length < expectedHeaderSize;
+      final fullHeaderBytes = needsRemainder
+          ? await _fetchRemainingPackHeaderBytes(
               matchedUri,
               initialBytes,
               expectedHeaderSize,
-            );
+            )
+          : Uint8List.sublistView(initialBytes, 0, expectedHeaderSize);
+      // The initial prefix request may return more than the header; every
+      // byte of both responses crossed the wire.
+      final tocWireBytes = needsRemainder
+          ? fullHeaderBytes.length
+          : initialBytes.length;
+      lastTocWireBytes = tocWireBytes;
 
       final parsed = PackfileReader.parseHeader(fullHeaderBytes);
       _recordParsedPackHeaderMetadata(parsed);
-      return parsed;
+      return (parsed, matchedUri, tocWireBytes);
     }, category: 'http');
   }
 
@@ -1094,8 +1181,8 @@ class PackDownloader {
     String? packUrl,
     String? engineContentSha,
     Map<String, PackEntry>? chunkEntries,
-    int maxConcurrentRequests = 8,
-    int coalesceGapThreshold = 16384,
+    int? maxConcurrentRequests,
+    int? coalesceGapThreshold,
     bool? allowCrossOriginPackUrl,
     void Function(int downloaded, int total)? onProgress,
   }) async {
@@ -1116,11 +1203,15 @@ class PackDownloader {
         : null;
 
     return trace.traceAsync('download_missing_chunks', () async {
+      final relInfo = clientDb.getReleaseInfo(version);
+      final dictHashBlob = relInfo?.dictHash;
       final canUseZeroToc = _canUseZeroTocForMissingChunks(
         missingChunks,
         canonicalEntries,
+        dictHashBlob: dictHashBlob,
+        clientDb: clientDb,
       );
-      final (:header, :targetUri) = await _resolvePackHeaderAndUri(
+      final (:header, :pack, :tocWireBytes) = await _resolvePackHeaderAndUri(
         serverUrl: serverUrl,
         version: version,
         canUseZeroToc: canUseZeroToc,
@@ -1134,10 +1225,8 @@ class PackDownloader {
         totalExpected: totalExpected,
         onProgress: onProgress,
       );
-      final relInfo = clientDb.getReleaseInfo(version);
-      final dictHashBlob = relInfo?.dictHash;
       final zdict = await _resolveDbZdict(
-        targetUri: targetUri,
+        pack: pack,
         dictHashBlob: dictHashBlob,
         clientDb: clientDb,
         chunkEntries: canonicalEntries,
@@ -1153,26 +1242,40 @@ class PackDownloader {
         chunkEntries: canonicalEntries,
         header: header,
       );
-      final groups = _coalescePackEntries(entriesToFetch, coalesceGapThreshold);
+      final groups = _coalescePackEntries(
+        entriesToFetch,
+        coalesceGapThreshold ?? defaultCoalesceGapThreshold,
+      );
       sink.httpRequests += await _runBoundedRangePool(
-        targetUri: targetUri,
+        pack: pack,
         groups: groups,
         zdict: zdict,
-        maxConcurrentRequests: maxConcurrentRequests,
+        maxConcurrentRequests:
+            maxConcurrentRequests ?? defaultMaxConcurrentRequests,
         returnOffHeap: false,
         onGroupCompleted: sink.record,
       );
 
       stopwatch.stop();
-      return sink.toStats(stopwatch.elapsed, header);
+      return sink.toStats(stopwatch.elapsed, tocWireBytes: tocWireBytes);
     }, category: 'http');
   }
 
+  /// Whether every missing chunk, and the release's Zstd dictionary unless it
+  /// is already stored locally, has Zero-TOC pack coordinates.
   static bool _canUseZeroTocForMissingChunks(
     List<MissingChunk> missingChunks,
-    CanonicalHashMap<PackEntry>? canonicalEntries,
-  ) {
+    CanonicalHashMap<PackEntry>? canonicalEntries, {
+    required Uint8List? dictHashBlob,
+    required ClientCasDb clientDb,
+  }) {
     if (canonicalEntries == null) return false;
+    if (dictHashBlob != null &&
+        dictHashBlob.isNotEmpty &&
+        !clientDb.hasChunk(dictHashBlob) &&
+        !canonicalEntries.containsCanonical(bytesToHex(dictHashBlob))) {
+      return false;
+    }
     return missingChunks.every(
       (mc) =>
           canonicalEntries.containsCanonical(bytesToHex(mc.hashBlob)) ||
@@ -1181,7 +1284,7 @@ class PackDownloader {
   }
 
   Future<Uint8List?> _resolveDbZdict({
-    required Uri targetUri,
+    required _PackUriSelector pack,
     required Uint8List? dictHashBlob,
     required ClientCasDb clientDb,
     required CanonicalHashMap<PackEntry>? chunkEntries,
@@ -1193,7 +1296,7 @@ class PackDownloader {
       return clientDb.getChunk(dictHashBlob);
     }
     final dictFetched = await _fetchZstdDictionary(
-      targetUri: targetUri,
+      pack: pack,
       dictHash: bytesToHex(dictHashBlob),
       chunkEntries: chunkEntries,
       header: header,
@@ -1249,8 +1352,8 @@ class PackDownloader {
     String? dictHash,
     Map<String, PackEntry>? chunkEntries,
     Map<String, OffHeapChunkRef>? offHeapChunksOut,
-    int maxConcurrentRequests = 8,
-    int coalesceGapThreshold = 16384,
+    int? maxConcurrentRequests,
+    int? coalesceGapThreshold,
     bool freeOffHeapOnError = false,
     bool? allowCrossOriginPackUrl,
     void Function(int downloaded, int total)? onProgress,
@@ -1267,10 +1370,15 @@ class PackDownloader {
         ? CanonicalHashMap<OffHeapChunkRef>(offHeapChunksOut)
         : null;
 
+    // The dictionary must be locatable too: without a TOC, an unknown
+    // dictionary entry would leave dictionary-compressed chunks undecodable.
     final canUseZeroToc =
         canonicalEntries != null &&
-        missingHashes.every(canonicalEntries.containsCanonical);
-    final (:header, :targetUri) = await _resolvePackHeaderAndUri(
+        missingHashes.every(canonicalEntries.containsCanonical) &&
+        (dictHash == null ||
+            dictHash.isEmpty ||
+            canonicalEntries.containsCanonical(dictHash));
+    final (:header, :pack, tocWireBytes: _) = await _resolvePackHeaderAndUri(
       serverUrl: serverUrl,
       version: version,
       canUseZeroToc: canUseZeroToc,
@@ -1280,7 +1388,7 @@ class PackDownloader {
     );
 
     final dictFetched = await _fetchZstdDictionary(
-      targetUri: targetUri,
+      pack: pack,
       dictHash: dictHash,
       chunkEntries: canonicalEntries,
       header: header,
@@ -1303,13 +1411,17 @@ class PackDownloader {
     );
     if (entriesToFetch.isEmpty) return memoryChunks;
 
-    final groups = _coalescePackEntries(entriesToFetch, coalesceGapThreshold);
+    final groups = _coalescePackEntries(
+      entriesToFetch,
+      coalesceGapThreshold ?? defaultCoalesceGapThreshold,
+    );
     await _downloadGroupsToMemoryOrOffHeap(
-      targetUri: targetUri,
+      pack: pack,
       groups: groups,
       zdict: zdict,
       totalExpected: entriesToFetch.length,
-      maxConcurrentRequests: maxConcurrentRequests,
+      maxConcurrentRequests:
+          maxConcurrentRequests ?? defaultMaxConcurrentRequests,
       memoryChunks: memoryChunks,
       offHeapChunksOut: canonicalOffHeap,
       freeOffHeapOnError: freeOffHeapOnError,
@@ -1348,7 +1460,7 @@ class PackDownloader {
   }
 
   Future<void> _downloadGroupsToMemoryOrOffHeap({
-    required Uri targetUri,
+    required _PackUriSelector pack,
     required List<_CoalescedRange> groups,
     required Uint8List? zdict,
     required int totalExpected,
@@ -1367,22 +1479,35 @@ class PackDownloader {
 
     try {
       await _runBoundedRangePool(
-        targetUri: targetUri,
+        pack: pack,
         groups: groups,
         zdict: zdict,
         maxConcurrentRequests: maxConcurrentRequests,
         returnOffHeap: useOffHeap,
         onGroupCompleted: (chunks) {
-          for (final c in chunks) {
-            _storeDownloadedMemoryChunk(
-              chunk: c,
-              memoryChunks: memoryChunks,
-              offHeapChunksOut: offHeapChunksOut,
-              newlyInsertedAddresses: newlyInsertedAddresses,
-              newlyInsertedHashes: newlyInsertedHashes,
-              onChunkDownloaded: onChunkDownloaded,
-            );
-            downloadedCount++;
+          for (var i = 0; i < chunks.length; i++) {
+            try {
+              _storeDownloadedMemoryChunk(
+                chunk: chunks[i],
+                memoryChunks: memoryChunks,
+                offHeapChunksOut: offHeapChunksOut,
+                newlyInsertedAddresses: newlyInsertedAddresses,
+                newlyInsertedHashes: newlyInsertedHashes,
+                onChunkDownloaded: onChunkDownloaded,
+              );
+              downloadedCount++;
+            } catch (_) {
+              if (useOffHeap) {
+                for (var j = i; j < chunks.length; j++) {
+                  final ref = chunks[j].offHeapRef;
+                  if (ref != null &&
+                      !newlyInsertedAddresses.contains(ref.address)) {
+                    ref.free();
+                  }
+                }
+              }
+              rethrow;
+            }
           }
           onProgress?.call(downloadedCount, totalExpected);
         },
@@ -1439,7 +1564,14 @@ class PackDownloader {
     }
   }
 
-  Future<({PackfileHeader? header, Uri targetUri})> _resolvePackHeaderAndUri({
+  /// Resolves the packfile header (unless Zero-TOC offsets make it
+  /// unnecessary) and the candidate pack URIs to download ranges from.
+  ///
+  /// No dedicated `bytes=0-0` probe is issued: when the TOC is fetched, the
+  /// URI that served it is reused; in Zero-TOC mode the first real Range
+  /// request probes the candidates in order (see [_PackUriSelector]).
+  Future<({PackfileHeader? header, _PackUriSelector pack, int tocWireBytes})>
+  _resolvePackHeaderAndUri({
     required Uri serverUrl,
     required String version,
     required bool canUseZeroToc,
@@ -1454,35 +1586,46 @@ class PackDownloader {
       engineContentSha: engineContentSha,
       allowCrossOriginPackUrl: allowCrossOriginPackUrl,
     );
-    final header = canUseZeroToc
-        ? null
-        : await fetchPackHeader(
-            serverUrl: serverUrl,
-            version: version,
-            packUrl: packUrl,
-            engineContentSha: engineContentSha,
-            allowCrossOriginPackUrl: allowCrossOriginPackUrl,
-          );
-    final targetUri = await _probeWorkingPackUri(targetUris);
-    return (header: header, targetUri: targetUri);
+    if (canUseZeroToc) {
+      lastTocWireBytes = 0;
+      return (
+        header: null,
+        pack: _PackUriSelector(targetUris),
+        tocWireBytes: 0,
+      );
+    }
+    final (header, matchedUri, tocWireBytes) = await _fetchPackHeaderWithUri(
+      serverUrl: serverUrl,
+      version: version,
+      targetUris: targetUris,
+    );
+    return (
+      header: header,
+      pack: _PackUriSelector.resolved(matchedUri),
+      tocWireBytes: tocWireBytes,
+    );
   }
 
-  Future<Uri> _probeWorkingPackUri(List<Uri> targetUris) async {
-    for (final uri in targetUris) {
-      try {
-        final testRes = await _openGetStream(uri, rangeHeader: 'bytes=0-0');
-        final ok =
-            testRes.statusCode == HttpStatus.partialContent ||
-            testRes.statusCode == HttpStatus.ok;
-        if (testRes.statusCode == HttpStatus.partialContent) {
-          await testRes.body.drain<void>();
-        } else {
-          await testRes.abort();
-        }
-        if (ok) return uri;
-      } catch (_) {}
-    }
-    return targetUris.first;
+  /// Downloads [group] from the pack served by [pack], probing candidate URIs
+  /// with this real Range request until one responds.
+  Future<List<_DownloadedChunk>> _downloadPackRange(
+    _PackUriSelector pack,
+    _CoalescedRange group,
+    Uint8List? zdict, {
+    OffHeapBuffer? dictOffHeap,
+    DecompressSession? decompressSession,
+    bool returnOffHeap = false,
+  }) {
+    return pack.run(
+      (uri) => _downloadRange(
+        uri,
+        group,
+        zdict,
+        dictOffHeap: dictOffHeap,
+        decompressSession: decompressSession,
+        returnOffHeap: returnOffHeap,
+      ),
+    );
   }
 
   static PackEntry? _lookupPackEntry(
@@ -1499,7 +1642,7 @@ class PackDownloader {
 
   Future<({Uint8List? zdict, List<_DownloadedChunk> chunks, int requests})>
   _fetchZstdDictionary({
-    required Uri targetUri,
+    required _PackUriSelector pack,
     required String? dictHash,
     required CanonicalHashMap<PackEntry>? chunkEntries,
     required PackfileHeader? header,
@@ -1518,8 +1661,8 @@ class PackDownloader {
       );
     }
     try {
-      final dictChunks = await _downloadRange(
-        targetUri,
+      final dictChunks = await _downloadPackRange(
+        pack,
         _CoalescedRange(
           start: dictEntry.offset,
           end: dictEntry.offset + dictEntry.length - 1,
@@ -1531,6 +1674,9 @@ class PackDownloader {
       return (zdict: zdict, chunks: dictChunks, requests: 1);
     } catch (_) {
       if (swallowErrors) {
+        // A swallowed dictionary failure must not fail later chunk ranges
+        // fast; let them probe the candidates again.
+        pack.clearFailure();
         return (zdict: null, chunks: const <_DownloadedChunk>[], requests: 1);
       }
       rethrow;
@@ -1552,6 +1698,12 @@ class PackDownloader {
     return null;
   }
 
+  /// Sorts [entriesToFetch] by offset and merges entries into Range groups
+  /// when the byte gap between them is at most [coalesceGapThreshold].
+  ///
+  /// Group ends are inclusive, so the gap before an entry is
+  /// `entry.offset - (group.end + 1)`: `0` for back-to-back entries and
+  /// negative for overlapping ones.
   static List<_CoalescedRange> _coalescePackEntries(
     List<PackEntry> entriesToFetch,
     int coalesceGapThreshold,
@@ -1565,7 +1717,8 @@ class PackDownloader {
       final nextStart = entry.offset;
       final nextEnd = entry.offset + entry.length - 1;
       if (groups.isNotEmpty &&
-          nextStart <= groups.last.end + coalesceGapThreshold) {
+          coalesceGapThreshold >= 0 &&
+          nextStart - (groups.last.end + 1) <= coalesceGapThreshold) {
         groups.last.end = math.max(groups.last.end, nextEnd);
         groups.last.entries.add(entry);
       } else {
@@ -1588,7 +1741,7 @@ class PackDownloader {
   }
 
   Future<int> _runBoundedRangePool({
-    required Uri targetUri,
+    required _PackUriSelector pack,
     required List<_CoalescedRange> groups,
     required Uint8List? zdict,
     required int maxConcurrentRequests,
@@ -1598,28 +1751,68 @@ class PackDownloader {
     if (groups.isEmpty) return 0;
     final state = _RangePoolState(groups);
     final workerCount = math.min(
-      math.max(1, maxConcurrentRequests),
+      math.min(math.max(1, maxConcurrentRequests), 256),
       groups.length,
     );
-    await Future.wait(
-      List.generate(
-        workerCount,
-        (_) => _runRangePoolWorker(
-          state: state,
-          targetUri: targetUri,
-          zdict: zdict,
-          returnOffHeap: returnOffHeap,
-          onGroupCompleted: onGroupCompleted,
-        ),
-      ),
+
+    final dictOffHeap = (zdict != null && zdict.isNotEmpty)
+        ? OffHeapBuffer.fromBytes(zdict)
+        : null;
+    var totalChunks = 0;
+    var totalCompressedBytes = 0;
+    for (final g in groups) {
+      totalChunks += g.entries.length;
+      for (final e in g.entries) {
+        totalCompressedBytes += e.length;
+      }
+    }
+    final useMultiIsolate =
+        workerPool.concurrency > 1 &&
+        (totalChunks > 4 || totalCompressedBytes > 64 * 1024);
+    final decompressSession = workerPool.createDecompressSession(
+      maxWorkers: useMultiIsolate ? math.min(workerPool.concurrency, 8) : 1,
     );
-    return state.httpRequestCount;
+    if (useMultiIsolate) {
+      decompressSession.warmUp();
+    }
+
+    try {
+      await Future.wait(
+        List.generate(
+          workerCount,
+          (_) => _runRangePoolWorker(
+            state: state,
+            pack: pack,
+            zdict: zdict,
+            dictOffHeap: dictOffHeap,
+            decompressSession: decompressSession,
+            returnOffHeap: returnOffHeap,
+            onGroupCompleted: onGroupCompleted,
+          ),
+        ),
+      );
+      return state.httpRequestCount;
+    } finally {
+      try {
+        final allExited = await decompressSession.close();
+        if (allExited) {
+          dictOffHeap?.free();
+        }
+      } catch (_) {
+        if (!decompressSession.hasUncleanWorkerExit) {
+          dictOffHeap?.free();
+        }
+        rethrow;
+      }
+    }
   }
 
   Future<void> _runRangePoolWorker({
     required _RangePoolState state,
-    required Uri targetUri,
+    required _PackUriSelector pack,
     required Uint8List? zdict,
+    required OffHeapBuffer? dictOffHeap,
+    required DecompressSession decompressSession,
     required bool returnOffHeap,
     required void Function(List<_DownloadedChunk> chunks) onGroupCompleted,
   }) async {
@@ -1627,10 +1820,12 @@ class PackDownloader {
       final g = state.groups[state.groupIndex++];
       state.httpRequestCount++;
       try {
-        final chunks = await _downloadRange(
-          targetUri,
+        final chunks = await _downloadPackRange(
+          pack,
           g,
           zdict,
+          dictOffHeap: dictOffHeap,
+          decompressSession: decompressSession,
           returnOffHeap: returnOffHeap,
         );
         if (state.aborted) {
@@ -1659,6 +1854,8 @@ class PackDownloader {
     Uri targetUri,
     _CoalescedRange group,
     Uint8List? zdict, {
+    OffHeapBuffer? dictOffHeap,
+    DecompressSession? decompressSession,
     bool returnOffHeap = false,
     int? maxRetries,
   }) async {
@@ -1670,6 +1867,8 @@ class PackDownloader {
           targetUri,
           group,
           zdict,
+          dictOffHeap: dictOffHeap,
+          decompressSession: decompressSession,
           returnOffHeap: returnOffHeap,
         );
       } catch (e) {
@@ -1700,6 +1899,8 @@ class PackDownloader {
     Uri targetUri,
     _CoalescedRange group,
     Uint8List? zdict, {
+    OffHeapBuffer? dictOffHeap,
+    DecompressSession? decompressSession,
     required bool returnOffHeap,
   }) async {
     if (group.start < 0 || group.end < group.start) {
@@ -1717,9 +1918,11 @@ class PackDownloader {
       targetUri,
       expectedRangeLen,
     );
-    final dictOffHeap = (zdict != null && zdict.isNotEmpty)
+    final ownedDictOffHeap =
+        dictOffHeap == null && zdict != null && zdict.isNotEmpty
         ? OffHeapBuffer.fromBytes(zdict)
         : null;
+    final effectiveDictOffHeap = dictOffHeap ?? ownedDictOffHeap;
 
     try {
       final baseOffset = res.statusCode == HttpStatus.ok ? 0 : group.start;
@@ -1728,14 +1931,19 @@ class PackDownloader {
         baseOffset: baseOffset,
         rangeOffHeap: rangeOffHeap,
         rangeBytesLen: rangeBytesLen,
-        dictOffHeap: dictOffHeap,
+        dictOffHeap: effectiveDictOffHeap,
         returnOffHeap: returnOffHeap,
       );
-      final decompressed = await workerPool.decompressChunksParallel(jobs);
+      final decompressed = decompressSession != null
+          ? await decompressSession.decompress(jobs)
+          : await workerPool.decompressChunksParallel(jobs);
       return _collectDecompressedRangeResults(group, decompressed);
     } finally {
-      rangeOffHeap.free();
-      dictOffHeap?.free();
+      if (decompressSession == null ||
+          !decompressSession.hasUncleanWorkerExit) {
+        rangeOffHeap.free();
+        ownedDictOffHeap?.free();
+      }
     }
   }
 
@@ -1875,6 +2083,9 @@ class PackDownloader {
     List<ChunkDecompressResult> decompressed,
   ) {
     final results = <_DownloadedChunk>[];
+    // Inclusive end of the response bytes already attributed to earlier
+    // entries; entries are sorted by offset within a group.
+    var coveredEnd = group.start - 1;
     for (int i = 0; i < group.entries.length; i++) {
       final entry = group.entries[i];
       final resChunk = decompressed[i];
@@ -1890,10 +2101,18 @@ class PackDownloader {
           resChunk.error ?? 'Hash mismatch for chunk ${entry.hashHex}',
         );
       }
+      final entryEnd = entry.offset + entry.length - 1;
+      final int gapBytes = math.max(0, entry.offset - coveredEnd - 1);
+      final int payloadBytes = math.max(
+        0,
+        entryEnd - math.max(coveredEnd, entry.offset - 1),
+      );
+      coveredEnd = math.max(coveredEnd, entryEnd);
       results.add((
         hashBlob: entry.hashBlob,
         hashHex: entry.hashHex,
-        wireLength: entry.length,
+        wireLength: gapBytes + payloadBytes,
+        gapBytes: gapBytes,
         data: resChunk.data,
         offHeapRef: resChunk.offHeapRef,
       ));
@@ -2162,6 +2381,72 @@ class _CoalescedRange {
   });
 }
 
+/// Candidate pack URIs for a download session, resolved lazily by the first
+/// real Range request instead of a dedicated `bytes=0-0` probe.
+///
+/// The first caller tries each candidate in order; concurrent callers wait for
+/// it and then reuse the resolved URI. A candidate is skipped only on
+/// transport or HTTP status failures; integrity errors ([StateError],
+/// [FormatException]) come from a responsive server and are rethrown as-is.
+/// When every candidate fails, the failure is cached so concurrent range
+/// workers fail fast instead of re-probing.
+class _PackUriSelector {
+  final List<Uri> candidates;
+  Uri? _resolved;
+  Completer<void>? _probing;
+  (Object, StackTrace)? _failure;
+
+  _PackUriSelector(this.candidates)
+    : _resolved = candidates.length == 1 ? candidates.first : null {
+    if (candidates.isEmpty) {
+      throw StateError('No candidate pack URIs configured');
+    }
+  }
+
+  _PackUriSelector.resolved(Uri uri) : candidates = [uri], _resolved = uri;
+
+  /// Forgets a cached all-candidates failure so the next [run] probes again.
+  void clearFailure() => _failure = null;
+
+  static bool _isCandidateFailure(Object error) =>
+      error is Exception && error is! FormatException;
+
+  Future<T> run<T>(Future<T> Function(Uri uri) action) async {
+    while (true) {
+      final resolved = _resolved;
+      if (resolved != null) return action(resolved);
+      final failure = _failure;
+      if (failure != null) Error.throwWithStackTrace(failure.$1, failure.$2);
+      final pending = _probing;
+      if (pending == null) break;
+      await pending.future;
+    }
+
+    final probing = _probing = Completer<void>();
+    (Object, StackTrace)? firstError;
+    try {
+      for (final uri in candidates) {
+        try {
+          final result = await action(uri);
+          _resolved = uri;
+          return result;
+        } catch (e, st) {
+          if (!_isCandidateFailure(e)) {
+            _resolved = uri;
+            rethrow;
+          }
+          firstError ??= (e, st);
+        }
+      }
+      _failure = firstError;
+      Error.throwWithStackTrace(firstError!.$1, firstError.$2);
+    } finally {
+      _probing = null;
+      probing.complete();
+    }
+  }
+}
+
 class _RangePoolState {
   final List<_CoalescedRange> groups;
   int groupIndex = 0;
@@ -2179,6 +2464,8 @@ class _DbChunkAccumulator {
   int totalBytes = 0;
   int totalWireBytes = 0;
   int httpRequests = 0;
+  int coalescedGapBytes = 0;
+  int coalescedGapCount = 0;
 
   _DbChunkAccumulator({
     required this.clientDb,
@@ -2195,20 +2482,29 @@ class _DbChunkAccumulator {
     for (final c in chunks) {
       totalBytes += c.data.length;
       totalWireBytes += c.wireLength;
+      if (c.gapBytes > 0) {
+        coalescedGapBytes += c.gapBytes;
+        coalescedGapCount++;
+      }
     }
     onProgress?.call(totalChunks, totalExpected);
   }
 
-  PackDownloadStats toStats(Duration duration, PackfileHeader? header) {
+  PackDownloadStats toStats(Duration duration, {required int tocWireBytes}) {
     return PackDownloadStats(
       totalChunks: totalChunks,
       totalBytes: totalBytes,
       totalWireBytes: totalWireBytes,
       httpRequests: httpRequests,
+      coalescedGapBytes: coalescedGapBytes,
+      coalescedGapCount: coalescedGapCount,
       duration: duration,
-      metadata: MetadataDownloadStats(
-        tocWireBytes: header != null ? header.compressedTocSize + 16 : 0,
+      deltaChunks: DownloadCategoryStats(
+        count: totalChunks,
+        wireBytes: totalWireBytes,
+        uncompressedBytes: totalBytes,
       ),
+      metadata: MetadataDownloadStats(tocWireBytes: tocWireBytes),
     );
   }
 }

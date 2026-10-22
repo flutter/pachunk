@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart' as dart_crypto;
@@ -728,6 +730,12 @@ class WorkerPool {
     );
   }
 
+  /// Creates a persistent multi-isolate decompression session that reuses
+  /// worker isolates across streaming chunk batches (such as HTTP Range
+  /// responses) instead of spawning and tearing down isolates per batch.
+  DecompressSession createDecompressSession({int? maxWorkers}) =>
+      DecompressSession._(this, maxWorkers: maxWorkers);
+
   static (List<ChunkCompressJob>, List<OffHeapBuffer>) _pinCompressJobDicts(
     List<ChunkCompressJob> jobs,
   ) {
@@ -853,6 +861,12 @@ class WorkerPool {
     _cachedOffHeapDictView = Pointer<Uint8>.fromAddress(dictOffHeapAddress)
         .asTypedList(dictOffHeapLength);
     return _cachedOffHeapDictView;
+  }
+
+  static void _clearCachedOffHeapDictView() {
+    _cachedOffHeapDictAddress = null;
+    _cachedOffHeapDictLength = null;
+    _cachedOffHeapDictView = null;
   }
 
   static Uint8List? _resolveEffectiveDict(ChunkDecompressJob job) =>
@@ -1229,6 +1243,8 @@ class WorkerPool {
             error: e.toString(),
             stackTrace: st.toString(),
           ));
+        } finally {
+          _clearCachedOffHeapDictView();
         }
       } else if (message == null) {
         _teardownWorkerIsolate(commandPort);
@@ -1265,10 +1281,296 @@ class WorkerPool {
             error: e.toString(),
             stackTrace: st.toString(),
           ));
+        } finally {
+          _clearCachedOffHeapDictView();
         }
       } else if (message == null) {
         _teardownWorkerIsolate(commandPort);
       }
     });
+  }
+}
+
+/// Persistent multi-isolate session for decompressing streaming chunk batches
+/// without spawning and tearing down isolates on every HTTP Range response.
+class DecompressSession {
+  final WorkerPool _pool;
+  final int _maxWorkers;
+  ReceivePort? _responsePort;
+  final List<SendPort> _workerSendPorts = [];
+  final List<Isolate> _isolates = [];
+  final List<ReceivePort> _exitPorts = [];
+  final List<Future<void>> _exitFutures = [];
+  final List<StreamSubscription<dynamic>> _activeSubscriptions = [];
+  final Queue<int> _idleWorkers = Queue<int>();
+  final Set<int> _deadWorkers = <int>{};
+  final Map<int, int> _workerActiveBatch = <int, int>{};
+  final Queue<(int batchId, List<ChunkDecompressJob> jobs)> _pendingBatches =
+      Queue<(int batchId, List<ChunkDecompressJob> jobs)>();
+  final Map<int, Completer<List<ChunkDecompressResult>>> _inFlight = {};
+
+  Future<void>? _initFuture;
+  Object? _lastUncaughtError;
+  StackTrace? _lastUncaughtStackTrace;
+  int _nextBatchId = 0;
+  bool _allWorkersFailed = false;
+  bool _shuttingDown = false;
+  bool _closed = false;
+  bool _hasUncleanWorkerExit = false;
+
+  /// Whether any worker isolate failed to exit within the shutdown timeout.
+  bool get hasUncleanWorkerExit => _hasUncleanWorkerExit;
+
+  DecompressSession._(this._pool, {int? maxWorkers})
+    : _maxWorkers = (maxWorkers ?? _pool.concurrency).clamp(
+        1,
+        _pool.concurrency.clamp(1, 64),
+      );
+
+  /// Pre-spawns background decompression worker isolates so startup latency is
+  /// overlapped with network I/O.
+  void warmUp() {
+    if (_closed || _shuttingDown || _maxWorkers <= 1 || _initFuture != null) {
+      return;
+    }
+    _initFuture = _startWorkers();
+  }
+
+  Future<void> _startWorkers() async {
+    final responsePort = ReceivePort();
+    final responseStream = responsePort.asBroadcastStream();
+    _responsePort = responsePort;
+    try {
+      await _pool.spawnWorkers(
+        numWorkers: _maxWorkers,
+        entryPoint: WorkerPool._decompressWorkerEntryPoint,
+        responsePort: responsePort,
+        responseStream: responseStream,
+        workerSendPorts: _workerSendPorts,
+        isolates: _isolates,
+        exitPorts: _exitPorts,
+        exitFutures: _exitFutures,
+        activeSubscriptions: _activeSubscriptions,
+        onWorkerExited: _onWorkerExited,
+        workerKindLabel: 'decompression',
+      );
+      if (_shuttingDown) return;
+      final sub = responseStream.listen(_handleWorkerMessage);
+      _activeSubscriptions.add(sub);
+      for (var i = 0; i < _workerSendPorts.length; i++) {
+        if (!_deadWorkers.contains(i)) {
+          _idleWorkers.addLast(i);
+        }
+      }
+      if (_deadWorkers.length >= _workerSendPorts.length) {
+        _allWorkersFailed = true;
+      }
+      _pumpQueue();
+    } catch (_) {
+      _allWorkersFailed = true;
+      _pumpQueue();
+    }
+  }
+
+  void _onWorkerExited(int workerId) {
+    if (_shuttingDown) return;
+    _deadWorkers.add(workerId);
+    _idleWorkers.remove(workerId);
+    final activeBatchId = _workerActiveBatch.remove(workerId);
+    if (activeBatchId != null) {
+      final completer = _inFlight.remove(activeBatchId);
+      if (completer != null && !completer.isCompleted) {
+        completer.completeError(
+          _lastUncaughtError ??
+              StateError(
+                'Worker isolate $workerId terminated unexpectedly during decompression',
+              ),
+          _lastUncaughtStackTrace ?? StackTrace.current,
+        );
+      }
+      _lastUncaughtError = null;
+      _lastUncaughtStackTrace = null;
+    }
+    if (_workerSendPorts.isNotEmpty &&
+        _deadWorkers.length >= _workerSendPorts.length) {
+      _allWorkersFailed = true;
+    }
+    _pumpQueue();
+  }
+
+  void _failPendingNotDispatched(Object error, StackTrace stackTrace) {
+    while (_pendingBatches.isNotEmpty) {
+      final (batchId, _) = _pendingBatches.removeFirst();
+      final completer = _inFlight.remove(batchId);
+      if (completer != null && !completer.isCompleted) {
+        completer.completeError(error, stackTrace);
+      }
+    }
+  }
+
+  void _failAllInFlight(Object error, StackTrace stackTrace) {
+    _failPendingNotDispatched(error, stackTrace);
+    _workerActiveBatch.clear();
+    final pending = _inFlight.values.toList();
+    _inFlight.clear();
+    for (final c in pending) {
+      if (!c.isCompleted) {
+        c.completeError(error, stackTrace);
+      }
+    }
+  }
+
+  void _handleWorkerMessage(Object? msg) {
+    if (_shuttingDown) {
+      if (msg is _BatchResultMsg<ChunkDecompressResult>) {
+        WorkerPool._freeDecompressResults(msg.results);
+      }
+      return;
+    }
+    if (msg is List && msg.length >= 2) {
+      // Record the uncaught error; `errorsAreFatal: true` causes the isolate's
+      // exitPort to fire `_onWorkerExited(workerId)` once the isolate has
+      // terminated, ensuring we never complete a batch before the isolate stops
+      // reading off-heap input buffers.
+      _lastUncaughtError = StateError(
+        'Uncaught isolate error: ${msg[0]}\n${msg[1]}',
+      );
+      _lastUncaughtStackTrace = StackTrace.current;
+      return;
+    }
+    if (msg is! _BatchResultMsg<ChunkDecompressResult>) return;
+    _workerActiveBatch.remove(msg.workerId);
+    final completer = _inFlight.remove(msg.batchId);
+    if (!_deadWorkers.contains(msg.workerId)) {
+      _idleWorkers.addLast(msg.workerId);
+    }
+    _pumpQueue();
+    if (completer == null || completer.isCompleted) {
+      WorkerPool._freeDecompressResults(msg.results);
+      return;
+    }
+    if (msg.error != null) {
+      WorkerPool._freeDecompressResults(msg.results);
+      completer.completeError(
+        StateError(
+          'Worker ${msg.workerId} failed: ${msg.error}\n${msg.stackTrace ?? ""}',
+        ),
+      );
+      return;
+    }
+    completer.complete(msg.results);
+  }
+
+  void _drainPendingSequentially() {
+    while (_pendingBatches.isNotEmpty) {
+      final (batchId, jobs) = _pendingBatches.removeFirst();
+      final completer = _inFlight.remove(batchId);
+      if (completer == null || completer.isCompleted) continue;
+      try {
+        completer.complete(WorkerPool._decompressSequential(jobs));
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    }
+  }
+
+  void _pumpQueue() {
+    if (_shuttingDown) return;
+    while (_idleWorkers.isNotEmpty && _pendingBatches.isNotEmpty) {
+      final workerId = _idleWorkers.removeFirst();
+      if (_deadWorkers.contains(workerId)) continue;
+      final batch = _pendingBatches.removeFirst();
+      _workerActiveBatch[workerId] = batch.$1;
+      _workerSendPorts[workerId].send(batch);
+    }
+    if (_allWorkersFailed && _pendingBatches.isNotEmpty) {
+      _drainPendingSequentially();
+    }
+  }
+
+  Future<List<ChunkDecompressResult>> _enqueueBatch(
+    List<ChunkDecompressJob> jobs,
+  ) {
+    final batchId = _nextBatchId++;
+    final completer = Completer<List<ChunkDecompressResult>>();
+    _inFlight[batchId] = completer;
+    _pendingBatches.addLast((batchId, jobs));
+    _pumpQueue();
+    return completer.future;
+  }
+
+  /// Decompresses [jobs] on the persistent worker pool (or sequentially on the
+  /// current isolate when `_maxWorkers <= 1` or all workers have exited).
+  Future<List<ChunkDecompressResult>> decompress(
+    List<ChunkDecompressJob> jobs,
+  ) async {
+    if (jobs.isEmpty) return const [];
+    if (_closed || _shuttingDown) {
+      throw StateError('DecompressSession is closed');
+    }
+    if (_maxWorkers <= 1 || _allWorkersFailed) {
+      return WorkerPool._decompressSequential(jobs);
+    }
+    warmUp();
+    if (jobs.length <= 4) {
+      return _enqueueBatch(jobs);
+    }
+    final activeWorkers = math.max(1, _maxWorkers - _deadWorkers.length);
+    final sliceSize = math.max(2, (jobs.length / activeWorkers).ceil());
+    if (sliceSize >= jobs.length) {
+      return _enqueueBatch(jobs);
+    }
+    final subFutures = <Future<List<ChunkDecompressResult>>>[];
+    for (var i = 0; i < jobs.length; i += sliceSize) {
+      final end = math.min(i + sliceSize, jobs.length);
+      subFutures.add(_enqueueBatch(jobs.sublist(i, end)));
+    }
+    try {
+      final subResults = await Future.wait(subFutures);
+      return [for (final batch in subResults) ...batch];
+    } catch (_) {
+      for (final f in subFutures) {
+        unawaited(f.then(WorkerPool._freeDecompressResults, onError: (_) {}));
+      }
+      rethrow;
+    }
+  }
+
+  /// Shuts down all persistent worker isolates and returns `true` when every
+  /// isolate has exited.
+  Future<bool> close() async {
+    if (_closed) return !_hasUncleanWorkerExit;
+    _closed = true;
+    _shuttingDown = true;
+    final closeErr = StateError(
+      'DecompressSession closed before batch completed',
+    );
+    final closeSt = StackTrace.current;
+    _failPendingNotDispatched(closeErr, closeSt);
+    final init = _initFuture;
+    if (init == null) {
+      _responsePort?.close();
+      _failAllInFlight(closeErr, closeSt);
+      return true;
+    }
+    try {
+      await init;
+    } catch (_) {}
+    final responsePort = _responsePort;
+    final allExited = responsePort == null
+        ? true
+        : await _pool.shutdownWorkerPool(
+            workerSendPorts: _workerSendPorts,
+            isolates: _isolates,
+            exitFutures: _exitFutures,
+            exitPorts: _exitPorts,
+            activeSubscriptions: _activeSubscriptions,
+            responsePort: responsePort,
+          );
+    if (!allExited) {
+      _hasUncleanWorkerExit = true;
+    }
+    _failAllInFlight(closeErr, closeSt);
+    return allExited;
   }
 }

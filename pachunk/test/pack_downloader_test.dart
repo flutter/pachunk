@@ -895,7 +895,9 @@ void main() {
         missingHashes: entryMap.keys.toSet(),
         chunkEntries: entryMap,
         maxConcurrentRequests: 4,
-        coalesceGapThreshold: 0,
+        // The test entries are back-to-back in the pack; -1 keeps one stream
+        // per entry so SETTINGS_MAX_CONCURRENT_STREAMS queueing is exercised.
+        coalesceGapThreshold: -1,
       );
       for (final e in testEntries) {
         expect(chunks.containsKey(e.hashHex), isTrue);

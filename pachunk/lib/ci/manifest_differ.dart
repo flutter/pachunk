@@ -4,13 +4,18 @@
 
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 
+import 'package:pachunk/client/pack_downloader.dart' show PackDownloader;
 import 'package:pachunk/common/archive_util.dart';
+import 'package:pachunk/common/ingest_worker_pool.dart'
+    show kRefsCdcThresholdBytes;
 import 'package:pachunk/common/manifest_converter.dart';
 import 'package:pachunk/common/path_filter.dart';
+import 'package:pachunk/common/schema.dart' show cleanHashPrefix, hasMsf70Magic;
 import 'package:pachunk/fastcdc.dart';
 import 'package:pachunk/manifest_model.dart';
 import 'package:pachunk/tri_path_dispatcher.dart';
@@ -21,6 +26,10 @@ import 'package:pachunk/zucchini_process.dart';
 /// artifacts, archives, and directories using FastCDC and Zucchini Tri-Path routing.
 class ManifestDiffer {
   const ManifestDiffer._();
+
+  /// Zstandard level used to estimate the packfile size of chunks that are
+  /// not described by packfile coordinates.
+  static const int kWireZstdLevel = 9;
 
   /// Returns `true` if [file] is a release manifest (`.fb.zst`, `.fb`, `.fbs`,
   /// manifest `.json`, or begins with the Zstandard magic header).
@@ -78,20 +87,33 @@ class ManifestDiffer {
   }
 
   /// Compares two release manifests and prints a human-readable or JSON report.
+  ///
+  /// Chunk sharing covers both artifact chunks and Zucchini
+  /// `normalization.refsChunks`. The wire estimate sums the packfile
+  /// `packLength` of every new payload in [tgtFile] (falling back to the raw
+  /// size when no pack coordinates are recorded), plus the manifest itself and
+  /// the gap bytes bridged when Range requests are coalesced with
+  /// [coalesceGapThreshold].
   static Future<void> diffManifests(
     File srcFile,
     File tgtFile, {
     bool verbose = false,
     bool jsonOutput = false,
     int maxEntries = 50,
+    int coalesceGapThreshold = PackDownloader.kDefaultCoalesceGapThreshold,
   }) async {
-    final cmp = _buildManifestComparison(srcFile, tgtFile);
+    final cmp = _buildManifestComparison(
+      srcFile,
+      tgtFile,
+      coalesceGapThreshold: coalesceGapThreshold,
+    );
     if (jsonOutput) {
       print(JsonEncoder.withIndent('  ').convert(_toManifestDiffJson(cmp)));
       return;
     }
 
     _printManifestHeaderAndSummary(cmp);
+    _printWireSummary(cmp.wire);
     _printCategoryBreakdown(cmp);
 
     if (cmp.isSemanticallyIdentical) {
@@ -128,8 +150,9 @@ class ManifestDiffer {
 
   static _ManifestComparison _buildManifestComparison(
     File srcFile,
-    File tgtFile,
-  ) {
+    File tgtFile, {
+    required int coalesceGapThreshold,
+  }) {
     final m1 = ManifestConverter.load(srcFile.path);
     final m2 = ManifestConverter.load(tgtFile.path);
     final mapA = {for (final a in m1.artifacts) a.path: a};
@@ -167,6 +190,12 @@ class ManifestDiffer {
       chunksB: _collectUniqueChunks(m2.artifacts),
       dirSizesA: _collectCategorySizes(m1.artifacts),
       dirSizesB: _collectCategorySizes(m2.artifacts),
+      wire: _computeManifestWire(
+        m1,
+        m2,
+        manifestWireBytes: tgtFile.lengthSync(),
+        coalesceGapThreshold: coalesceGapThreshold,
+      ),
     );
   }
 
@@ -189,16 +218,142 @@ class ManifestDiffer {
     return (identical, modified);
   }
 
+  /// Canonical, prefix-free lowercase form of a chunk or blob hash.
+  static String _hashKey(String hash) => cleanHashPrefix(hash).toLowerCase();
+
+  /// All CDC chunk lists of [artifact]: content chunks and Zucchini refs chunks.
+  static Iterable<ManifestChunk> _allChunks(ManifestArtifact artifact) sync* {
+    final chunks = artifact.chunks;
+    if (chunks != null) yield* chunks;
+    final refsChunks = artifact.normalization?.refsChunks;
+    if (refsChunks != null) yield* refsChunks;
+  }
+
+  /// Whole-blob refs hash of [artifact], or `null` when refs are CDC-chunked
+  /// or absent.
+  static String? _wholeRefsHash(ManifestArtifact artifact) {
+    final norm = artifact.normalization;
+    if (norm == null || norm.refsHash.isEmpty) return null;
+    if (norm.refsChunks != null && norm.refsChunks!.isNotEmpty) return null;
+    return _hashKey(norm.refsHash);
+  }
+
   static Set<String> _collectUniqueChunks(List<ManifestArtifact> artifacts) {
-    final hashes = <String>{};
-    for (final artifact in artifacts) {
-      final chunks = artifact.chunks;
-      if (chunks == null) continue;
-      for (final chunk in chunks) {
-        hashes.add(chunk.hash);
+    return <String>{
+      for (final artifact in artifacts)
+        for (final chunk in _allChunks(artifact)) _hashKey(chunk.hash),
+    };
+  }
+
+  /// Estimates the bytes a client holding [source] downloads to reach
+  /// [target].
+  static _ManifestWireStats _computeManifestWire(
+    ReleaseManifest source,
+    ReleaseManifest target, {
+    required int manifestWireBytes,
+    required int coalesceGapThreshold,
+  }) {
+    final sourceChunks = _collectUniqueChunks(source.artifacts);
+    final sourceRefs = <String>{
+      for (final a in source.artifacts) ?_wholeRefsHash(a),
+    };
+    final sourceBlobs = <String>{
+      for (final a in source.artifacts)
+        if (a.blob != null && a.blob!.blobHash.isNotEmpty)
+          _hashKey(a.blob!.blobHash),
+    };
+
+    final stats = _ManifestWireStats(
+      manifestWireBytes: manifestWireBytes,
+      coalesceGapThreshold: coalesceGapThreshold,
+    );
+    final ranges = <(int offset, int length)>[];
+    final seen = <String>{};
+    void addRange(int offset, int length) {
+      if (offset > 0 && length > 0) ranges.add((offset, length));
+    }
+
+    for (final artifact in target.artifacts) {
+      for (final chunk in _allChunks(artifact)) {
+        final key = _hashKey(chunk.hash);
+        if (sourceChunks.contains(key) || !seen.add(key)) continue;
+        stats.newChunks++;
+        stats.newChunkUncompressedBytes += chunk.size;
+        if (chunk.packLength > 0) {
+          stats.newChunkWireBytes += chunk.packLength;
+          addRange(chunk.packOffset, chunk.packLength);
+        } else {
+          stats.newChunkWireBytes += chunk.size;
+          stats.chunksWithoutPackLength++;
+        }
+      }
+
+      final refsKey = _wholeRefsHash(artifact);
+      if (refsKey != null &&
+          !sourceRefs.contains(refsKey) &&
+          seen.add(refsKey)) {
+        final norm = artifact.normalization!;
+        stats.newRefsBlobWireBytes += norm.refsPackLength > 0
+            ? norm.refsPackLength
+            : norm.refsSize;
+        addRange(norm.refsPackOffset, norm.refsPackLength);
+      }
+
+      final blob = artifact.blob;
+      if (blob != null && blob.blobHash.isNotEmpty) {
+        final blobKey = _hashKey(blob.blobHash);
+        if (!sourceBlobs.contains(blobKey) && seen.add(blobKey)) {
+          stats.newBlobWireBytes += blob.blobPackLength > 0
+              ? blob.blobPackLength
+              : blob.compressedSize;
+          addRange(blob.blobPackOffset, blob.blobPackLength);
+        }
       }
     }
-    return hashes;
+
+    final dictHash = target.dictHash;
+    var needsSeparateDictRequest = false;
+    if (dictHash != null &&
+        dictHash.isNotEmpty &&
+        (source.dictHash == null ||
+            _hashKey(source.dictHash!) != _hashKey(dictHash))) {
+      stats.dictWireBytes = target.dictLength ?? target.dictSize ?? 0;
+      needsSeparateDictRequest =
+          (target.dictOffset ?? 0) > 0 && (target.dictLength ?? 0) > 0;
+    }
+
+    _simulateRangeCoalescing(ranges, coalesceGapThreshold, stats);
+    if (needsSeparateDictRequest) {
+      stats.httpRangeRequests++;
+    }
+    return stats;
+  }
+
+  /// Mirrors `PackDownloader` Range coalescing over [ranges]: entries are
+  /// merged when the byte gap between them is at most [coalesceGapThreshold].
+  static void _simulateRangeCoalescing(
+    List<(int offset, int length)> ranges,
+    int coalesceGapThreshold,
+    _ManifestWireStats stats,
+  ) {
+    ranges.sort((a, b) => a.$1.compareTo(b.$1));
+    int? groupEnd;
+    for (final (offset, length) in ranges) {
+      final end = offset + length - 1;
+      final gap = groupEnd == null ? null : offset - (groupEnd + 1);
+      if (gap != null &&
+          coalesceGapThreshold >= 0 &&
+          gap <= coalesceGapThreshold) {
+        if (gap > 0) {
+          stats.coalescedGapBytes += gap;
+          stats.coalescedGapCount++;
+        }
+        groupEnd = end > groupEnd! ? end : groupEnd;
+      } else {
+        stats.httpRangeRequests++;
+        groupEnd = end;
+      }
+    }
   }
 
   static Map<String, int> _collectCategorySizes(
@@ -228,6 +383,7 @@ class ManifestDiffer {
         'newUniqueChunks': cmp.newChunks.length,
         'removedUniqueChunks': cmp.removedChunks.length,
       },
+      'wire': cmp.wire.toJson(),
       'added': [
         for (final path in cmp.addedPaths)
           {
@@ -319,6 +475,28 @@ class ManifestDiffer {
     );
     print(
       '   • Chunk Sharing:      ${cmp.sharedChunks.length} shared / ${cmp.chunksB.length} target unique chunks (${reuseRatio.toStringAsFixed(1)}% chunk reuse)',
+    );
+  }
+
+  static void _printWireSummary(_ManifestWireStats wire) {
+    print('\n📡 ESTIMATED DELTA WIRE (A -> B):');
+    print(
+      '   • New Chunks:         ${wire.newChunks} chunks (${_formatMb(wire.newChunkUncompressedBytes)} MB raw -> ${_formatMb(wire.newChunkWireBytes)} MB packed)',
+    );
+    if (wire.chunksWithoutPackLength > 0) {
+      print(
+        '     └─ ${wire.chunksWithoutPackLength} chunks lack pack coordinates (raw size used)',
+      );
+    }
+    print(
+      '   • Refs/Blobs/Dict:    ${_formatMb(wire.newRefsBlobWireBytes + wire.newBlobWireBytes + wire.dictWireBytes)} MB',
+    );
+    print(
+      '   • Range Requests:     ${wire.httpRangeRequests} (${wire.coalescedGapCount} gaps bridged, ${wire.coalescedGapBytes} B discarded @ ${wire.coalesceGapThreshold} B threshold)',
+    );
+    print('   • Manifest:           ${wire.manifestWireBytes} B');
+    print(
+      '   • Total Wire:         ${_formatMb(wire.totalWireBytes)} MB (${wire.totalWireBytes} bytes)',
     );
   }
 
@@ -423,13 +601,24 @@ class ManifestDiffer {
 
   /// Diffs two individual files using Tri-Path routing, delegating archive
   /// containers to [diffArchives].
+  ///
+  /// Routing matches CI ingestion: the target's leading bytes are classified
+  /// together with its path, so extension-less executables take the
+  /// normalized-CDC path. Zucchini refs no larger than [refsCdcThreshold] are
+  /// treated as one whole blob, as CI stores them.
   static Future<void> diffSingleFiles(
     File srcFile,
     File tgtFile, {
     bool evaluateZucchini = true,
     FastCdcConfig fastCdcConfig = const FastCdcConfig(),
+    int refsCdcThreshold = kRefsCdcThresholdBytes,
   }) async {
-    final route = TriPathDispatcher.classifyRoutingType(tgtFile.path);
+    final srcBytes = srcFile.readAsBytesSync();
+    final tgtBytes = tgtFile.readAsBytesSync();
+    final route = TriPathDispatcher.classifyRoutingType(
+      tgtFile.path,
+      headerBytes: tgtBytes,
+    );
     if (route == 'archive' ||
         (ArchiveUtil.isArchive(srcFile.path) &&
             ArchiveUtil.isArchive(tgtFile.path))) {
@@ -438,12 +627,10 @@ class ManifestDiffer {
         tgtFile,
         evaluateZucchini: evaluateZucchini,
         fastCdcConfig: fastCdcConfig,
+        refsCdcThreshold: refsCdcThreshold,
       );
       return;
     }
-
-    final srcBytes = srcFile.readAsBytesSync();
-    final tgtBytes = tgtFile.readAsBytesSync();
 
     _printFileDiffBanner(
       title: '                    TRI-PATH PIPELINE DIFF REPORT',
@@ -461,6 +648,7 @@ class ManifestDiffer {
         srcBytes,
         tgtBytes,
         fastCdcConfig: fastCdcConfig,
+        refsCdcThreshold: refsCdcThreshold,
       );
       if (norm != null) {
         _printNormalizedSingleFileReport(norm, tgtBytes.length);
@@ -468,10 +656,23 @@ class ManifestDiffer {
       }
     }
 
+    if (route == 'blob') {
+      final blob = _computeWholeBlobDiff(
+        srcBytes,
+        tgtBytes,
+        fetched: <String>{},
+      );
+      _printCdcSingleFileReport(blob, tgtBytes.length);
+      return;
+    }
+
     final cdc = _computeCdcDiff(
       srcBytes,
       tgtBytes,
       fastCdcConfig: fastCdcConfig,
+      isPdb:
+          tgtFile.path.toLowerCase().endsWith('.pdb') ||
+          hasMsf70Magic(tgtBytes),
     );
     _printCdcSingleFileReport(cdc, tgtBytes.length);
   }
@@ -557,6 +758,7 @@ class ManifestDiffer {
     File tgtFile, {
     bool evaluateZucchini = true,
     FastCdcConfig fastCdcConfig = const FastCdcConfig(),
+    int refsCdcThreshold = kRefsCdcThresholdBytes,
   }) async {
     final srcBytes = srcFile.readAsBytesSync();
     final tgtBytes = tgtFile.readAsBytesSync();
@@ -577,75 +779,125 @@ class ManifestDiffer {
     final srcEntryMap = {for (final e in srcEntries) e.name: e.data};
 
     final accum = _ArchiveDiffAccumulator();
+    final fetched = <String>{};
     print('\n📦 UNROLLED ARCHIVE MEMBERS BREAKDOWN:');
     for (final tgtEntry in tgtEntries) {
-      _diffArchiveMember(
-        tgtEntry: tgtEntry,
+      final result = _diffPayload(
+        name: tgtEntry.name,
         srcData: srcEntryMap[tgtEntry.name],
+        tgtData: tgtEntry.data,
         evaluateZucchini: evaluateZucchini,
         fastCdcConfig: fastCdcConfig,
-        accum: accum,
+        refsCdcThreshold: refsCdcThreshold,
+        fetched: fetched,
       );
+      accum.add(result);
+      _printArchiveMember(tgtEntry.name, tgtEntry.data.length, result);
     }
 
     _printArchiveSummary(tgtEntries.length, accum);
   }
 
-  static void _diffArchiveMember({
-    required ArchiveEntry tgtEntry,
+  /// Route-aware diff of one target payload against its same-named source
+  /// payload ([srcData] is `null` for new payloads).
+  ///
+  /// Chunks already counted in [fetched] are not charged again, matching a
+  /// packfile that stores each unique chunk once.
+  static _PayloadDiff _diffPayload({
+    required String name,
     required Uint8List? srcData,
+    required Uint8List tgtData,
     required bool evaluateZucchini,
     required FastCdcConfig fastCdcConfig,
-    required _ArchiveDiffAccumulator accum,
+    required int refsCdcThreshold,
+    required Set<String> fetched,
   }) {
-    final name = tgtEntry.name;
-    final tgtData = tgtEntry.data;
-    accum.totalTargetBytes += tgtData.length;
-
-    if (srcData == null) {
-      accum.newMembers++;
-      final compWire = TriPathDispatcher.compressZstd(tgtData, level: 9).length;
-      accum.estimatedWire += compWire;
-      print(
-        '   • [+] $name (${_formatMb(tgtData.length)} MB) - NEW (100% wire: ${_formatMb(compWire)} MB)',
-      );
-      return;
-    }
-
-    if (srcData.length == tgtData.length &&
+    if (srcData != null &&
+        srcData.length == tgtData.length &&
         xxh3_128(srcData) == xxh3_128(tgtData)) {
-      accum.identicalMembers++;
-      accum.totalReusedBytes += tgtData.length;
-      print(
-        '   • [=] $name (${_formatMb(tgtData.length)} MB) - 100% IDENTICAL (0 B wire)',
-      );
-      return;
+      return _PayloadDiff.identical(tgtData.length);
     }
 
-    accum.modifiedMembers++;
-    final memberRoute = TriPathDispatcher.classifyRoutingType(name);
-    if (evaluateZucchini && memberRoute == 'normalized_cdc') {
+    final route = TriPathDispatcher.classifyRoutingType(
+      name,
+      headerBytes: tgtData,
+    );
+    if (evaluateZucchini && route == 'normalized_cdc') {
       final norm = _tryNormalizedCdcDiff(
         srcData,
         tgtData,
         fastCdcConfig: fastCdcConfig,
+        refsCdcThreshold: refsCdcThreshold,
+        fetched: fetched,
       );
       if (norm != null) {
-        accum.estimatedWire += norm.totalWireBytes;
-        accum.totalReusedBytes += norm.totalReusedBytes;
-        _printNormalizedArchiveMember(name, tgtData.length, norm);
-        return;
+        return _PayloadDiff(
+          kind: srcData == null ? _PayloadKind.added : _PayloadKind.modified,
+          totalBytes: tgtData.length,
+          reusedBytes: norm.totalReusedBytes,
+          wireBytes: norm.totalWireBytes,
+          normalized: norm,
+        );
       }
     }
 
-    final cdc = _computeCdcDiff(srcData, tgtData, fastCdcConfig: fastCdcConfig);
-    accum.totalReusedBytes += cdc.reusedBytes;
-    accum.estimatedWire += cdc.wireBytes;
-    print('   • [~] $name (${_formatMb(tgtData.length)} MB) [CDC]:');
-    print(
-      '         - FastCDC Reuse:      ${_formatMb(cdc.reusedBytes)} MB (${cdc.reusePct.toStringAsFixed(2)}% reuse)',
+    if (route == 'blob') {
+      final blob = _computeWholeBlobDiff(
+        srcData ?? Uint8List(0),
+        tgtData,
+        fetched: fetched,
+      );
+      return _PayloadDiff(
+        kind: srcData == null ? _PayloadKind.added : _PayloadKind.modified,
+        totalBytes: tgtData.length,
+        reusedBytes: blob.reusedBytes,
+        wireBytes: blob.wireBytes,
+        cdc: blob,
+      );
+    }
+
+    final cdc = _computeCdcDiff(
+      srcData ?? Uint8List(0),
+      tgtData,
+      fastCdcConfig: fastCdcConfig,
+      isPdb: name.toLowerCase().endsWith('.pdb') || hasMsf70Magic(tgtData),
+      fetched: fetched,
     );
-    print('         - Wire Delta:         ${_formatMb(cdc.wireBytes)} MB');
+    return _PayloadDiff(
+      kind: srcData == null ? _PayloadKind.added : _PayloadKind.modified,
+      totalBytes: tgtData.length,
+      reusedBytes: cdc.reusedBytes,
+      wireBytes: cdc.wireBytes,
+      cdc: cdc,
+    );
+  }
+
+  static void _printArchiveMember(
+    String name,
+    int memberLength,
+    _PayloadDiff result,
+  ) {
+    final sizeMb = _formatMb(memberLength);
+    switch (result.kind) {
+      case _PayloadKind.identical:
+        print('   • [=] $name ($sizeMb MB) - 100% IDENTICAL (0 B wire)');
+      case _PayloadKind.added:
+        print(
+          '   • [+] $name ($sizeMb MB) - NEW (wire: ${_formatMb(result.wireBytes)} MB)',
+        );
+      case _PayloadKind.modified:
+        final norm = result.normalized;
+        if (norm != null) {
+          _printNormalizedArchiveMember(name, memberLength, norm);
+          return;
+        }
+        final cdc = result.cdc!;
+        print('   • [~] $name ($sizeMb MB) [CDC]:');
+        print(
+          '         - FastCDC Reuse:      ${_formatMb(cdc.reusedBytes)} MB (${cdc.reusePct.toStringAsFixed(2)}% reuse)',
+        );
+        print('         - Wire Delta:         ${_formatMb(cdc.wireBytes)} MB');
+    }
   }
 
   static void _printNormalizedArchiveMember(
@@ -691,12 +943,16 @@ class ManifestDiffer {
     );
   }
 
-  /// Recursively diffs two directories using FastCDC chunking.
+  /// Recursively diffs two directories with the same Tri-Path routing as
+  /// [diffSingleFiles], reporting byte reuse and the estimated wire bytes for
+  /// modified and new files.
   static Future<void> diffDirectories(
     Directory srcDir,
     Directory tgtDir, {
     PathFilter? filter,
     FastCdcConfig fastCdcConfig = const FastCdcConfig(),
+    bool evaluateZucchini = true,
+    int refsCdcThreshold = kRefsCdcThresholdBytes,
   }) async {
     print('=' * 80);
     print('                 FASTCDC RECURSIVE DIRECTORY DIFF REPORT');
@@ -708,61 +964,127 @@ class ManifestDiffer {
     final srcFiles = _listRelativeFiles(srcDir, filter);
     final tgtFiles = _listRelativeFiles(tgtDir, filter);
 
-    int totalTargetBytes = 0;
-    int totalReusedBytes = 0;
-    int identicalFiles = 0;
-    int modifiedFiles = 0;
-    int newFiles = 0;
-
-    for (final entry in tgtFiles.entries) {
-      final tgtBytes = entry.value.readAsBytesSync();
-      totalTargetBytes += tgtBytes.length;
-
-      final srcFile = srcFiles[entry.key];
-      if (srcFile == null) {
-        newFiles++;
-        continue;
-      }
-
-      final srcBytes = srcFile.readAsBytesSync();
-      if (srcBytes.length == tgtBytes.length &&
-          xxh3_128(srcBytes) == xxh3_128(tgtBytes)) {
-        identicalFiles++;
-        totalReusedBytes += tgtBytes.length;
-        continue;
-      }
-
-      modifiedFiles++;
-      final cdc = _computeCdcDiff(
-        srcBytes,
-        tgtBytes,
-        computeWire: false,
-        fastCdcConfig: fastCdcConfig,
+    final accum = _ArchiveDiffAccumulator();
+    final fetched = <String>{};
+    final tgtPaths = tgtFiles.keys.toList()..sort();
+    for (final relPath in tgtPaths) {
+      final tgtBytes = tgtFiles[relPath]!.readAsBytesSync();
+      final srcBytes = srcFiles[relPath]?.readAsBytesSync();
+      final route = TriPathDispatcher.classifyRoutingType(
+        relPath,
+        headerBytes: tgtBytes,
       );
-      totalReusedBytes += cdc.reusedBytes;
+      if (route == 'archive' &&
+          (srcBytes == null || !_isSameBytes(srcBytes, tgtBytes)) &&
+          _diffArchiveMembersInto(
+            accum,
+            srcBytes: srcBytes,
+            tgtBytes: tgtBytes,
+            evaluateZucchini: evaluateZucchini,
+            fastCdcConfig: fastCdcConfig,
+            refsCdcThreshold: refsCdcThreshold,
+            fetched: fetched,
+          )) {
+        continue;
+      }
+      accum.add(
+        _diffPayload(
+          name: relPath,
+          srcData: srcBytes,
+          tgtData: tgtBytes,
+          evaluateZucchini: evaluateZucchini,
+          fastCdcConfig: fastCdcConfig,
+          refsCdcThreshold: refsCdcThreshold,
+          fetched: fetched,
+        ),
+      );
     }
 
     final deletedFiles = srcFiles.keys
         .where((k) => !tgtFiles.containsKey(k))
         .length;
-    final reusePct = totalTargetBytes == 0
+    final reusePct = accum.totalTargetBytes == 0
         ? 100.0
-        : (totalReusedBytes / totalTargetBytes) * 100;
+        : (accum.totalReusedBytes / accum.totalTargetBytes) * 100;
+    final savings = _savingsPct(accum.estimatedWire, accum.totalTargetBytes);
 
     print('\n📊 DIRECTORY DIFF SUMMARY:');
     print(
-      '   • Total Target Files:  ${tgtFiles.length} (${_formatMb(totalTargetBytes)} MB)',
+      '   • Total Target Files:  ${tgtFiles.length} (${_formatMb(accum.totalTargetBytes)} MB)',
     );
     print(
-      '   • Identical Files:     $identicalFiles files (100% in-place reuse)',
+      '   • Identical Files:     ${accum.identicalMembers} files (100% in-place reuse)',
     );
-    print('   • Modified Files:      $modifiedFiles files');
-    print('   • New Files:           $newFiles files');
+    print('   • Modified Files:      ${accum.modifiedMembers} files');
+    print('   • New Files:           ${accum.newMembers} files');
     print('   • Deleted Files:       $deletedFiles files');
     print(
-      '   • Local Content Reuse: ${_formatMb(totalReusedBytes)} MB (${reusePct.toStringAsFixed(2)}% byte reuse)',
+      '   • Local Content Reuse: ${_formatMb(accum.totalReusedBytes)} MB (${reusePct.toStringAsFixed(2)}% byte reuse)',
+    );
+    print(
+      '   • Total Pipeline Wire: ${_formatMb(accum.estimatedWire)} MB (${accum.estimatedWire} bytes)',
+    );
+    print(
+      '   • Bandwidth Savings:   ${savings.toStringAsFixed(2)}% vs Full Download',
     );
     print('=' * 80);
+  }
+
+  static bool _isSameBytes(Uint8List a, Uint8List b) =>
+      a.length == b.length && xxh3_128(a) == xxh3_128(b);
+
+  static List<ArchiveEntry>? _tryUnrollArchive(Uint8List bytes) {
+    try {
+      return ArchiveUtil.unrollArchive(bytes);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Unrolls a target archive (and its source, when present) and folds the
+  /// per-member diffs into [accum] as a single file entry, mirroring CI
+  /// archive member ingestion. Returns `false` if [tgtBytes] cannot be
+  /// unrolled so the caller can diff it as an opaque payload.
+  static bool _diffArchiveMembersInto(
+    _ArchiveDiffAccumulator accum, {
+    required Uint8List? srcBytes,
+    required Uint8List tgtBytes,
+    required bool evaluateZucchini,
+    required FastCdcConfig fastCdcConfig,
+    required int refsCdcThreshold,
+    required Set<String> fetched,
+  }) {
+    final tgtMembers = _tryUnrollArchive(tgtBytes);
+    if (tgtMembers == null) return false;
+    final srcMembers = <String, Uint8List>{
+      if (srcBytes != null)
+        for (final e in _tryUnrollArchive(srcBytes) ?? const <ArchiveEntry>[])
+          e.name: e.data,
+    };
+    var reused = 0;
+    var wire = 0;
+    for (final member in tgtMembers) {
+      final result = _diffPayload(
+        name: member.name,
+        srcData: srcMembers[member.name],
+        tgtData: member.data,
+        evaluateZucchini: evaluateZucchini,
+        fastCdcConfig: fastCdcConfig,
+        refsCdcThreshold: refsCdcThreshold,
+        fetched: fetched,
+      );
+      reused += result.reusedBytes;
+      wire += result.wireBytes;
+    }
+    accum.add(
+      _PayloadDiff(
+        kind: srcBytes == null ? _PayloadKind.added : _PayloadKind.modified,
+        totalBytes: tgtBytes.length,
+        reusedBytes: math.min(reused, tgtBytes.length),
+        wireBytes: wire,
+      ),
+    );
+    return true;
   }
 
   static Map<String, File> _listRelativeFiles(
@@ -779,70 +1101,124 @@ class ManifestDiffer {
     return files;
   }
 
-  /// Shared Normalized-CDC simulation (`ZucchiniRunner.splitBytes` + FastCDC + Zstd wire size).
+  /// Shared Normalized-CDC simulation (`ZucchiniRunner.splitBytes` + FastCDC +
+  /// per-chunk Zstd wire size).
+  /// Mirrors CI ingestion: refs of at most [refsCdcThreshold] bytes are stored
+  /// as one whole blob rather than FastCDC chunks. A `null` [srcBytes] diffs a
+  /// brand-new payload.
   static _NormalizedDiffStats? _tryNormalizedCdcDiff(
-    Uint8List srcBytes,
+    Uint8List? srcBytes,
     Uint8List tgtBytes, {
     FastCdcConfig fastCdcConfig = const FastCdcConfig(),
+    int refsCdcThreshold = kRefsCdcThresholdBytes,
+    Set<String>? fetched,
   }) {
-    if (!TriPathDispatcher.hasExecutableMagic(tgtBytes)) return null;
+    if (!TriPathDispatcher.hasExecutableMagic(tgtBytes)) {
+      return null;
+    }
     try {
-      final srcSplit = ZucchiniRunner.splitBytes(srcBytes);
       final tgtSplit = ZucchiniRunner.splitBytes(tgtBytes);
-      final srcSkel = srcSplit.skeletonBytes;
       final tgtSkel = tgtSplit.skeletonBytes;
-      final srcRefs = srcSplit.refsBytes;
       final tgtRefs = tgtSplit.refsBytes;
-      if (!srcSplit.success ||
-          !tgtSplit.success ||
-          srcSkel == null ||
-          tgtSkel == null ||
-          srcRefs == null ||
-          tgtRefs == null) {
+      if (!tgtSplit.success || tgtSkel == null || tgtRefs == null) {
         return null;
       }
+      var srcSkel = Uint8List(0);
+      var srcRefs = Uint8List(0);
+      if (srcBytes != null) {
+        final srcSplit = ZucchiniRunner.splitBytes(srcBytes);
+        if (!srcSplit.success ||
+            srcSplit.skeletonBytes == null ||
+            srcSplit.refsBytes == null) {
+          return null;
+        }
+        srcSkel = srcSplit.skeletonBytes!;
+        srcRefs = srcSplit.refsBytes!;
+      }
+      final sharedFetched = fetched ?? <String>{};
       return _NormalizedDiffStats(
         skeleton: _computeCdcDiff(
           srcSkel,
           tgtSkel,
           fastCdcConfig: fastCdcConfig,
+          fetched: sharedFetched,
         ),
-        refs: _computeCdcDiff(srcRefs, tgtRefs, fastCdcConfig: fastCdcConfig),
+        refs: tgtRefs.length > refsCdcThreshold
+            ? _computeCdcDiff(
+                srcRefs,
+                tgtRefs,
+                fastCdcConfig: fastCdcConfig,
+                fetched: sharedFetched,
+              )
+            : _computeWholeBlobDiff(srcRefs, tgtRefs, fetched: sharedFetched),
       );
     } catch (_) {
       return null;
     }
   }
 
-  /// Shared FastCDC chunking and Zstandard missing-delta wire simulation.
+  /// Diff of a payload stored as one whole compressed blob: fully reused when
+  /// byte-identical, otherwise downloaded in full.
+  static _ChunkDiffStats _computeWholeBlobDiff(
+    Uint8List srcBytes,
+    Uint8List tgtBytes, {
+    required Set<String> fetched,
+  }) {
+    final hex = xxh3_128(tgtBytes).toHex();
+    final reused =
+        srcBytes.length == tgtBytes.length && xxh3_128(srcBytes).toHex() == hex;
+    final charge = !reused && tgtBytes.isNotEmpty && fetched.add(hex);
+    return _ChunkDiffStats(
+      totalBytes: tgtBytes.length,
+      totalChunks: tgtBytes.isEmpty ? 0 : 1,
+      reusedBytes: reused ? tgtBytes.length : 0,
+      reusedCount: reused ? 1 : 0,
+      missedCount: reused || tgtBytes.isEmpty ? 0 : 1,
+      wireBytes: charge
+          ? TriPathDispatcher.compressZstd(
+              tgtBytes,
+              level: kWireZstdLevel,
+            ).length
+          : 0,
+    );
+  }
+
+  static List<ChunkBoundary> _cdcBoundaries(
+    Uint8List bytes,
+    FastCdcConfig cfg, {
+    bool isPdb = false,
+  }) {
+    if (bytes.isEmpty) return const [];
+    if (isPdb && hasMsf70Magic(bytes)) {
+      return FastCDC.computeMsfPageBoundaries(bytes, pageSize: cfg.pdbPageSize);
+    }
+    return FastCDC.computeBoundaries(
+      bytes,
+      minSize: cfg.minSize,
+      avgSize: cfg.avgSize,
+      maxSize: cfg.maxSize,
+      maskS: cfg.maskS,
+      maskL: cfg.maskL,
+      gearSeed: cfg.gearSeed,
+      shift: cfg.shift,
+      gearTable: cfg.gearTable,
+    );
+  }
+
+  /// Shared FastCDC chunking and missing-delta wire simulation.
+  ///
+  /// Each missing chunk is compressed on its own, as packfiles store chunks,
+  /// and every unique chunk is charged once; chunks already present in
+  /// [fetched] (downloaded for an earlier payload) are free.
   static _ChunkDiffStats _computeCdcDiff(
     Uint8List srcBytes,
     Uint8List tgtBytes, {
-    bool computeWire = true,
     FastCdcConfig fastCdcConfig = const FastCdcConfig(),
+    bool isPdb = false,
+    Set<String>? fetched,
   }) {
-    final srcBoundaries = FastCDC.computeBoundaries(
-      srcBytes,
-      minSize: fastCdcConfig.minSize,
-      avgSize: fastCdcConfig.avgSize,
-      maxSize: fastCdcConfig.maxSize,
-      maskS: fastCdcConfig.maskS,
-      maskL: fastCdcConfig.maskL,
-      gearSeed: fastCdcConfig.gearSeed,
-      shift: fastCdcConfig.shift,
-      gearTable: fastCdcConfig.gearTable,
-    );
-    final tgtBoundaries = FastCDC.computeBoundaries(
-      tgtBytes,
-      minSize: fastCdcConfig.minSize,
-      avgSize: fastCdcConfig.avgSize,
-      maxSize: fastCdcConfig.maxSize,
-      maskS: fastCdcConfig.maskS,
-      maskL: fastCdcConfig.maskL,
-      gearSeed: fastCdcConfig.gearSeed,
-      shift: fastCdcConfig.shift,
-      gearTable: fastCdcConfig.gearTable,
-    );
+    final srcBoundaries = _cdcBoundaries(srcBytes, fastCdcConfig, isPdb: isPdb);
+    final tgtBoundaries = _cdcBoundaries(tgtBytes, fastCdcConfig, isPdb: isPdb);
 
     final srcChunks = <String>{
       for (final b in srcBoundaries)
@@ -852,7 +1228,8 @@ class ManifestDiffer {
     int reusedBytes = 0;
     int reusedCount = 0;
     int missedCount = 0;
-    final missingBuilder = BytesBuilder(copy: false);
+    int wireBytes = 0;
+    final charged = fetched ?? <String>{};
 
     for (final b in tgtBoundaries) {
       final slice = Uint8List.sublistView(tgtBytes, b.$1, b.$2 + 1);
@@ -860,20 +1237,16 @@ class ManifestDiffer {
       if (srcChunks.contains(hex)) {
         reusedBytes += slice.length;
         reusedCount++;
-      } else {
-        missedCount++;
-        if (computeWire) {
-          missingBuilder.add(slice);
-        }
+        continue;
+      }
+      missedCount++;
+      if (charged.add(hex)) {
+        wireBytes += TriPathDispatcher.compressZstd(
+          slice,
+          level: kWireZstdLevel,
+        ).length;
       }
     }
-
-    final wireBytes = computeWire && missingBuilder.isNotEmpty
-        ? TriPathDispatcher.compressZstd(
-            missingBuilder.takeBytes(),
-            level: 9,
-          ).length
-        : 0;
 
     return _ChunkDiffStats(
       totalBytes: tgtBytes.length,
@@ -932,6 +1305,48 @@ class _ArchiveDiffAccumulator {
   int modifiedMembers = 0;
   int newMembers = 0;
   int estimatedWire = 0;
+
+  void add(_PayloadDiff result) {
+    totalTargetBytes += result.totalBytes;
+    totalReusedBytes += result.reusedBytes;
+    estimatedWire += result.wireBytes;
+    switch (result.kind) {
+      case _PayloadKind.identical:
+        identicalMembers++;
+      case _PayloadKind.modified:
+        modifiedMembers++;
+      case _PayloadKind.added:
+        newMembers++;
+    }
+  }
+}
+
+enum _PayloadKind { identical, modified, added }
+
+class _PayloadDiff {
+  final _PayloadKind kind;
+  final int totalBytes;
+  final int reusedBytes;
+  final int wireBytes;
+  final _ChunkDiffStats? cdc;
+  final _NormalizedDiffStats? normalized;
+
+  const _PayloadDiff({
+    required this.kind,
+    required this.totalBytes,
+    required this.reusedBytes,
+    required this.wireBytes,
+    this.cdc,
+    this.normalized,
+  });
+
+  const _PayloadDiff.identical(int length)
+    : this(
+        kind: _PayloadKind.identical,
+        totalBytes: length,
+        reusedBytes: length,
+        wireBytes: 0,
+      );
 }
 
 class _ManifestComparison {
@@ -973,7 +1388,10 @@ class _ManifestComparison {
     required this.chunksB,
     required this.dirSizesA,
     required this.dirSizesB,
+    required this.wire,
   });
+
+  final _ManifestWireStats wire;
 
   bool get isSemanticallyIdentical =>
       identicalPaths.length == m1.artifacts.length &&
@@ -981,4 +1399,48 @@ class _ManifestComparison {
       addedPaths.isEmpty &&
       removedPaths.isEmpty &&
       modifiedPaths.isEmpty;
+}
+
+class _ManifestWireStats {
+  final int manifestWireBytes;
+  final int coalesceGapThreshold;
+  int newChunks = 0;
+  int newChunkUncompressedBytes = 0;
+  int newChunkWireBytes = 0;
+  int chunksWithoutPackLength = 0;
+  int newRefsBlobWireBytes = 0;
+  int newBlobWireBytes = 0;
+  int dictWireBytes = 0;
+  int coalescedGapBytes = 0;
+  int coalescedGapCount = 0;
+  int httpRangeRequests = 0;
+
+  _ManifestWireStats({
+    required this.manifestWireBytes,
+    required this.coalesceGapThreshold,
+  });
+
+  int get totalWireBytes =>
+      newChunkWireBytes +
+      newRefsBlobWireBytes +
+      newBlobWireBytes +
+      dictWireBytes +
+      coalescedGapBytes +
+      manifestWireBytes;
+
+  Map<String, Object?> toJson() => {
+    'newChunks': newChunks,
+    'newChunkUncompressedBytes': newChunkUncompressedBytes,
+    'newChunkWireBytes': newChunkWireBytes,
+    'chunksWithoutPackLength': chunksWithoutPackLength,
+    'newRefsBlobWireBytes': newRefsBlobWireBytes,
+    'newBlobWireBytes': newBlobWireBytes,
+    'dictWireBytes': dictWireBytes,
+    'manifestWireBytes': manifestWireBytes,
+    'coalesceGapThreshold': coalesceGapThreshold,
+    'coalescedGapBytes': coalescedGapBytes,
+    'coalescedGapCount': coalescedGapCount,
+    'httpRangeRequests': httpRangeRequests,
+    'totalWireBytes': totalWireBytes,
+  };
 }
