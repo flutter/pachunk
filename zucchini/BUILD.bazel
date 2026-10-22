@@ -89,12 +89,14 @@ cc_library(
         "reloc_win32.cc",
         "target_pool.cc",
         "targets_affinity.cc",
+        "wasm_zucchini.cc",
         "zucchini_apply.cc",
         "zucchini_gen.cc",
         "zucchini_split.cc",
         "zucchini_api.cc",
     ],
     hdrs = [
+        "wasm_zucchini.h",
         "zucchini_api.h",
         "zucchini_split.h",
     ],
@@ -233,6 +235,18 @@ cc_test(
     data = [
         "//:sdk_samples",
     ],
+    deps = [
+        ":zucchini_lib",
+    ],
+)
+
+cc_test(
+    name = "wasm_zucchini_unittest",
+    size = "small",
+    srcs = [
+        "wasm_zucchini_unittest.cc",
+    ],
+    copts = ZUCCHINI_COPTS,
     deps = [
         ":zucchini_lib",
     ],

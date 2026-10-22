@@ -21,6 +21,7 @@
 #include "components/zucchini/type_dwarf.h"
 #include "components/zucchini/type_elf.h"
 #include "components/zucchini/type_macho.h"
+#include "components/zucchini/wasm_zucchini.h"
 
 namespace zucchini {
 
@@ -1710,6 +1711,9 @@ status::Code SplitBinaryInPlace(MutableBufferView image,
   }
   serialized_refs->clear();
   ConstBufferView const_image(image.begin(), image.size());
+  if (IsWasmBinary(const_image)) {
+    return status::kStatusInvalidOldImage;
+  }
 
   if (macho::IsFatBinary(const_image)) {
     std::vector<macho::FatSlice> slices;
@@ -1832,6 +1836,9 @@ status::Code SplitBinary(ConstBufferView image,
                          std::vector<uint8_t>* serialized_refs) {
   if (skeleton == nullptr || serialized_refs == nullptr) {
     return status::kStatusInvalidParam;
+  }
+  if (IsWasmBinary(image)) {
+    return SplitWasmBinary(image, skeleton, serialized_refs);
   }
   skeleton->assign(image.begin(), image.end());
   status::Code status = SplitBinaryInPlace(
@@ -1999,6 +2006,9 @@ status::Code MergeBinary(ConstBufferView skeleton,
                          std::vector<uint8_t>* output) {
   if (output == nullptr) {
     return status::kStatusInvalidParam;
+  }
+  if (IsWasmRefs(serialized_refs)) {
+    return MergeWasmBinary(skeleton, serialized_refs, output);
   }
   output->assign(skeleton.begin(), skeleton.end());
   status::Code status = MergeBinaryInPlace(

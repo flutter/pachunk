@@ -762,7 +762,16 @@ class YamlRoutingSection {
        blobExtensions = blobExtensions ?? const ['.pdb', '.sym', '.symbols'],
        normalizedCdcExtensions =
            normalizedCdcExtensions ??
-           const ['.dll', '.exe', '.so', '.dylib', '.mach-o', '.dex', '.dsym'],
+           const [
+             '.dll',
+             '.exe',
+             '.so',
+             '.dylib',
+             '.mach-o',
+             '.dex',
+             '.dsym',
+             '.wasm',
+           ],
        normalizedCdcContains =
            normalizedCdcContains ?? const ['.so.', '.dsym/'],
        normalizedCdcGlobFilter = PathFilter.fromPatterns(normalizedCdcGlobs);

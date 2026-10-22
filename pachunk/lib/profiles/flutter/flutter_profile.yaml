@@ -43,7 +43,7 @@ routing:
   # +124,540 chunks) to every release packfile for only 4.7% (22.8 MiB) point-upgrade reuse.
   blob_extensions: [.pdb, .sym, .symbols]
   detect_executable_magic: true
-  normalized_cdc_extensions: [.dll, .exe, .so, .dylib, .mach-o, .dex, .dsym]
+  normalized_cdc_extensions: [.dll, .exe, .so, .dylib, .mach-o, .dex, .dsym, .wasm]
   normalized_cdc_contains: [.so., .dsym/, fluttermacos.framework, libflutter, flutter_tester, gen_snapshot]
   normalized_cdc_ends_with: [/fluttermacos, /dart, /dartvm, /flutter_tester, /gen_snapshot, /frontend_server]
 

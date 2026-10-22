@@ -26,16 +26,22 @@ class ZucchiniSplitResult {
   });
 }
 
-/// The result of splitting a native buffer in place.
+/// The result of splitting a native buffer in place (or off-heap when the
+/// normalized skeleton length differs from the input length, as on WebAssembly).
 ///
-/// On success, [refsAddress] is either `0` (no references) or the address of
-/// a `package:ffi` `malloc` buffer of [refsLength] bytes that the caller owns
-/// and must release with `malloc.free`.
+/// On success:
+/// - [refsAddress] is either `0` (no references) or the address of a
+///   `package:ffi` `malloc` buffer of [refsLength] bytes owned by the caller.
+/// - [skeletonAddress] is `0` when the normalized skeleton was written in place
+///   into `dataPtr`, or the address of a `package:ffi` `malloc` buffer of
+///   [skeletonLength] bytes owned by the caller when `skeletonLength != dataLen`.
 class ZucchiniPointerSplitResult {
   final bool success;
   final int exitCode;
   final int refsAddress;
   final int refsLength;
+  final int skeletonAddress;
+  final int skeletonLength;
   final String? errorMessage;
 
   const ZucchiniPointerSplitResult({
@@ -43,22 +49,33 @@ class ZucchiniPointerSplitResult {
     required this.exitCode,
     this.refsAddress = 0,
     this.refsLength = 0,
+    this.skeletonAddress = 0,
+    this.skeletonLength = 0,
     this.errorMessage,
   });
 }
 
 /// The result of merging a skeleton and reference metadata back into the
 /// original binary.
+///
+/// For `mergeInPlacePointer`, [outputAddress] is `0` when the output was written
+/// directly into `skelPtr` (`outputLength == skelLen`), or a caller-owned
+/// `package:ffi` `malloc` buffer of [outputLength] bytes when the reconstructed
+/// binary length differs from `skelLen` (e.g., WebAssembly `CAWZ\x01`).
 class ZucchiniMergeResult {
   final bool success;
   final int exitCode;
   final Uint8List? outputBytes;
+  final int outputAddress;
+  final int outputLength;
   final String? errorMessage;
 
   ZucchiniMergeResult({
     required this.success,
     required this.exitCode,
     this.outputBytes,
+    this.outputAddress = 0,
+    this.outputLength = 0,
     this.errorMessage,
   });
 }
@@ -283,14 +300,33 @@ class ZucchiniFfi {
     return _splitInternal(input, inPlace: true);
   }
 
-  /// Splits native [dataPtr] of [dataLen] bytes in place without allocating
-  /// a second copy of the input or copying output buffers into Dart's GC heap.
+  static bool _hasWasmHeader(Pointer<Uint8> ptr, int len) =>
+      len >= 8 &&
+      ptr[0] == 0x00 &&
+      ptr[1] == 0x61 &&
+      ptr[2] == 0x73 &&
+      ptr[3] == 0x6D &&
+      ptr[4] == 0x01 &&
+      ptr[5] == 0x00 &&
+      ptr[6] == 0x00 &&
+      ptr[7] == 0x00;
+
+  static bool _hasWasmRefsHeader(Pointer<Uint8> ptr, int len) =>
+      len >= 5 &&
+      ptr[0] == 0x43 && // 'C'
+      ptr[1] == 0x41 && // 'A'
+      ptr[2] == 0x57 && // 'W'
+      ptr[3] == 0x5A && // 'Z'
+      ptr[4] == 0x01;
+
+  /// Splits native [dataPtr] of [dataLen] bytes without allocating on Dart's GC
+  /// heap.
   ///
-  /// On success, [dataPtr] is overwritten in place with the normalized skeleton
-  /// bytes, and the returned [ZucchiniPointerSplitResult] holds the address and
-  /// length of the `B_refs` buffer. That buffer is always allocated with
-  /// `package:ffi` `malloc`, so the caller must free it with `malloc.free`.
-  /// If splitting fails, [dataPtr] is left unmodified.
+  /// For fixed-size native binaries (ELF/PE/Mach-O/DEX/PDB), overwrites
+  /// [dataPtr] in place (`skeletonAddress == 0`). For variable-length skeletons
+  /// (WebAssembly `CAWZ\x01`), allocates a caller-owned `malloc` skeleton buffer
+  /// (`skeletonAddress != 0`) whenever `skeletonLength != dataLen`. If splitting
+  /// fails, [dataPtr] is left unmodified.
   static ZucchiniPointerSplitResult splitInPlacePointer(
     Pointer<Uint8> dataPtr,
     int dataLen,
@@ -302,16 +338,45 @@ class ZucchiniFfi {
 
     Pointer<Pointer<Uint8>> refsPtrPtr = nullptr;
     Pointer<Size> refsSizePtr = nullptr;
+    Pointer<Uint8> extraSkelOwned = nullptr;
+    var succeeded = false;
     try {
       refsPtrPtr = calloc<Pointer<Uint8>>();
       refsSizePtr = calloc<Size>();
-      final failure = _splitInPlace != null
-          ? _splitInPlaceFastPath(dataPtr, dataLen, refsPtrPtr, refsSizePtr)
-          : _splitCopyFallbackPath(dataPtr, dataLen, refsPtrPtr, refsSizePtr);
-      return failure ?? _copyRefsToDartMalloc(refsPtrPtr.value, refsSizePtr);
+      if (_splitInPlace != null && !_hasWasmHeader(dataPtr, dataLen)) {
+        final failure = _splitInPlaceFastPath(
+          dataPtr,
+          dataLen,
+          refsPtrPtr,
+          refsSizePtr,
+        );
+        if (failure != null) return failure;
+        succeeded = true;
+        return _copyRefsToDartMalloc(refsPtrPtr.value, refsSizePtr);
+      }
+
+      final (failure, ownedSkel, skelSize) = _splitCopyOrVariablePath(
+        dataPtr,
+        dataLen,
+        refsPtrPtr,
+        refsSizePtr,
+      );
+      extraSkelOwned = ownedSkel;
+      if (failure != null) return failure;
+      final res = _copyRefsToDartMalloc(
+        refsPtrPtr.value,
+        refsSizePtr,
+        skeletonAddress: extraSkelOwned == nullptr ? 0 : extraSkelOwned.address,
+        skeletonLength: extraSkelOwned == nullptr ? 0 : skelSize,
+      );
+      succeeded = true;
+      return res;
     } catch (e) {
       return _pointerSplitFailure(-1, e.toString());
     } finally {
+      if (!succeeded && extraSkelOwned != nullptr) {
+        malloc.free(extraSkelOwned);
+      }
       // The C-allocated refs buffer is always released here; on success its
       // contents were already copied into a `package:ffi` buffer.
       if (refsPtrPtr != nullptr) {
@@ -338,9 +403,10 @@ class ZucchiniFfi {
     );
   }
 
-  /// Runs the copying `zucchini_split` and writes the skeleton back into
-  /// [dataPtr], returning a failure result or `null` on success.
-  static ZucchiniPointerSplitResult? _splitCopyFallbackPath(
+  /// Runs `zucchini_split`, writing into [dataPtr] when sizes match or
+  /// returning a caller-owned `malloc` buffer when the skeleton length differs.
+  static (ZucchiniPointerSplitResult?, Pointer<Uint8>, int)
+  _splitCopyOrVariablePath(
     Pointer<Uint8> dataPtr,
     int dataLen,
     Pointer<Pointer<Uint8>> refsOut,
@@ -360,20 +426,28 @@ class ZucchiniFfi {
         refsSizeOut,
       );
       if (status != 0) {
-        return _pointerSplitFailure(
-          status,
-          'zucchini_split status code $status',
+        return (
+          _pointerSplitFailure(status, 'zucchini_split status code $status'),
+          nullptr,
+          0,
         );
       }
       final skelPtr = skelPtrPtr.value;
-      if (skelPtr == nullptr || skelSizePtr.value != dataLen) {
-        return _pointerSplitFailure(
-          1,
-          'Skeleton size mismatch for in-place pointer split',
+      final skelLen = skelSizePtr.value;
+      if (skelPtr == nullptr || skelLen == 0) {
+        return (
+          _pointerSplitFailure(1, 'Empty skeleton returned by zucchini_split'),
+          nullptr,
+          0,
         );
       }
-      dataPtr.asTypedList(dataLen).setAll(0, skelPtr.asTypedList(dataLen));
-      return null;
+      if (skelLen == dataLen) {
+        dataPtr.asTypedList(dataLen).setAll(0, skelPtr.asTypedList(dataLen));
+        return (null, nullptr, 0);
+      }
+      final ownedSkel = malloc<Uint8>(skelLen);
+      ownedSkel.asTypedList(skelLen).setAll(0, skelPtr.asTypedList(skelLen));
+      return (null, ownedSkel, skelLen);
     } finally {
       if (skelPtrPtr != nullptr) {
         _freeBuffer(skelPtrPtr.value);
@@ -389,11 +463,18 @@ class ZucchiniFfi {
   /// Does not free [refsPtr]; the caller releases it with [_freeBuffer].
   static ZucchiniPointerSplitResult _copyRefsToDartMalloc(
     Pointer<Uint8> refsPtr,
-    Pointer<Size> refsSizePtr,
-  ) {
+    Pointer<Size> refsSizePtr, {
+    int skeletonAddress = 0,
+    int skeletonLength = 0,
+  }) {
     final refsSize = refsSizePtr.value;
     if (refsPtr == nullptr || refsSize == 0) {
-      return const ZucchiniPointerSplitResult(success: true, exitCode: 0);
+      return ZucchiniPointerSplitResult(
+        success: true,
+        exitCode: 0,
+        skeletonAddress: skeletonAddress,
+        skeletonLength: skeletonLength,
+      );
     }
     final owned = malloc<Uint8>(refsSize);
     owned.asTypedList(refsSize).setAll(0, refsPtr.asTypedList(refsSize));
@@ -402,6 +483,8 @@ class ZucchiniFfi {
       exitCode: 0,
       refsAddress: owned.address,
       refsLength: refsSize,
+      skeletonAddress: skeletonAddress,
+      skeletonLength: skeletonLength,
     );
   }
 
@@ -431,6 +514,18 @@ class ZucchiniFfi {
         return _splitFailure(split.exitCode, split.errorMessage);
       }
       final refsBytes = _takeOwnedBytes(split.refsAddress, split.refsLength);
+      if (split.skeletonAddress != 0) {
+        final skelBytes = _takeOwnedBytes(
+          split.skeletonAddress,
+          split.skeletonLength,
+        );
+        return ZucchiniSplitResult(
+          success: true,
+          exitCode: 0,
+          skeletonBytes: skelBytes,
+          refsBytes: refsBytes,
+        );
+      }
       final skeleton = inputPtr.asTypedList(input.length);
       return ZucchiniSplitResult(
         success: true,
@@ -491,6 +586,16 @@ class ZucchiniFfi {
           refsBytes.length,
         );
         if (!merged.success) return merged;
+        if (merged.outputAddress != 0) {
+          return ZucchiniMergeResult(
+            success: true,
+            exitCode: 0,
+            outputBytes: _takeOwnedBytes(
+              merged.outputAddress,
+              merged.outputLength,
+            ),
+          );
+        }
         return ZucchiniMergeResult(
           success: true,
           exitCode: 0,
@@ -502,9 +607,10 @@ class ZucchiniFfi {
     }
   }
 
-  /// Merges [skelPtr] (of [skelLen] bytes) and [refsPtr] (of [refsLen] bytes) directly
-  /// in-place inside [skelPtr] without allocating Dart [Uint8List] buffers or copying
-  /// to secondary `malloc` buffers.
+  /// Merges [skelPtr] (of [skelLen] bytes) and [refsPtr] (of [refsLen] bytes)
+  /// directly in-place inside [skelPtr] when output length equals [skelLen], or
+  /// returns a caller-owned `malloc` buffer via `(outputAddress, outputLength)`
+  /// when the reconstructed binary has a different size (e.g., WebAssembly).
   static ZucchiniMergeResult mergeInPlacePointer(
     Pointer<Uint8> skelPtr,
     int skelLen,
@@ -518,7 +624,7 @@ class ZucchiniFfi {
 
     try {
       final mergeInPlace = _mergeInPlace;
-      if (mergeInPlace == null) {
+      if (mergeInPlace == null || _hasWasmRefsHeader(refsPtr, refsLen)) {
         return _mergeCopyFallbackPath(skelPtr, skelLen, refsPtr, refsLen);
       }
       final status = mergeInPlace(skelPtr, skelLen, refsPtr, refsLen);
@@ -534,8 +640,8 @@ class ZucchiniFfi {
     }
   }
 
-  /// Runs the copying `zucchini_merge` and writes its output back into
-  /// [skelPtr], failing rather than truncating if the output size differs.
+  /// Runs `zucchini_merge`, writing into [skelPtr] when output size matches or
+  /// allocating a caller-owned `malloc` buffer when output size differs.
   static ZucchiniMergeResult _mergeCopyFallbackPath(
     Pointer<Uint8> skelPtr,
     int skelLen,
@@ -550,16 +656,25 @@ class ZucchiniFfi {
       if (status != 0) {
         return _mergeFailure(status, 'zucchini_merge status code $status');
       }
-      if (outSize != skelLen) {
-        return _mergeFailure(
-          1,
-          'Merged output size mismatch for in-place pointer merge',
-        );
+      if (outPtr == nullptr || outSize == 0) {
+        return _mergeFailure(1, 'Empty output returned by zucchini_merge');
       }
-      if (outPtr != nullptr) {
-        skelPtr.asTypedList(skelLen).setAll(0, outPtr.asTypedList(outSize));
+      if (outSize == skelLen) {
+        if (outPtr != nullptr && outSize > 0) {
+          skelPtr.asTypedList(skelLen).setAll(0, outPtr.asTypedList(outSize));
+        }
+        return ZucchiniMergeResult(success: true, exitCode: 0);
       }
-      return ZucchiniMergeResult(success: true, exitCode: 0);
+      final ownedOut = malloc<Uint8>(outSize == 0 ? 1 : outSize);
+      if (outPtr != nullptr && outSize > 0) {
+        ownedOut.asTypedList(outSize).setAll(0, outPtr.asTypedList(outSize));
+      }
+      return ZucchiniMergeResult(
+        success: true,
+        exitCode: 0,
+        outputAddress: ownedOut.address,
+        outputLength: outSize,
+      );
     });
   }
 
