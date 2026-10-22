@@ -589,6 +589,9 @@ String? _inferEngineFromMagicBytes(
   if (bytes.length < 4) return null;
   if (isPeMagic(bytes)) return 'zucchini-pe-x64';
   if (isDexMagic(bytes)) return 'zucchini-dex';
+  if (isWasmMagic(bytes)) {
+    return hasWasmGcTypes(bytes) ? 'zucchini-wasmgc' : 'zucchini-wasm';
+  }
   if (isElfMagic(bytes) || _hasElfHeaderSignature(bytes)) {
     return _inferElfEngine(
       lower,
@@ -683,6 +686,9 @@ String _inferEngineFromExtension(
   if (lower.endsWith('.dex')) {
     return 'zucchini-dex';
   }
+  if (lower.endsWith('.wasm')) {
+    return 'zucchini-wasm';
+  }
   return 'zucchini-generic';
 }
 
@@ -740,6 +746,7 @@ const Set<String> _kNormalizedCdcSuffixes = {
   '.dylib',
   '.mach-o',
   '.dex',
+  '.wasm',
   '.dsym',
 };
 

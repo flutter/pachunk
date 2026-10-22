@@ -35,10 +35,37 @@ class ChunkInfo {
 /// Fast Content-Defined Chunking (FastCDC) implementation utilizing the Gear rolling hash
 /// and dual-mask normalized chunking.
 class FastCDC {
+  /// Minimum chunk size of the production (`t0`) profile: no cut point is
+  /// tested before `start + minSize - 1`.
   static const int defaultMinSize = 4096;
+
+  /// Normalization point (`mid`) of the production (`t0`) profile, where
+  /// [computeBoundaries] switches from [defaultMaskS] to [defaultMaskL].
+  ///
+  /// This is not the mean chunk size. The pairing with [defaultMaskS] =
+  /// `0x7fff` (15 bits, not the `b + 2 = 17` bits of textbook FastCDC NC-2) is
+  /// intentional: it targets an empirical **~24 KiB** mean chunk size
+  /// (24,911 B on uniform random bytes) for the production baseline. Do not
+  /// "correct" these constants; every chunk boundary, manifest, and packfile
+  /// built with the defaults depends on them. Select a different chunk size
+  /// with a non-default `FastCdcConfig` profile instead.
   static const int defaultAvgSize = 32_768;
+
+  /// Maximum chunk size of the production (`t0`) profile: chunks are cut at
+  /// `start + maxSize - 1` when no content-defined cut point is found.
   static const int defaultMaxSize = 262_144;
+
+  /// Small-phase (strict) mask of the production (`t0`) profile, tested
+  /// between `minSize` and [defaultAvgSize].
+  ///
+  /// 15 bits give a cut probability of `2^-15` per byte, so many chunks end
+  /// before the 32 KiB normalization point. Together with [defaultMinSize] and
+  /// [defaultMaskL] this intentionally yields the empirical ~24 KiB mean chunk
+  /// size of the production baseline.
   static const int defaultMaskS = 0x7FFF;
+
+  /// Large-phase (loose) mask of the production (`t0`) profile, tested
+  /// between [defaultAvgSize] and [defaultMaxSize] (12 bits, `2^-12` per byte).
   static const int defaultMaskL = 0x0FFF;
 
   /// FastCDC 4KB average profile constants
@@ -60,7 +87,12 @@ class FastCDC {
 
   /// Canonical 64-bit SplitMix64 seed used to generate [gearTable].
   static const int defaultGearSeed = 0x853c_49e6_748f_ea9b;
+
+  /// Right shift applied to the Gear fingerprint before masking, so the masks
+  /// test entropy-mixed bits `[16, 16 + maskBits)` of the 64-bit hash.
   static const int defaultShift = 16;
+
+  /// [defaultGearSeed] as recorded in `fastcdc.gear_seed`.
   static const String kGearSeedHex = '0x853c49e6748fea9b';
 
   /// Builds a 256-element 64-bit Gear table from [seed] using unsigned SplitMix64.
@@ -137,6 +169,11 @@ class FastCDC {
     }
     if (shift < 0 || shift >= 64) {
       throw ArgumentError.value(shift, 'shift', 'must be in 0..63');
+    }
+    if (maskS == 0 || maskL == 0) {
+      throw ArgumentError(
+        'FastCDC masks must be non-zero (got maskS=$maskS, maskL=$maskL)',
+      );
     }
     if (gearTable != null && gearTable.length < 256) {
       throw ArgumentError.value(

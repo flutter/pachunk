@@ -620,6 +620,9 @@ void main() {
         0x00,
         0x00,
       ]);
+      // Wasm & WasmGC modules are recognized by both isWasmMagic and
+      // hasBinaryExecutableMagic, routing through unified CA-WasmZucchini.
+      expect(isWasmMagic(wasmBytes), isTrue);
       expect(hasBinaryExecutableMagic(wasmBytes), isTrue);
 
       final fatMachOBytes = Uint8List.fromList([

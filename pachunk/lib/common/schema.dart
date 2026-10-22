@@ -675,6 +675,69 @@ bool isWasmMagic(Uint8List bytes) {
       bytes[7] == 0x00;
 }
 
+/// Returns `true` when [bytes] is a WebAssembly module whose Section 1 (`Type`)
+/// declares WasmGC composite/recursive types (`rec` `0x4E`, `sub` `0x4F`/`0x50`,
+/// `array` `0x5E`, `struct` `0x5F`) or typed heap references (`0x63`/`0x64`),
+/// distinguishing `dart2wasm` WasmGC modules from linear-memory Wasm modules.
+bool hasWasmGcTypes(Uint8List bytes) {
+  if (!isWasmMagic(bytes)) return false;
+  var pos = 8;
+  final end = bytes.length;
+  int? readUleb([int? limit]) {
+    final bound = limit ?? end;
+    var val = 0;
+    var shift = 0;
+    while (pos < bound && shift < 35) {
+      final b = bytes[pos++];
+      if (shift == 28 && (b & 0xF0) != 0) return null;
+      val |= (b & 0x7F) << shift;
+      if ((b & 0x80) == 0) return val;
+      shift += 7;
+    }
+    return null;
+  }
+
+  while (pos < end) {
+    final sid = bytes[pos++];
+    final slen = readUleb();
+    if (slen == null || slen < 0 || pos + slen > end) return false;
+    if (sid == 1) {
+      final secEnd = pos + slen;
+      final count = readUleb(secEnd);
+      if (count == null) return false;
+      for (var i = 0; i < count && pos < secEnd; i++) {
+        final tag = bytes[pos++];
+        if (tag == 0x4E ||
+            tag == 0x4F ||
+            tag == 0x50 ||
+            tag == 0x5E ||
+            tag == 0x5F) {
+          return true;
+        }
+        if (tag != 0x60) return false;
+        for (var part = 0; part < 2; part++) {
+          final vc = readUleb(secEnd);
+          if (vc == null) return false;
+          for (var k = 0; k < vc; k++) {
+            if (pos >= secEnd) return false;
+            final vt = bytes[pos++];
+            if (vt == 0x63 ||
+                vt == 0x64 ||
+                (vt >= 0x6A && vt <= 0x6E) ||
+                vt == 0x71) {
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    }
+    if (sid > 1) return false;
+    pos += slen;
+  }
+  return false;
+}
+
 /// Checks if [bytes] start with the 32-byte Microsoft C/C++ MSF 7.00 (PDB) header.
 bool hasMsf70Magic(Uint8List bytes) {
   if (bytes.length < 32) return false;
@@ -692,7 +755,9 @@ bool hasMsf70Magic(Uint8List bytes) {
 }
 
 /// Checks if [bytes] start with valid executable binary headers per `libmagic`
-/// (ELF, Windows PE/COFF, Single-Arch Mach-O, Universal Mach-O Fat Binary, DEX, Wasm, MSF 7.0 PDB).
+/// that `libzucchini` can disassemble (ELF, Windows PE/COFF, Single-Arch
+/// Mach-O, Universal Mach-O Fat Binary, DEX, WebAssembly Wasm/WasmGC, MSF 7.0
+/// PDB).
 bool hasBinaryExecutableMagic(Uint8List bytes) {
   if (bytes.length < 7) return false;
   return isElfMagic(bytes) ||
@@ -793,33 +858,53 @@ class BuildInfoBlock {
   static const String kHashChunk = 'hash.chunk';
   static const String kHashFile = 'hash.file';
 
+  /// libdeflate level that every unrolled `.jar` / `.zip` archive is
+  /// canonically re-deflated at, whatever the build's compression profile.
+  ///
+  /// Part of the `zip.canonical_spec = v1` contract: clients re-roll archives
+  /// at exactly this level to reproduce each archive's `finalHash`. Keeping it
+  /// fixed across profiles means identical archives keep identical hashes
+  /// (for example between `fast` master and `balanced` stable builds), and
+  /// deployed clients keep verifying.
+  static const int kCanonicalArchiveDeflateLevel = 9;
+
   /// Constructs the canonical build info-block map for a CI build or packfile.
+  ///
+  /// Every `fastcdc.*` key comes from [fastCdcConfig] (production defaults
+  /// when null). The per-field `fastCdc*` arguments override single keys
+  /// verbatim. When only chunk sizes are given, the masks are derived from
+  /// the average size exactly like [FastCdcConfig.fromInfoBlock] derives
+  /// absent masks, so the block always round-trips.
+  ///
+  /// [zipCompressionLevel] records the libdeflate level archive members are
+  /// canonicalized at, which is [kCanonicalArchiveDeflateLevel] for every
+  /// build.
   static Map<String, String> createDefault({
     int zstdChunkLevel = 3,
-    int zipCompressionLevel = 9,
+    int zipCompressionLevel = kCanonicalArchiveDeflateLevel,
     int zstdDictSize = 112640,
-    int fastCdcMinSize = FastCDC.defaultMinSize,
-    int fastCdcAvgSize = FastCDC.defaultAvgSize,
-    int fastCdcMaxSize = FastCDC.defaultMaxSize,
-    String fastCdcMaskS = '0x7fff',
-    String fastCdcMaskL = '0x0fff',
-    int fastCdcShift = 16,
-    int fastCdcPdbPageSize = FastCDC.msfPageSize4k,
-    String fastCdcGearSeed = FastCDC.kGearSeedHex,
+    FastCdcConfig? fastCdcConfig,
+    int? fastCdcMinSize,
+    int? fastCdcAvgSize,
+    int? fastCdcMaxSize,
+    String? fastCdcMaskS,
+    String? fastCdcMaskL,
+    int? fastCdcShift,
+    int? fastCdcPdbPageSize,
+    String? fastCdcGearSeed,
     String? libdeflateVersion,
     String? zstdVersion,
     Map<String, String>? overrides,
   }) {
+    final fastCdc =
+        fastCdcConfig ??
+        FastCdcConfig.withDerivedMasks(
+          minSize: fastCdcMinSize ?? FastCDC.defaultMinSize,
+          avgSize: fastCdcAvgSize ?? FastCDC.defaultAvgSize,
+          maxSize: fastCdcMaxSize ?? FastCDC.defaultMaxSize,
+        );
     final map = <String, String>{
-      kFastCdcVersion: 'fastcdc64-gear-v1',
-      kFastCdcGearSeed: fastCdcGearSeed,
-      kFastCdcMinSize: '$fastCdcMinSize',
-      kFastCdcAvgSize: '$fastCdcAvgSize',
-      kFastCdcMaxSize: '$fastCdcMaxSize',
-      kFastCdcMaskS: fastCdcMaskS,
-      kFastCdcMaskL: fastCdcMaskL,
-      kFastCdcShift: '$fastCdcShift',
-      kFastCdcPdbPageSize: '$fastCdcPdbPageSize',
+      ...fastCdc.toInfoBlockEntries(),
       kLibdeflateVersion: libdeflateVersion ?? LibdeflateFfi.version,
       kZipCompressionLevel: '$zipCompressionLevel',
       kZipCanonicalSpec: 'v1',
@@ -834,6 +919,16 @@ class BuildInfoBlock {
       kHashChunk: 'xxh3-128',
       kHashFile: 'sha256',
     };
+    if (fastCdcGearSeed != null) map[kFastCdcGearSeed] = fastCdcGearSeed;
+    if (fastCdcMinSize != null) map[kFastCdcMinSize] = '$fastCdcMinSize';
+    if (fastCdcAvgSize != null) map[kFastCdcAvgSize] = '$fastCdcAvgSize';
+    if (fastCdcMaxSize != null) map[kFastCdcMaxSize] = '$fastCdcMaxSize';
+    if (fastCdcMaskS != null) map[kFastCdcMaskS] = fastCdcMaskS;
+    if (fastCdcMaskL != null) map[kFastCdcMaskL] = fastCdcMaskL;
+    if (fastCdcShift != null) map[kFastCdcShift] = '$fastCdcShift';
+    if (fastCdcPdbPageSize != null) {
+      map[kFastCdcPdbPageSize] = '$fastCdcPdbPageSize';
+    }
     if (overrides != null && overrides.isNotEmpty) {
       map.addAll(overrides);
     }
@@ -842,6 +937,11 @@ class BuildInfoBlock {
 }
 
 /// FastCDC chunking parameters resolved dynamically from a manifest or packfile `info_block`.
+///
+/// Instances have value semantics: two configs are equal when all eight
+/// chunking parameters ([minSize], [avgSize], [maxSize], [maskS], [maskL],
+/// [gearSeed], [shift], [pdbPageSize]) match, regardless of how they were
+/// constructed or whether a Gear table is cached.
 class FastCdcConfig {
   static const int minAllowedChunkSize = 64;
   static const int maxAllowedChunkSize = 64 * 1024 * 1024;
@@ -849,6 +949,65 @@ class FastCdcConfig {
   static const int maxAllowedPdbPageSize = 65536;
   static const int minAllowedShift = 0;
   static const int maxAllowedShift = 63;
+
+  /// Production baseline (`4096 / 32768 / 262144`, `0x7fff / 0x0fff`, shift
+  /// 16): an empirical ~24 KiB mean chunk size.
+  static const FastCdcConfig t0 = FastCdcConfig();
+
+  /// NC-2 sweep profile around a 32 KiB target (~34.6 KiB empirical mean).
+  static const FastCdcConfig c32k = FastCdcConfig(
+    minSize: 8192,
+    avgSize: 26949,
+    maxSize: 131072,
+    maskS: 0x1FFFF,
+    maskL: 0x1FFF,
+  );
+
+  /// NC-2 sweep profile around a 16 KiB target (~17.3 KiB empirical mean).
+  static const FastCdcConfig c16k = FastCdcConfig(
+    minSize: 4096,
+    avgSize: 13474,
+    maxSize: 65536,
+    maskS: 0xFFFF,
+    maskL: 0x0FFF,
+  );
+
+  /// NC-2 sweep profile around an 8 KiB target (~8.6 KiB empirical mean).
+  static const FastCdcConfig c8k = FastCdcConfig(
+    minSize: 2048,
+    avgSize: 6737,
+    maxSize: 32768,
+    maskS: 0x7FFF,
+    maskL: 0x07FF,
+  );
+
+  /// NC-2 sweep profile around a 4 KiB target (~4.2 KiB empirical mean).
+  static const FastCdcConfig c4k = FastCdcConfig(
+    minSize: 1024,
+    avgSize: 3369,
+    maxSize: 16384,
+    maskS: 0x3FFF,
+    maskL: 0x03FF,
+  );
+
+  /// NC-2 sweep profile around a 2 KiB target (~2.1 KiB empirical mean).
+  static const FastCdcConfig c2k = FastCdcConfig(
+    minSize: 512,
+    avgSize: 1684,
+    maxSize: 8192,
+    maskS: 0x1FFF,
+    maskL: 0x01FF,
+  );
+
+  /// Named profiles accepted by `--cdc-profile`.
+  static const Map<String, FastCdcConfig> namedProfiles = {
+    't0': t0,
+    'c32k': c32k,
+    'c16k': c16k,
+    'c8k': c8k,
+    'c4k': c4k,
+    'c2k': c2k,
+  };
 
   final int minSize;
   final int avgSize;
@@ -883,12 +1042,64 @@ class FastCdcConfig {
     required this.pdbPageSize,
   });
 
+  /// Creates a config for the given chunk sizes whose masks are derived from
+  /// [avgSize] with [deriveMasks] (production masks for production sizes).
+  factory FastCdcConfig.withDerivedMasks({
+    required int minSize,
+    required int avgSize,
+    required int maxSize,
+  }) {
+    final (maskS, maskL) = deriveMasks(avgSize);
+    return FastCdcConfig(
+      minSize: minSize,
+      avgSize: avgSize,
+      maxSize: maxSize,
+      maskS: maskS,
+      maskL: maskL,
+    );
+  }
+
   /// Precomputed 256-entry 64-bit Gear lookup table for [gearSeed].
   Uint64List get gearTable =>
       _gearTable ??
       (gearSeed == FastCDC.defaultGearSeed
           ? FastCDC.gearTable
           : FastCDC.buildGearTable(gearSeed));
+
+  /// Derives `(maskS, maskL)` for [avgSize] the way the built-in profiles
+  /// pair them: `b = round(log2(avgSize))` bits for the small-phase mask and
+  /// `b - 3` bits for the large-phase mask (32 KiB -> `0x7fff / 0x0fff`,
+  /// 4 KiB -> `0x0fff / 0x01ff`, 64 KiB -> `0xffff / 0x1fff`).
+  ///
+  /// Only used when an info block or caller supplies chunk sizes without
+  /// explicit masks; tuned profiles (for example [c8k]) always record their
+  /// masks explicitly.
+  static (int maskS, int maskL) deriveMasks(int avgSize) {
+    if (avgSize == FastCDC.defaultAvgSize) {
+      return (FastCDC.defaultMaskS, FastCDC.defaultMaskL);
+    }
+    final clamped = avgSize.clamp(minAllowedChunkSize, maxAllowedChunkSize);
+    var bits = clamped.bitLength - 1;
+    // Round up when avgSize >= 2^(bits + 0.5), i.e. avgSize^2 >= 2^(2*bits + 1).
+    if (clamped * clamped >= 1 << (2 * bits + 1)) bits++;
+    final smallBits = bits;
+    final largeBits = bits > 4 ? bits - 3 : 1;
+    return ((1 << smallBits) - 1, (1 << largeBits) - 1);
+  }
+
+  /// Formats [mask] as canonical lowercase hex padded to at least 4 digits
+  /// (`0x7fff`, `0x0fff`, `0x07ff`, `0x1ffff`).
+  static String formatMaskHex(int mask) =>
+      '0x${_unsignedHex(mask).padLeft(4, '0')}';
+
+  /// Formats [seed] as canonical 16-digit lowercase unsigned hex
+  /// (`0x853c49e6748fea9b`).
+  static String formatGearSeedHex(int seed) =>
+      '0x${_unsignedHex(seed).padLeft(16, '0')}';
+
+  static String _unsignedHex(int value) => value >= 0
+      ? value.toRadixString(16)
+      : BigInt.from(value).toUnsigned(64).toRadixString(16);
 
   static bool _areValidChunkSizes(int minSize, int avgSize, int maxSize) =>
       minSize >= minAllowedChunkSize &&
@@ -932,8 +1143,37 @@ class FastCdcConfig {
       ? rawShift
       : FastCDC.defaultShift;
 
+  /// Describes why this config cannot drive [FastCDC.computeBoundaries], or
+  /// returns `null` when every parameter is within bounds.
+  String? get validationError {
+    if (!_areValidChunkSizes(minSize, avgSize, maxSize)) {
+      return 'chunk sizes must satisfy '
+          '$minAllowedChunkSize <= min <= avg <= max <= $maxAllowedChunkSize '
+          '(got min=$minSize, avg=$avgSize, max=$maxSize)';
+    }
+    if (maskS == 0 || maskL == 0) {
+      return 'masks must be non-zero (got mask_s=${formatMaskHex(maskS)}, '
+          'mask_l=${formatMaskHex(maskL)})';
+    }
+    if (!_isValidShift(shift, maskS, maskL)) {
+      return 'shift must be in $minAllowedShift..$maxAllowedShift with '
+          'shift + mask bits <= 64 (got shift=$shift)';
+    }
+    if (!_isValidPdbPageSize(pdbPageSize)) {
+      return 'pdb page size must be a power of two in '
+          '$minAllowedPdbPageSize..$maxAllowedPdbPageSize (got $pdbPageSize)';
+    }
+    return null;
+  }
+
   /// Parses FastCDC parameters from [infoBlock], falling back to canonical defaults
   /// when keys are absent or out of bounds.
+  ///
+  /// Explicit `mask_s` / `mask_l` values are kept verbatim (legacy `0x7ff8` /
+  /// `0x3ff8` masks of default-sized blocks map to the canonical masks). When a
+  /// block carries non-default sizes without masks, the masks are derived from
+  /// the average size with [deriveMasks] instead of reusing the 32 KiB
+  /// production masks.
   factory FastCdcConfig.fromInfoBlock(Map<String, String>? infoBlock) {
     if (infoBlock == null || infoBlock.isEmpty) {
       return const FastCdcConfig();
@@ -969,18 +1209,26 @@ class FastCdcConfig {
         minSize == FastCDC.defaultMinSize &&
         avgSize == FastCDC.defaultAvgSize &&
         maxSize == FastCDC.defaultMaxSize;
+    final bool isLegacyBlock = !infoBlock.containsKey(
+      BuildInfoBlock.kFastCdcVersion,
+    );
+    final (derivedMaskS, derivedMaskL) = deriveMasks(avgSize);
 
     final int maskS = _resolveMask(
       parsedMaskS,
       isDefaultSizes: isDefaultSizes,
+      isLegacyBlock: isLegacyBlock,
       legacyDefault: 0x7ff8,
       canonicalDefault: FastCDC.defaultMaskS,
+      derivedMask: derivedMaskS,
     );
     final int maskL = _resolveMask(
       parsedMaskL,
       isDefaultSizes: isDefaultSizes,
+      isLegacyBlock: isLegacyBlock,
       legacyDefault: 0x3ff8,
       canonicalDefault: FastCDC.defaultMaskL,
+      derivedMask: derivedMaskL,
     );
 
     final int gearSeed =
@@ -1010,12 +1258,19 @@ class FastCdcConfig {
   static int _resolveMask(
     int? parsedMask, {
     required bool isDefaultSizes,
+    required bool isLegacyBlock,
     required int legacyDefault,
     required int canonicalDefault,
+    required int derivedMask,
   }) {
-    if (parsedMask == null) return canonicalDefault;
+    if (parsedMask == null ||
+        parsedMask <= 0 ||
+        parsedMask.bitLength + minAllowedShift > 64) {
+      return isDefaultSizes ? canonicalDefault : derivedMask;
+    }
     if (isDefaultSizes &&
-        (parsedMask == legacyDefault || parsedMask == canonicalDefault)) {
+        ((isLegacyBlock && parsedMask == legacyDefault) ||
+            parsedMask == canonicalDefault)) {
       return canonicalDefault;
     }
     return parsedMask;
@@ -1030,6 +1285,22 @@ class FastCdcConfig {
       gearSeed == FastCDC.defaultGearSeed &&
       shift == FastCDC.defaultShift &&
       pdbPageSize == FastCDC.msfPageSize4k;
+
+  /// The canonical `fastcdc.*` info-block entries for this config: the
+  /// algorithm version plus all eight chunking parameters, with masks and
+  /// gear seed as canonical lowercase hex ([formatMaskHex],
+  /// [formatGearSeedHex]).
+  Map<String, String> toInfoBlockEntries() => {
+    BuildInfoBlock.kFastCdcVersion: 'fastcdc64-gear-v1',
+    BuildInfoBlock.kFastCdcGearSeed: formatGearSeedHex(gearSeed),
+    BuildInfoBlock.kFastCdcMinSize: '$minSize',
+    BuildInfoBlock.kFastCdcAvgSize: '$avgSize',
+    BuildInfoBlock.kFastCdcMaxSize: '$maxSize',
+    BuildInfoBlock.kFastCdcMaskS: formatMaskHex(maskS),
+    BuildInfoBlock.kFastCdcMaskL: formatMaskHex(maskL),
+    BuildInfoBlock.kFastCdcShift: '$shift',
+    BuildInfoBlock.kFastCdcPdbPageSize: '$pdbPageSize',
+  };
 
   Map<String, int> toJson() => {
     'minSize': minSize,
@@ -1052,9 +1323,28 @@ class FastCdcConfig {
       rawAvg,
       rawMax,
     );
+    final bool isDefaultSizes =
+        minSize == FastCDC.defaultMinSize &&
+        avgSize == FastCDC.defaultAvgSize &&
+        maxSize == FastCDC.defaultMaxSize;
+    final (derivedMaskS, derivedMaskL) = deriveMasks(avgSize);
     final rawPdb = (json['pdbPageSize'] as int?) ?? FastCDC.msfPageSize4k;
-    final maskS = (json['maskS'] as int?) ?? FastCDC.defaultMaskS;
-    final maskL = (json['maskL'] as int?) ?? FastCDC.defaultMaskL;
+    final maskS = _resolveMask(
+      json['maskS'] as int?,
+      isDefaultSizes: isDefaultSizes,
+      isLegacyBlock: false,
+      legacyDefault: 0x7ff8,
+      canonicalDefault: FastCDC.defaultMaskS,
+      derivedMask: derivedMaskS,
+    );
+    final maskL = _resolveMask(
+      json['maskL'] as int?,
+      isDefaultSizes: isDefaultSizes,
+      isLegacyBlock: false,
+      legacyDefault: 0x3ff8,
+      canonicalDefault: FastCDC.defaultMaskL,
+      derivedMask: derivedMaskL,
+    );
     final gearSeed = (json['gearSeed'] as int?) ?? FastCDC.defaultGearSeed;
     return FastCdcConfig._(
       gearSeed == FastCDC.defaultGearSeed
@@ -1070,4 +1360,36 @@ class FastCdcConfig {
       pdbPageSize: _sanitizePdbPageSize(rawPdb),
     );
   }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FastCdcConfig &&
+          minSize == other.minSize &&
+          avgSize == other.avgSize &&
+          maxSize == other.maxSize &&
+          maskS == other.maskS &&
+          maskL == other.maskL &&
+          gearSeed == other.gearSeed &&
+          shift == other.shift &&
+          pdbPageSize == other.pdbPageSize;
+
+  @override
+  int get hashCode => Object.hash(
+    minSize,
+    avgSize,
+    maxSize,
+    maskS,
+    maskL,
+    gearSeed,
+    shift,
+    pdbPageSize,
+  );
+
+  @override
+  String toString() =>
+      'FastCdcConfig(min: $minSize, avg: $avgSize, max: $maxSize, '
+      'maskS: ${formatMaskHex(maskS)}, maskL: ${formatMaskHex(maskL)}, '
+      'shift: $shift, gearSeed: ${formatGearSeedHex(gearSeed)}, '
+      'pdbPageSize: $pdbPageSize)';
 }
