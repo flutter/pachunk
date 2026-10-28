@@ -9,6 +9,7 @@ import '../common/assemble_worker_pool.dart';
 import '../common/component_filter.dart';
 import '../common/fast_path_cache.dart';
 import '../common/index_worker_pool.dart';
+import '../common/manifest_converter.dart';
 import '../common/manifest_flatbuffer.dart';
 import '../common/off_heap_arena.dart';
 import '../common/packfile.dart';
@@ -749,9 +750,7 @@ class _UpgradeSession {
     );
     if (fbZstManifest.existsSync()) {
       try {
-        return ManifestFlatBuffer.deserialize(
-          TriPathDispatcher.decompressZstd(fbZstManifest.readAsBytesSync()),
-        );
+        return ManifestConverter.load(fbZstManifest.path);
       } catch (_) {}
     }
     final fbManifest = File(p.join(targetDir.path, '.version_manifest.fb'));

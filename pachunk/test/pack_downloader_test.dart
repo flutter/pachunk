@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:http2/http2.dart' as h2;
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
@@ -12,10 +13,12 @@ import 'package:pachunk/ci/ci_manifest_builder.dart';
 import 'package:pachunk/client/client_cas_db.dart';
 import 'package:pachunk/client/pack_downloader.dart';
 import 'package:pachunk/common/archive_util.dart';
+import 'package:pachunk/common/component_filter.dart';
 import 'package:pachunk/common/manifest_converter.dart';
 import 'package:pachunk/common/off_heap_arena.dart';
 import 'package:pachunk/common/packfile.dart';
 import 'package:pachunk/common/schema.dart';
+import 'package:pachunk/common/sharded_manifest_codec.dart';
 import 'package:pachunk/manifest_model.dart';
 import 'package:pachunk/server/pack_server.dart';
 import 'package:pachunk/src/ffi/zstd_ffi.dart';
@@ -1261,6 +1264,440 @@ void main() {
         range: 'bytes=999999999-999999999',
       );
       expect(unsatRes.status, equals(HttpStatus.requestedRangeNotSatisfiable));
+    });
+
+    group('Track 3: Sharded Multi-Frame .fb.zst HTTP Range Fetching', () {
+      late Directory t3TempDir;
+      late Directory t3ServerDir;
+      late PackServer t3Server;
+      late PackDownloader t3Downloader;
+      late ReleaseManifest t3Manifest;
+      late Uint8List t3FullShardedBytes;
+      late String t3FullSha256;
+      late String t3IndexSha256;
+
+      setUp(() async {
+        t3TempDir = Directory.systemTemp.createTempSync(
+          'track3_range_fetch_test_',
+        );
+        t3ServerDir = Directory(p.join(t3TempDir.path, 'server'))
+          ..createSync(recursive: true);
+
+        final artifacts = <ManifestArtifact>[];
+        // 5 universal files
+        for (var i = 0; i < 5; i++) {
+          artifacts.add(
+            ManifestArtifact(
+              path: 'universal/file_$i.txt',
+              routingType: 'cdc',
+              finalHash: 'hash_u_$i',
+              finalSize: 500,
+              component: 'universal',
+              hostOs: 'any',
+              hostArch: 'any',
+              targetAbi: 'any',
+              chunks: [
+                ManifestChunk(
+                  hash: 'xxh128:${i.toString().padLeft(32, '0')}',
+                  size: 500,
+                ),
+              ],
+            ),
+          );
+        }
+        // 5 android files
+        for (var i = 0; i < 5; i++) {
+          artifacts.add(
+            ManifestArtifact(
+              path: 'android/bin/libflutter_$i.so',
+              routingType: 'cdc',
+              finalHash: 'hash_a_$i',
+              finalSize: 5000,
+              component: 'android',
+              hostOs: 'linux',
+              hostArch: 'x64',
+              targetAbi: 'arm64',
+              chunks: [
+                ManifestChunk(
+                  hash: 'xxh128:${(10 + i).toString().padLeft(32, '0')}',
+                  size: 5000,
+                ),
+              ],
+            ),
+          );
+        }
+        // 5 windows files
+        for (var i = 0; i < 5; i++) {
+          artifacts.add(
+            ManifestArtifact(
+              path: 'windows/bin/flutter_$i.dll',
+              routingType: 'cdc',
+              finalHash: 'hash_w_$i',
+              finalSize: 8000,
+              component: 'windows',
+              hostOs: 'windows',
+              hostArch: 'x64',
+              targetAbi: 'x64',
+              chunks: [
+                ManifestChunk(
+                  hash: 'xxh128:${(20 + i).toString().padLeft(32, '0')}',
+                  size: 8000,
+                ),
+              ],
+            ),
+          );
+        }
+
+        t3Manifest = ReleaseManifest(
+          manifestVersion: '2.0',
+          releaseId: '2.0.0',
+          engineRevision: 'eng_rev_200',
+          totalUncompressedSize: 67500,
+          artifacts: artifacts,
+        );
+
+        t3FullShardedBytes = ShardedManifestCodec.encode(t3Manifest);
+        t3FullSha256 = crypto.sha256.convert(t3FullShardedBytes).toString();
+
+        File(p.join(t3ServerDir.path, 'manifest_2.0.0.fb.zst'))
+            .writeAsBytesSync(t3FullShardedBytes);
+
+        // Also write releases.json with manifest_index_sha256
+        t3IndexSha256 = crypto.sha256
+            .convert(Uint8List.sublistView(t3FullShardedBytes, 0, 4096))
+            .toString();
+        final releasesJson = {
+          'releases': [
+            {
+              'version': '2.0.0',
+              'sha256': t3FullSha256,
+              'manifest_index_sha256': t3IndexSha256,
+              'archive': 'manifest_2.0.0.fb.zst',
+            },
+          ],
+        };
+        File(p.join(t3ServerDir.path, 'releases.json'))
+            .writeAsStringSync(jsonEncode(releasesJson));
+
+        t3Server = await PackServer.startServer(rootDir: t3ServerDir, port: 0);
+        t3Downloader = PackDownloader();
+      });
+
+      tearDown(() async {
+        await t3Server.stop();
+        t3Downloader.close();
+        t3TempDir.deleteSync(recursive: true);
+      });
+
+      test('HTTP Range fetch downloads only 4 KiB index + matching shard frames and sets lastManifestWireBytes', () async {
+        final dest = File(
+          p.join(t3TempDir.path, 'client', 'downloaded.fb.zst'),
+        );
+        final filter = ComponentFilter.all().copyWith(
+          components: {'android'},
+          hostOs: 'linux',
+          hostArch: 'x64',
+          targetAbis: {'arm64'},
+        );
+
+        final result = await t3Downloader.fetchManifest(
+          serverUrl: Uri.parse('http://${t3Server.host}:${t3Server.port}'),
+          version: '2.0.0',
+          destinationFile: dest,
+          expectedIndexSha256: t3IndexSha256,
+          filter: filter,
+        );
+
+        expect(result.path, equals(dest.path));
+        expect(dest.existsSync(), isTrue);
+
+        // Verify that wire bytes matches 4096 + expected selected shard bytes
+        final dir = ShardedManifestCodec.parseDirectory(
+          Uint8List.sublistView(t3FullShardedBytes, 0, 4096),
+        );
+        final selected = dir.selectShards(filter);
+        var expectedBytes = dir.indexFrameBytes;
+        for (final s in selected) {
+          expectedBytes += s.byteLength;
+        }
+        expect(t3Downloader.lastManifestWireBytes, equals(expectedBytes));
+        expect(
+          t3Downloader.lastManifestWireBytes,
+          lessThan(t3FullShardedBytes.length),
+        );
+
+        // The downloaded subset file must be a valid PMSI multi-frame .fb.zst
+        final subsetBytes = dest.readAsBytesSync();
+        expect(ShardedManifestCodec.isSkippablePmsiFrame(subsetBytes), isTrue);
+
+        // Load the manifest and verify artifacts: must have universal + android, but no windows
+        final loaded = ManifestConverter.load(dest.path);
+        expect(loaded.releaseId, equals('2.0.0'));
+        expect(loaded.artifacts.length, equals(10));
+        expect(loaded.artifacts.every((a) => a.component != 'windows'), isTrue);
+      });
+
+      test('Forged PMSI manifest against legitimate releases.json throws PackDownloadIntegrityException', () async {
+        final forgedManifest = ReleaseManifest(
+          manifestVersion: '2.0',
+          releaseId: '2.0.0',
+          engineRevision: 'forged_engine',
+          totalUncompressedSize: 5000,
+          artifacts: [
+            ManifestArtifact(
+              path: 'universal/forged.txt',
+              routingType: 'cdc',
+              finalHash: 'forged_hash',
+              finalSize: 5000,
+              component: 'universal',
+              hostOs: 'any',
+              hostArch: 'any',
+              targetAbi: 'any',
+              chunks: [
+                ManifestChunk(
+                  hash: 'xxh128:99999999999999999999999999999999',
+                  size: 5000,
+                ),
+              ],
+            ),
+          ],
+        );
+        final forgedBytes = ShardedManifestCodec.encode(forgedManifest);
+
+        // Put forged manifest on server, but leave legitimate releases.json with legitimate index SHA
+        File(p.join(t3ServerDir.path, 'manifest_2.0.0.fb.zst'))
+            .writeAsBytesSync(forgedBytes);
+
+        final dest = File(p.join(t3TempDir.path, 'client', 'forged.fb.zst'));
+        final filter = ComponentFilter.all().copyWith(
+          components: {'android'},
+          hostOs: 'linux',
+          hostArch: 'x64',
+          targetAbis: {'arm64'},
+        );
+
+        expect(
+          () => t3Downloader.fetchManifest(
+            serverUrl: Uri.parse('http://${t3Server.host}:${t3Server.port}'),
+            version: '2.0.0',
+            destinationFile: dest,
+            filter: filter,
+          ),
+          throwsA(isA<PackDownloadIntegrityException>()),
+        );
+      });
+
+      test('SEC2: Forged manifest_index_sha256 with no sha256 in releases.json throws ManifestVerificationException when caller pins expectedSha256', () async {
+        final forgedManifest = ReleaseManifest(
+          manifestVersion: '2.0',
+          releaseId: '2.0.0',
+          engineRevision: 'forged_sec2',
+          totalUncompressedSize: 8000,
+          artifacts: [
+            ManifestArtifact(
+              path: 'android/bin/libforged.so',
+              routingType: 'cdc',
+              finalHash: 'forged_lib_hash',
+              finalSize: 8000,
+              component: 'android',
+              hostOs: 'linux',
+              hostArch: 'x64',
+              targetAbi: 'arm64',
+              chunks: [
+                ManifestChunk(
+                  hash: 'xxh128:88888888888888888888888888888888',
+                  size: 8000,
+                ),
+              ],
+            ),
+          ],
+        );
+        final forgedBytes = ShardedManifestCodec.encode(forgedManifest);
+        final forgedIndexSha = crypto.sha256
+            .convert(Uint8List.sublistView(forgedBytes, 0, 4096))
+            .toString();
+
+        File(p.join(t3ServerDir.path, 'manifest_2.0.0.fb.zst'))
+            .writeAsBytesSync(forgedBytes);
+
+        // SEC2: server's releases.json has forged manifest_index_sha256 and NO sha256
+        final forgedReleasesJson = {
+          'releases': [
+            {
+              'version': '2.0.0',
+              'manifest_index_sha256': forgedIndexSha,
+              'archive': 'manifest_2.0.0.fb.zst',
+            },
+          ],
+        };
+        File(p.join(t3ServerDir.path, 'releases.json'))
+            .writeAsStringSync(jsonEncode(forgedReleasesJson));
+
+        final dest = File(
+          p.join(t3TempDir.path, 'client', 'forged_sec2.fb.zst'),
+        );
+        final filter = ComponentFilter.all().copyWith(
+          components: {'android'},
+          hostOs: 'linux',
+          hostArch: 'x64',
+          targetAbis: {'arm64'},
+        );
+
+        expect(
+          () => t3Downloader.fetchManifest(
+            serverUrl: Uri.parse('http://${t3Server.host}:${t3Server.port}'),
+            version: '2.0.0',
+            destinationFile: dest,
+            expectedSha256: t3FullSha256,
+            requireManifestSha256: true,
+            filter: filter,
+          ),
+          throwsA(isA<ManifestVerificationException>()),
+        );
+      });
+
+      test('SEC5: Server copies real sha256 alongside forged manifest_index_sha256 throws ManifestVerificationException when caller pins expectedSha256', () async {
+        final forgedManifest = ReleaseManifest(
+          manifestVersion: '2.0',
+          releaseId: '2.0.0',
+          engineRevision: 'forged_sec5',
+          totalUncompressedSize: 8000,
+          artifacts: [
+            ManifestArtifact(
+              path: 'android/bin/libforged.so',
+              routingType: 'cdc',
+              finalHash: 'forged_lib_hash',
+              finalSize: 8000,
+              component: 'android',
+              hostOs: 'linux',
+              hostArch: 'x64',
+              targetAbi: 'arm64',
+              chunks: [
+                ManifestChunk(
+                  hash: 'xxh128:88888888888888888888888888888888',
+                  size: 8000,
+                ),
+              ],
+            ),
+          ],
+        );
+        final forgedBytes = ShardedManifestCodec.encode(forgedManifest);
+        final forgedIndexSha = crypto.sha256
+            .convert(Uint8List.sublistView(forgedBytes, 0, 4096))
+            .toString();
+
+        File(p.join(t3ServerDir.path, 'manifest_2.0.0.fb.zst'))
+            .writeAsBytesSync(forgedBytes);
+
+        // SEC5: attacker copies the real sha256 alongside the forged manifest_index_sha256
+        final forgedReleasesJson = {
+          'releases': [
+            {
+              'version': '2.0.0',
+              'sha256': t3FullSha256,
+              'manifest_index_sha256': forgedIndexSha,
+              'archive': 'manifest_2.0.0.fb.zst',
+            },
+          ],
+        };
+        File(p.join(t3ServerDir.path, 'releases.json'))
+            .writeAsStringSync(jsonEncode(forgedReleasesJson));
+
+        final dest = File(
+          p.join(t3TempDir.path, 'client', 'forged_sec5.fb.zst'),
+        );
+        final filter = ComponentFilter.all().copyWith(
+          components: {'android'},
+          hostOs: 'linux',
+          hostArch: 'x64',
+          targetAbis: {'arm64'},
+        );
+
+        expect(
+          () => t3Downloader.fetchManifest(
+            serverUrl: Uri.parse('http://${t3Server.host}:${t3Server.port}'),
+            version: '2.0.0',
+            destinationFile: dest,
+            expectedSha256: t3FullSha256,
+            requireManifestSha256: true,
+            filter: filter,
+          ),
+          throwsA(isA<ManifestVerificationException>()),
+        );
+      });
+
+      test(
+        'Corrupted shard frame throws PackDownloadIntegrityException',
+        () async {
+          // Corrupt the server file's shard bytes
+          final corruptedBytes = Uint8List.fromList(t3FullShardedBytes);
+          // Find shard 1 offset from directory and tamper
+          final dir = ShardedManifestCodec.parseDirectory(
+            Uint8List.sublistView(t3FullShardedBytes, 0, 4096),
+          );
+          final shard1 = dir.shards.firstWhere(
+            (s) => s.key.component == 'android',
+          );
+          corruptedBytes[shard1.byteOffset + 15] ^= 0xFF;
+
+          File(p.join(t3ServerDir.path, 'manifest_2.0.0.fb.zst'))
+              .writeAsBytesSync(corruptedBytes);
+
+          final dest = File(
+            p.join(t3TempDir.path, 'client', 'corrupted.fb.zst'),
+          );
+          final filter = ComponentFilter.all().copyWith(
+            components: {'android'},
+            hostOs: 'linux',
+            hostArch: 'x64',
+            targetAbis: {'arm64'},
+          );
+
+          expect(
+            () => t3Downloader.fetchManifest(
+              serverUrl: Uri.parse('http://${t3Server.host}:${t3Server.port}'),
+              version: '2.0.0',
+              destinationFile: dest,
+              expectedIndexSha256: t3IndexSha256,
+              filter: filter,
+            ),
+            throwsA(isA<PackDownloadIntegrityException>()),
+          );
+        },
+      );
+
+      test('Seamless fallback to monolithic single-frame manifest', () async {
+        // Write a legacy monolithic .fb.zst (starts with 0xFD2FB528)
+        final legacyFile = File(
+          p.join(t3ServerDir.path, 'manifest_3.0.0.fb.zst'),
+        );
+        ManifestConverter.save(t3Manifest, legacyFile.path, sharded: false);
+        final legacyBytes = legacyFile.readAsBytesSync();
+        final legacySha = crypto.sha256.convert(legacyBytes).toString();
+
+        final dest = File(p.join(t3TempDir.path, 'client', 'legacy.fb.zst'));
+        final filter = ComponentFilter.all().copyWith(
+          components: {'android'},
+          hostOs: 'linux',
+          hostArch: 'x64',
+          targetAbis: {'arm64'},
+        );
+
+        final result = await t3Downloader.fetchManifest(
+          serverUrl: Uri.parse('http://${t3Server.host}:${t3Server.port}'),
+          version: '3.0.0',
+          destinationFile: dest,
+          expectedSha256: legacySha,
+          filter: filter,
+        );
+
+        expect(result.path, equals(dest.path));
+        expect(dest.existsSync(), isTrue);
+        expect(t3Downloader.lastManifestWireBytes, equals(legacyBytes.length));
+
+        final loaded = ManifestConverter.load(dest.path);
+        expect(loaded.releaseId, equals(t3Manifest.releaseId));
+      });
     });
   });
 }

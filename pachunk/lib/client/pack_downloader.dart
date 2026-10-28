@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:clock/clock.dart';
+import 'package:crypto/crypto.dart';
 import 'package:http2/http2.dart' as h2;
 import 'package:path/path.dart' as p;
 
@@ -13,7 +14,9 @@ import '../common/component_filter.dart';
 import '../common/manifest_flatbuffer.dart';
 import '../common/off_heap_arena.dart';
 import '../common/packfile.dart';
+import '../common/project_profile.dart';
 import '../common/schema.dart';
+import '../common/sharded_manifest_codec.dart';
 import '../common/telemetry.dart';
 import '../common/tracing.dart';
 import '../common/worker_pool.dart';
@@ -73,6 +76,22 @@ class ManifestVerificationException extends StateError
   final int? offset;
 
   ManifestVerificationException(super.message, {this.source = '', this.offset});
+}
+
+/// Exception thrown when an HTTP Range downloaded manifest index or shard frame
+/// fails cryptographic SHA-256 verification or integrity checks.
+class PackDownloadIntegrityException extends ManifestVerificationException {
+  final Uri? uri;
+
+  PackDownloadIntegrityException(
+    super.message, {
+    super.source,
+    super.offset,
+    this.uri,
+  });
+
+  @override
+  String toString() => 'PackDownloadIntegrityException: $message';
 }
 
 /// Statistics recorded during an HTTP packfile chunk download pass.
@@ -591,6 +610,43 @@ class PackDownloader {
     return null;
   }
 
+  /// Extracts the expected `manifest_index_sha256` for any of
+  /// [candidateVersions] from a parsed `releases_<platform>.json` document.
+  static String? extractManifestIndexSha256FromReleasesJson(
+    Map<String, dynamic> releasesJson,
+    Iterable<String> candidateVersions,
+  ) {
+    final candidates = candidateVersions
+        .map((v) => v.trim())
+        .where((v) => v.isNotEmpty)
+        .toSet();
+    final releases = releasesJson['releases'];
+    if (releases is! List) return null;
+    for (final item in releases.whereType<Map<dynamic, dynamic>>()) {
+      final sha = _extractMatchingReleaseManifestIndexSha(item, candidates);
+      if (sha != null) return sha;
+    }
+    return null;
+  }
+
+  static String? _extractMatchingReleaseManifestIndexSha(
+    Map<dynamic, dynamic> item,
+    Set<String> candidates,
+  ) {
+    final ver = item['version']?.toString().trim();
+    final hash = item['hash']?.toString().trim();
+    if (!candidates.contains(ver) && !candidates.contains(hash)) {
+      return null;
+    }
+    final indexSha =
+        item['manifest_index_sha256']?.toString().trim() ??
+        item['manifestIndexSha256']?.toString().trim();
+    if (indexSha != null && indexSha.isNotEmpty) {
+      return cleanHashPrefix(indexSha).toLowerCase();
+    }
+    return null;
+  }
+
   static String? _extractMatchingReleaseManifestSha(
     Map<dynamic, dynamic> item,
     Set<String> candidates,
@@ -634,8 +690,10 @@ class PackDownloader {
     String? engineContentSha,
     List<String>? fallbackVersions,
     String? expectedSha256,
+    String? expectedIndexSha256,
     Map<String, dynamic>? releasesJson,
     bool requireManifestSha256 = false,
+    ComponentFilter? filter,
   }) async {
     final trace = tracer ?? TraceRecorder.instance;
     return trace.traceAsync('fetch_manifest', () async {
@@ -654,19 +712,41 @@ class PackDownloader {
         expectedSha256: expectedSha256,
         releasesJson: releasesJson,
       );
-      if (requireManifestSha256 &&
-          (resolvedExpectedSha == null || resolvedExpectedSha.isEmpty)) {
-        throw ManifestVerificationException(
-          'Manifest SHA-256 verification required for $version from $serverUrl, '
-          'but no expected SHA-256 digest was provided or found in releases.json',
-          source: serverUrl.toString(),
-        );
-      }
+      final resolvedExpectedIndexSha =
+          (expectedIndexSha256 != null && expectedIndexSha256.trim().isNotEmpty)
+          ? cleanHashPrefix(expectedIndexSha256.trim()).toLowerCase()
+          : ((expectedSha256 != null && expectedSha256.trim().isNotEmpty)
+                ? null
+                : await _resolveExpectedManifestIndexSha(
+                    serverUrl,
+                    versionsToTry,
+                    releasesJson: releasesJson,
+                  ));
+      _checkRequireManifestSha256(
+        requireManifestSha256: requireManifestSha256,
+        resolvedExpectedSha: resolvedExpectedSha,
+        version: version,
+        serverUrl: serverUrl,
+      );
 
       final candidateUris = _buildCandidateManifestUris(
         serverUrl,
         versionsToTry,
       );
+
+      if (filter != null) {
+        final rangeFile = await _attemptShardedRangeFetch(
+          candidateUris: candidateUris,
+          destinationFile: destinationFile,
+          filter: filter,
+          expectedSha256: resolvedExpectedSha,
+          expectedIndexSha: resolvedExpectedIndexSha,
+        );
+        if (rangeFile != null) {
+          return destinationFile;
+        }
+      }
+
       final (
         rawDownloadedBytes,
         matchedUri,
@@ -685,10 +765,61 @@ class PackDownloader {
         resolvedExpectedSha: resolvedExpectedSha,
       );
 
-      final decoded = _decodeManifestPayload(rawDownloadedBytes, matchedUri);
+      final decoded = _decodeManifestPayload(
+        rawDownloadedBytes,
+        matchedUri,
+        filter: filter,
+      );
       _writeConvertedManifest(destinationFile, decoded);
       return destinationFile;
     }, category: 'http');
+  }
+
+  static void _checkRequireManifestSha256({
+    required bool requireManifestSha256,
+    required String? resolvedExpectedSha,
+    required String version,
+    required Uri serverUrl,
+  }) {
+    if (!requireManifestSha256) return;
+    if (resolvedExpectedSha == null || resolvedExpectedSha.isEmpty) {
+      throw ManifestVerificationException(
+        'Manifest SHA-256 verification required for $version from $serverUrl, '
+        'but no expected SHA-256 digest was provided or found in releases.json',
+        source: serverUrl.toString(),
+      );
+    }
+  }
+
+  Future<File?> _attemptShardedRangeFetch({
+    required List<Uri> candidateUris,
+    required File destinationFile,
+    required ComponentFilter filter,
+    required String? expectedSha256,
+    required String? expectedIndexSha,
+  }) async {
+    for (final candidateUri in candidateUris) {
+      if (!candidateUri.path.endsWith('.fb.zst')) {
+        continue;
+      }
+      try {
+        final rangeResult = await _tryFetchShardedManifestViaRange(
+          uri: candidateUri,
+          destinationFile: destinationFile,
+          filter: filter,
+          expectedSha256: expectedSha256,
+          expectedIndexSha: expectedIndexSha,
+        );
+        if (rangeResult != null) {
+          return destinationFile;
+        }
+      } on ManifestVerificationException {
+        rethrow;
+      } catch (_) {
+        // Range probe failed; continue to fallback
+      }
+    }
+    return null;
   }
 
   static List<String> _buildVersionsToTry(
@@ -767,6 +898,70 @@ class PackDownloader {
     return null;
   }
 
+  Future<String?> _resolveExpectedManifestIndexSha(
+    Uri serverUrl,
+    List<String> versionsToTry, {
+    Map<String, dynamic>? releasesJson,
+  }) async {
+    if (releasesJson != null) {
+      return extractManifestIndexSha256FromReleasesJson(
+        releasesJson,
+        versionsToTry,
+      );
+    }
+    return _probeReleasesJsonForIndexSha(serverUrl, versionsToTry);
+  }
+
+  Future<String?> _probeReleasesJsonForIndexSha(
+    Uri serverUrl,
+    List<String> versionsToTry,
+  ) async {
+    final currentPlatform = Platform.isMacOS
+        ? 'macos'
+        : (Platform.isWindows ? 'windows' : 'linux');
+    final releaseJsonPaths = <String>{
+      '/releases_$currentPlatform.json',
+      '/releases_linux.json',
+      '/releases_macos.json',
+      '/releases_windows.json',
+      '/releases.json',
+    };
+    for (final relPath in releaseJsonPaths) {
+      final sha = await _tryFetchReleasesJsonIndexSha(
+        serverUrl.resolve(relPath),
+        versionsToTry,
+      );
+      if (sha != null) return sha;
+    }
+    return null;
+  }
+
+  Future<String?> _tryFetchReleasesJsonIndexSha(
+    Uri uri,
+    List<String> versionsToTry,
+  ) async {
+    try {
+      final res = await _openGetStream(uri);
+      if (res.statusCode != HttpStatus.ok) {
+        await res.abort();
+        return null;
+      }
+      final bytes = await _readResponseBytesBounded(
+        res,
+        kMaxReleasesJsonBytes,
+        'releases.json',
+      );
+      final decoded = jsonDecode(utf8.decode(bytes));
+      if (decoded is Map<String, dynamic>) {
+        return extractManifestIndexSha256FromReleasesJson(
+          decoded,
+          versionsToTry,
+        );
+      }
+    } catch (_) {}
+    return null;
+  }
+
   static List<Uri> _buildCandidateManifestUris(
     Uri serverUrl,
     List<String> versionsToTry,
@@ -838,8 +1033,24 @@ class PackDownloader {
 
   static _DecodedManifestPayload _decodeManifestPayload(
     Uint8List rawDownloadedBytes,
-    Uri matchedUri,
-  ) {
+    Uri matchedUri, {
+    ComponentFilter? filter,
+    ProjectProfile? profile,
+  }) {
+    if (ShardedManifestCodec.isSkippablePmsiFrame(rawDownloadedBytes)) {
+      final manifest = ShardedManifestCodec.decode(
+        rawDownloadedBytes,
+        filter: filter,
+        profile: profile,
+      );
+      return (
+        manifest: manifest,
+        rawBytes: rawDownloadedBytes,
+        decompressedBytes: rawDownloadedBytes,
+        isZstd: true,
+        isJson: false,
+      );
+    }
     final isZstd =
         matchedUri.path.endsWith('.zst') || _hasZstdMagic(rawDownloadedBytes);
     final decompressedBytes = isZstd
@@ -848,11 +1059,16 @@ class PackDownloader {
     final isJson =
         matchedUri.path.endsWith('.json') ||
         (decompressedBytes.isNotEmpty && decompressedBytes[0] == 0x7B);
-    final manifest = isJson
+    final ReleaseManifest unparsedManifest = isJson
         ? ReleaseManifest.fromJson(
             jsonDecode(utf8.decode(decompressedBytes)) as Map<String, dynamic>,
           )
         : ManifestFlatBuffer.deserialize(decompressedBytes);
+    final manifest = filter != null
+        ? (profile ?? ProjectProfile.detectForManifest(unparsedManifest))
+              .clientHooks
+              .normalizeManifestForFilter(unparsedManifest, filter)
+        : unparsedManifest;
     return (
       manifest: manifest,
       rawBytes: rawDownloadedBytes,
@@ -862,12 +1078,311 @@ class PackDownloader {
     );
   }
 
-  static bool _hasZstdMagic(Uint8List bytes) =>
-      bytes.length >= 4 &&
-      bytes[0] == 0x28 &&
-      bytes[1] == 0xB5 &&
-      bytes[2] == 0x2F &&
-      bytes[3] == 0xFD;
+  static bool _hasZstdMagic(Uint8List bytes) {
+    if (bytes.length < 4) return false;
+    final isStandard =
+        bytes[0] == 0x28 &&
+        bytes[1] == 0xB5 &&
+        bytes[2] == 0x2F &&
+        bytes[3] == 0xFD;
+    if (isStandard) return true;
+    return ShardedManifestCodec.isSkippablePmsiFrame(bytes);
+  }
+
+  static const int kMaxPmsiIndexFrameBytes = 64 * 1024;
+
+  Future<File?> _tryFetchShardedManifestViaRange({
+    required Uri uri,
+    required File destinationFile,
+    required ComponentFilter filter,
+    String? expectedSha256,
+    String? expectedIndexSha,
+  }) async {
+    final probeRes = await _openGetStream(uri, rangeHeader: 'bytes=0-4095');
+
+    if (probeRes.statusCode == HttpStatus.ok) {
+      return _handleFullGetResponse(
+        probeRes: probeRes,
+        uri: uri,
+        destinationFile: destinationFile,
+        filter: filter,
+        expectedSha256: expectedSha256,
+      );
+    }
+
+    if (probeRes.statusCode != HttpStatus.partialContent) {
+      await probeRes.abort();
+      return null;
+    }
+
+    final probeBytes = await _readResponseBytesBounded(
+      probeRes,
+      kMaxManifestBytes,
+      'Manifest probe',
+    );
+
+    if (!ShardedManifestCodec.isSkippablePmsiFrame(probeBytes)) {
+      return null;
+    }
+
+    final indexBytes = await _loadIndexBytes(uri, probeBytes);
+    if (indexBytes == null) return null;
+
+    final PmsiDirectory dir;
+    try {
+      dir = ShardedManifestCodec.parseDirectory(indexBytes);
+    } on FormatException catch (e) {
+      throw PackDownloadIntegrityException(
+        'Failed to verify PMSI shard directory: ${e.message}',
+        source: uri.toString(),
+        uri: uri,
+      );
+    }
+
+    final selected = dir.selectShards(filter);
+    final allShardsSelected = selected.length == dir.shards.length;
+
+    final indexDigest = sha256.convert(indexBytes).toString().toLowerCase();
+
+    if (expectedIndexSha != null && indexDigest != expectedIndexSha) {
+      throw PackDownloadIntegrityException(
+        'PMSI shard index SHA-256 mismatch for $uri: expected $expectedIndexSha, got $indexDigest',
+        source: uri.toString(),
+        uri: uri,
+      );
+    }
+
+    if (!allShardsSelected) {
+      final indexMatchesPinned =
+          (expectedIndexSha != null && indexDigest == expectedIndexSha) ||
+          (expectedSha256 != null && indexDigest == expectedSha256);
+      if (!indexMatchesPinned && expectedSha256 != null) {
+        return null;
+      }
+    }
+
+    final coalescedRanges = dir.coalesceRanges(
+      selected,
+      maxGapBytes: defaultCoalesceGapThreshold,
+    );
+
+    final (:wireBytes, :framesByIndex) = await _fetchShardFrames(
+      uri: uri,
+      indexBytesLength: indexBytes.length,
+      coalescedRanges: coalescedRanges,
+    );
+
+    lastManifestWireBytes = wireBytes;
+
+    if (allShardsSelected) {
+      final fullBytes = _assembleFullManifestFile(
+        dir,
+        indexBytes,
+        framesByIndex,
+      );
+      _verifyManifestDigest(
+        version: uri.path,
+        rawBytes: fullBytes,
+        matchedUri: uri,
+        destinationFile: destinationFile,
+        resolvedExpectedSha: expectedSha256,
+      );
+      _writeRangeFetchedManifest(destinationFile, fullBytes, filter);
+      return destinationFile;
+    }
+
+    final subsetFileBytes = ShardedManifestCodec.reconstructSubsetFile(
+      originalDirectory: dir,
+      selectedShards: selected,
+      compressedFramesByShardIndex: framesByIndex,
+    );
+    _writeRangeFetchedManifest(destinationFile, subsetFileBytes, filter);
+    return destinationFile;
+  }
+
+  Future<File> _handleFullGetResponse({
+    required _HttpStreamResponse probeRes,
+    required Uri uri,
+    required File destinationFile,
+    required ComponentFilter filter,
+    String? expectedSha256,
+  }) async {
+    final fullBytes = await _readResponseBytesBounded(
+      probeRes,
+      kMaxManifestBytes,
+      'Manifest',
+    );
+    if (!_hasZstdMagic(fullBytes)) {
+      throw const FormatException(
+        'Downloaded manifest is not Zstandard compressed',
+      );
+    }
+    _verifyManifestDigest(
+      version: uri.path,
+      rawBytes: fullBytes,
+      matchedUri: uri,
+      destinationFile: destinationFile,
+      resolvedExpectedSha: expectedSha256,
+    );
+    final decoded = _decodeManifestPayload(fullBytes, uri, filter: filter);
+    _writeConvertedManifest(destinationFile, decoded);
+    lastManifestWireBytes = fullBytes.length;
+    return destinationFile;
+  }
+
+  Future<Uint8List?> _loadIndexBytes(Uri uri, Uint8List probeBytes) async {
+    final payloadSize = ByteData.sublistView(probeBytes)
+        .getUint32(4, Endian.little);
+    if (payloadSize > kMaxPmsiIndexFrameBytes - 8) {
+      return null;
+    }
+    final indexFrameBytes = 8 + payloadSize;
+    if (probeBytes.length >= indexFrameBytes) return probeBytes;
+
+    final extraRes = await _openGetStream(
+      uri,
+      rangeHeader: 'bytes=${probeBytes.length}-${indexFrameBytes - 1}',
+    );
+    if (extraRes.statusCode != HttpStatus.partialContent) {
+      await extraRes.abort();
+      return null;
+    }
+    final extraBytes = await _readResponseBytesBounded(
+      extraRes,
+      kMaxPmsiIndexFrameBytes,
+      'Manifest header extension',
+    );
+    if (extraBytes.length != indexFrameBytes - probeBytes.length) {
+      return null;
+    }
+    final combined = Uint8List(indexFrameBytes);
+    combined.setRange(0, probeBytes.length, probeBytes);
+    combined.setRange(probeBytes.length, indexFrameBytes, extraBytes);
+    return combined;
+  }
+
+  Future<({int wireBytes, Map<int, Uint8List> framesByIndex})>
+  _fetchShardFrames({
+    required Uri uri,
+    required int indexBytesLength,
+    required List<CoalescedByteRange> coalescedRanges,
+  }) async {
+    var totalWire = indexBytesLength;
+    final frames = <int, Uint8List>{};
+
+    for (final range in coalescedRanges) {
+      final rangeRes = await _openGetStream(
+        uri,
+        rangeHeader: 'bytes=${range.start}-${range.endInclusive}',
+      );
+      if (rangeRes.statusCode != HttpStatus.partialContent) {
+        await rangeRes.abort();
+        throw HttpException(
+          'HTTP Range request failed with status ${rangeRes.statusCode}',
+          uri: uri,
+        );
+      }
+      final rangeBytes = await _readResponseBytesBounded(
+        rangeRes,
+        kMaxManifestBytes,
+        'Manifest range',
+      );
+      final expectedLength = range.endInclusive - range.start + 1;
+      if (rangeBytes.length != expectedLength) {
+        throw PackDownloadIntegrityException(
+          'HTTP Range length mismatch: expected $expectedLength, got ${rangeBytes.length}',
+          source: uri.toString(),
+          uri: uri,
+        );
+      }
+      totalWire += rangeBytes.length;
+
+      _extractAndVerifyShardFrames(
+        uri: uri,
+        range: range,
+        rangeBytes: rangeBytes,
+        outFrames: frames,
+      );
+    }
+
+    return (wireBytes: totalWire, framesByIndex: frames);
+  }
+
+  static void _extractAndVerifyShardFrames({
+    required Uri uri,
+    required CoalescedByteRange range,
+    required Uint8List rangeBytes,
+    required Map<int, Uint8List> outFrames,
+  }) {
+    for (final s in range.shards) {
+      final startInChunk = s.byteOffset - range.start;
+      final endInChunk = startInChunk + s.byteLength;
+      if (startInChunk < 0 || endInChunk > rangeBytes.length) {
+        throw PackDownloadIntegrityException(
+          'Shard frame bounds invalid in range response',
+          source: uri.toString(),
+          uri: uri,
+        );
+      }
+      final frameBytes = Uint8List.sublistView(
+        rangeBytes,
+        startInChunk,
+        endInChunk,
+      );
+      final computedSha = sha256.convert(frameBytes).bytes;
+      for (var i = 0; i < 32; i++) {
+        if (computedSha[i] != s.frameSha256[i]) {
+          throw PackDownloadIntegrityException(
+            'Shard ${s.index} frame SHA-256 digest mismatch from $uri',
+            source: uri.toString(),
+            uri: uri,
+          );
+        }
+      }
+      outFrames[s.index] = Uint8List.fromList(frameBytes);
+    }
+  }
+
+  static Uint8List _assembleFullManifestFile(
+    PmsiDirectory dir,
+    Uint8List indexBytes,
+    Map<int, Uint8List> framesByIndex,
+  ) {
+    if (dir.totalFileBytes > kMaxManifestBytes) {
+      throw const FormatException(
+        'PMSI total file bytes exceeds maximum manifest size',
+      );
+    }
+    final fullBytes = Uint8List(dir.totalFileBytes);
+    fullBytes.setRange(0, dir.indexFrameBytes, indexBytes);
+    for (final s in dir.shards) {
+      final frame = framesByIndex[s.index]!;
+      fullBytes.setRange(s.byteOffset, s.byteOffset + s.byteLength, frame);
+    }
+    return fullBytes;
+  }
+
+  static void _writeRangeFetchedManifest(
+    File destinationFile,
+    Uint8List pmsiBytes,
+    ComponentFilter filter,
+  ) {
+    final destLower = destinationFile.path.toLowerCase();
+    if (destLower.endsWith('.json') ||
+        destLower.endsWith('.fb') ||
+        destLower.endsWith('.fbs')) {
+      final manifest = ShardedManifestCodec.decode(pmsiBytes, filter: filter);
+      if (destLower.endsWith('.json')) {
+        destinationFile.writeAsStringSync(manifest.toPrettyJson());
+      } else {
+        destinationFile.writeAsBytesSync(
+          ManifestFlatBuffer.serialize(manifest),
+        );
+      }
+      return;
+    }
+    destinationFile.writeAsBytesSync(pmsiBytes);
+  }
 
   static void _writeConvertedManifest(
     File destinationFile,
@@ -893,7 +1408,8 @@ class PackDownloader {
   }
 
   static Uint8List _manifestFlatBufferBytes(_DecodedManifestPayload payload) =>
-      payload.isJson
+      payload.isJson ||
+          ShardedManifestCodec.isSkippablePmsiFrame(payload.decompressedBytes)
       ? ManifestFlatBuffer.serialize(payload.manifest)
       : payload.decompressedBytes;
 
@@ -2156,6 +2672,7 @@ class PackDownloader {
         expectedSha256: expectedManifestSha256,
         releasesJson: releasesJson,
         requireManifestSha256: requireManifestSha256,
+        filter: filter,
       );
 
       onStatus?.call(

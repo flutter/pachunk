@@ -16,6 +16,7 @@ import 'package:pachunk/common/manifest_flatbuffer.dart';
 import 'package:pachunk/common/progress_view_model.dart';
 import 'package:pachunk/common/project_profile.dart';
 import 'package:pachunk/common/sample_release_generator.dart';
+import 'package:pachunk/common/sharded_manifest_codec.dart';
 import 'package:pachunk/common/tracing.dart';
 import 'package:pachunk/common/worker_pool.dart';
 import 'package:pachunk/common/yaml_profile.dart';
@@ -2160,6 +2161,64 @@ Future<void> main(List<String> args) async {
         File(p.join(donorDir.path, targetConsumerRel)).readAsBytesSync(),
         equals(chunkBytes),
       );
+    });
+
+    test('28. In-place upgrade seamlessly handles target release manifest formatted as sharded multi-frame .fb.zst', () async {
+      final upgradeDir = Directory(p.join(tempDir.path, 'upgrade_sharded_test'))
+        ..createSync(recursive: true);
+
+      final chunkBytes = Uint8List.fromList(
+        List.generate(2000, (i) => (i * 3) & 0xFF),
+      );
+      final chunkHash = 'xxh128:${xxh3_128(chunkBytes).toHex()}';
+      final fileSha256 =
+          'sha256:4b26ff54066fd29f3bebd2a90efb58cfd2a7d6bb6c5166be241438d381a48e87';
+
+      final filePath = 'lib/tool.dart';
+      File(p.join(upgradeDir.path, filePath))
+        ..parent.createSync(recursive: true)
+        ..writeAsBytesSync(chunkBytes);
+
+      final targetManifest = ReleaseManifest(
+        manifestVersion: '2.0',
+        releaseId: '4.0.0',
+        engineRevision: 'eng400',
+        totalUncompressedSize: chunkBytes.length,
+        artifacts: [
+          ManifestArtifact(
+            path: filePath,
+            routingType: 'cdc',
+            finalSize: chunkBytes.length,
+            finalHash: fileSha256,
+            chunks: [ManifestChunk(hash: chunkHash, size: chunkBytes.length)],
+          ),
+        ],
+      );
+
+      final shardedFile = File(
+        p.join(upgradeDir.path, '.version_manifest.fb.zst'),
+      );
+      ManifestConverter.save(targetManifest, shardedFile.path, sharded: true);
+
+      expect(
+        ShardedManifestCodec.isSkippablePmsiFrame(
+          shardedFile.readAsBytesSync(),
+        ),
+        isTrue,
+      );
+
+      final loadedTarget = ManifestConverter.load(shardedFile.path);
+      expect(loadedTarget.releaseId, equals('4.0.0'));
+
+      final res = await ZeroCasEngine().upgrade(
+        targetDir: upgradeDir,
+        sourceManifest: null,
+        targetManifest: loadedTarget,
+      );
+
+      expect(res.isSuccess, isTrue, reason: 'Upgrade failed: ${res.errors}');
+      expect(res.preservedFiles, equals(1));
+      expect(res.downloadedChunks, equals(0));
     });
   });
 }

@@ -1402,6 +1402,7 @@ class CiManifestBuilder {
       manifest: releaseManifest,
       requestedPath: outputDbPath,
       zstdLevel: effectiveCompression.zstdLevel,
+      profile: profile,
       vm: vm,
     );
 

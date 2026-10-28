@@ -1183,19 +1183,19 @@ class YamlArtifactClassifier implements ArtifactClassifier {
 
   @override
   ArtifactClassification classifyArtifact(String relativePath) {
-    final targetPath = isArchivePath(relativePath)
-        ? decodeArchivePath(relativePath).internalPath
+    final effectivePath = isArchivePath(relativePath)
+        ? decodeArchivePath(relativePath).archivePath
         : relativePath;
-    final lower = targetPath.toLowerCase();
-    final fullLower = relativePath.replaceAll('\\', '/').toLowerCase();
+    final lower = effectivePath.toLowerCase();
+    final fullLower = effectivePath.replaceAll('\\', '/').toLowerCase();
 
     for (final rule in spec.taxonomyRules) {
       if (rule.matches(fullLower)) {
-        return _evaluateRule(rule, relativePath, lower, fullLower);
+        return _evaluateRule(rule, effectivePath, lower, fullLower);
       }
     }
 
-    return const ConventionArtifactClassifier().classifyArtifact(relativePath);
+    return const ConventionArtifactClassifier().classifyArtifact(effectivePath);
   }
 
   ArtifactClassification _evaluateRule(
@@ -1377,22 +1377,25 @@ class YamlArtifactClassifier implements ArtifactClassifier {
     ManifestArtifact artifact,
     ComponentFilter filter,
   ) {
+    final effectivePath = isArchivePath(artifact.path)
+        ? decodeArchivePath(artifact.path).archivePath
+        : artifact.path;
     final overrides = spec.filterOverrides;
-    if (overrides.alwaysIncludeExactSet.contains(artifact.path) ||
-        overrides.alwaysIncludePrefixes.any(artifact.path.startsWith)) {
+    if (overrides.alwaysIncludeExactSet.contains(effectivePath) ||
+        overrides.alwaysIncludePrefixes.any(effectivePath.startsWith)) {
       return true;
     }
 
-    if (overrides.verifyStagingHostPrefixes.any(artifact.path.startsWith)) {
-      final staging = resolveStagingPath(artifact.path);
+    if (overrides.verifyStagingHostPrefixes.any(effectivePath.startsWith)) {
+      final staging = resolveStagingPath(effectivePath);
       if (staging != null && !_matchesStagingHost(staging, filter)) {
         return false;
       }
     }
 
-    if (overrides.reclassifyWhenHostAnyPrefixes.any(artifact.path.startsWith) &&
+    if (overrides.reclassifyWhenHostAnyPrefixes.any(effectivePath.startsWith) &&
         (artifact.hostOs == 'any' || artifact.hostArch == 'any')) {
-      final reclass = classifyArtifact(artifact.path);
+      final reclass = classifyArtifact(effectivePath);
       if (!_matchesReclassifiedArtifact(reclass, filter)) {
         return false;
       }

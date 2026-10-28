@@ -1253,6 +1253,7 @@ class ManifestUpdater {
       requestedPath: targetManifestPath,
       zstdLevel: effectiveCompression.zstdLevel,
       emitAlwaysFbSiblings: !targetManifestPath.endsWith('.json'),
+      profile: profile,
       vm: vm,
     );
 

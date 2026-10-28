@@ -14,6 +14,7 @@ import '../common/packfile.dart';
 import '../common/progress_view_model.dart';
 import '../common/project_profile.dart';
 import '../common/schema.dart';
+import '../common/sharded_manifest_codec.dart';
 import '../common/tracing.dart';
 import '../common/worker_pool.dart';
 import '../manifest_model.dart';
@@ -698,6 +699,8 @@ abstract final class ManifestPipelineCore {
     required String requestedPath,
     required int zstdLevel,
     bool emitAlwaysFbSiblings = true,
+    bool sharded = true,
+    ProjectProfile? profile,
     ProgressViewModel? vm,
   }) {
     final paths = resolveManifestPaths(requestedPath);
@@ -722,10 +725,16 @@ abstract final class ManifestPipelineCore {
       detail:
           'Compressing manifest (${(fbBytes.length / (1024 * 1024)).toStringAsFixed(1)} MB) -> ${p.basename(paths.fbZstPath)}...',
     );
-    final compressedFb = TriPathDispatcher.compressZstd(
-      fbBytes,
-      level: math.max(zstdLevel, kMinManifestZstdLevel),
-    );
+    final compressedFb = sharded
+        ? ShardedManifestCodec.encode(
+            manifest,
+            compressionLevel: math.max(zstdLevel, kMinManifestZstdLevel),
+            profile: profile,
+          )
+        : TriPathDispatcher.compressZstd(
+            fbBytes,
+            level: math.max(zstdLevel, kMinManifestZstdLevel),
+          );
     final sha256Hex = sha256.convert(compressedFb).toString();
     writeBytesAtomically(File(paths.fbZstPath), compressedFb);
 

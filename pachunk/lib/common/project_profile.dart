@@ -907,11 +907,11 @@ class ConventionArtifactClassifier implements ArtifactClassifier {
 
   @override
   ArtifactClassification classifyArtifact(String relativePath) {
-    final targetPath = isArchivePath(relativePath)
-        ? decodeArchivePath(relativePath).internalPath
+    final effectivePath = isArchivePath(relativePath)
+        ? decodeArchivePath(relativePath).archivePath
         : relativePath;
-    final clean = relativePath.replaceAll('\\', '/');
-    final lower = targetPath.toLowerCase();
+    final clean = effectivePath.replaceAll('\\', '/');
+    final lower = effectivePath.toLowerCase();
     final fullLower = clean.toLowerCase();
     final segments = fullLower.split(_kSegmentSplitPattern);
     final isDebugSymbol = _isDebugSymbolPath(lower, fullLower);

@@ -210,8 +210,28 @@ class ComponentFilter {
       return false;
     }
 
+    final effectiveArtifact = isArchivePath(artifact.path)
+        ? ManifestArtifact(
+            path: decodeArchivePath(artifact.path).archivePath,
+            routingType: artifact.routingType,
+            finalSize: artifact.finalSize,
+            finalHash: artifact.finalHash,
+            mode: artifact.mode,
+            hostOs: artifact.hostOs,
+            hostArch: artifact.hostArch,
+            targetAbi: artifact.targetAbi,
+            component: artifact.component,
+            subComponent: artifact.subComponent,
+            buildMode: artifact.buildMode,
+            isRequired: artifact.isRequired,
+            isDebugSymbol: artifact.isDebugSymbol,
+            chunks: artifact.chunks,
+            normalization: artifact.normalization,
+            blob: artifact.blob,
+          )
+        : artifact;
     final pathOverride = effectiveClassifier.checkPathFilterOverride(
-      artifact,
+      effectiveArtifact,
       this,
     );
     if (pathOverride != null) return pathOverride;

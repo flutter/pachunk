@@ -554,9 +554,10 @@ Future<ReleaseManifest> _loadOrFetchManifest({
   required String? engineContentSha,
   required PackDownloader? downloader,
   required String missingSourceMessage,
+  ComponentFilter? filter,
 }) async {
   if (manifestPath != null) {
-    return ManifestConverter.load(manifestPath);
+    return ManifestConverter.load(manifestPath, filter: filter);
   }
   if (serverUrl != null && version != null && downloader != null) {
     final tempDir = Directory.systemTemp.createTempSync('pachunk_manifest_');
@@ -569,8 +570,9 @@ Future<ReleaseManifest> _loadOrFetchManifest({
         version: version,
         engineContentSha: engineContentSha,
         destinationFile: tempManifestFile,
+        filter: filter,
       );
-      return ManifestConverter.load(fetched.path);
+      return ManifestConverter.load(fetched.path, filter: filter);
     } finally {
       if (tempDir.existsSync()) {
         try {
@@ -617,6 +619,7 @@ Future<void> _executeZeroCasFlow({
       engineContentSha: engineContentSha,
       downloader: downloader,
       missingSourceMessage: 'Must provide either --server=<url> or --manifest=<path> for in-place upgrade.',
+      filter: ctx.componentFilter,
     );
 
     final sourceManifest = sourceManifestPath != null

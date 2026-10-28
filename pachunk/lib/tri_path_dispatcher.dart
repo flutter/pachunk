@@ -7,7 +7,9 @@ import 'package:ffi/ffi.dart';
 import 'package:path/path.dart' as p;
 
 import 'cas_storage.dart';
+import 'common/manifest_flatbuffer.dart';
 import 'common/project_profile.dart';
+import 'common/sharded_manifest_codec.dart';
 import 'fastcdc.dart';
 import 'manifest_model.dart';
 import 'src/ffi/zstd_ffi.dart';
@@ -450,6 +452,11 @@ class TriPathDispatcher {
       } catch (_) {}
     }
 
+    if (ShardedManifestCodec.isSkippablePmsiFrame(input)) {
+      final manifest = ShardedManifestCodec.decode(input);
+      return ManifestFlatBuffer.serialize(manifest);
+    }
+
     // Try in-process FFI. A genuine Zstandard frame that fails to decode is
     // corrupt (or needs a different dictionary): surface the error instead of
     // returning the compressed bytes as if they were plaintext.
@@ -476,13 +483,23 @@ class TriPathDispatcher {
       input.length >= 2 && input[0] == 0x1F && input[1] == 0x8B;
 
   /// Whether [input] starts with the Zstandard frame magic number
-  /// (`0xFD2FB528`, little-endian `28 B5 2F FD`).
-  static bool _hasZstdFrameMagic(Uint8List input) =>
-      input.length >= 4 &&
-      input[0] == 0x28 &&
-      input[1] == 0xB5 &&
-      input[2] == 0x2F &&
-      input[3] == 0xFD;
+  /// (`0xFD2FB528`, little-endian `28 B5 2F FD`) or a Zstandard skippable
+  /// frame magic (`0x184D2A50` - `0x184D2A5F`, little-endian `50..5F 2A 4D 18`).
+  static bool _hasZstdFrameMagic(Uint8List input) {
+    if (input.length < 4) return false;
+    final isStandard =
+        input[0] == 0x28 &&
+        input[1] == 0xB5 &&
+        input[2] == 0x2F &&
+        input[3] == 0xFD;
+    if (isStandard) return true;
+    final isSkippable =
+        (input[0] >= 0x50 && input[0] <= 0x5F) &&
+        input[1] == 0x2A &&
+        input[2] == 0x4D &&
+        input[3] == 0x18;
+    return isSkippable;
+  }
 
   static ({int address, int length}) _copyBytesToOffHeap(Uint8List bytes) {
     if (bytes.isEmpty) return (address: 0, length: 0);
@@ -523,6 +540,12 @@ class TriPathDispatcher {
     if (_hasGzipMagic(view)) {
       final gzipDecoded = _tryDecodeGzipToOffHeap(view);
       if (gzipDecoded != null) return gzipDecoded;
+    }
+
+    if (ShardedManifestCodec.isSkippablePmsiFrame(view)) {
+      final manifest = ShardedManifestCodec.decode(view);
+      final monolithicFb = ManifestFlatBuffer.serialize(manifest);
+      return _copyBytesToOffHeap(monolithicFb);
     }
 
     final isZstdFrame = _hasZstdFrameMagic(view);
