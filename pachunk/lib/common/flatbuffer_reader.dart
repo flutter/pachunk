@@ -279,15 +279,52 @@ abstract final class FlatBufferTableReader {
       );
     }
     final len = bc.buffer.getUint32(vecOffset, Endian.little);
-    if (len < 0 || vecOffset + 4 + len * 4 > bufLen) {
+    final dataStart = vecOffset + 4;
+    if (len < 0 || len > (bufLen - dataStart) ~/ 4) {
       throw FormatException(
         'FlatBuffer uint32 vector length ($len) exceeds buffer ($bufLen)',
       );
     }
-    return <int>[
-      for (int i = 0; i < len; i++)
-        bc.buffer.getUint32(vecOffset + 4 + i * 4, Endian.little),
-    ];
+    final byteOffset = bc.buffer.offsetInBytes + dataStart;
+    if ((byteOffset & 3) == 0 && Endian.host == Endian.little) {
+      return bc.buffer.buffer.asUint32List(byteOffset, len);
+    }
+    final out = Uint32List(len);
+    for (int i = 0; i < len; i++) {
+      out[i] = bc.buffer.getUint32(dataStart + i * 4, Endian.little);
+    }
+    return out;
+  }
+
+  static List<int> readInt64Vector(
+    fb.BufferContext bc,
+    int tableOffset,
+    int field,
+  ) {
+    final vecOffset = getTableOffset(bc, tableOffset, field);
+    if (vecOffset == null) return const [];
+    final bufLen = bc.buffer.lengthInBytes;
+    if (vecOffset < 0 || vecOffset + 4 > bufLen) {
+      throw FormatException(
+        'FlatBuffer int64 vector offset out of bounds: $vecOffset',
+      );
+    }
+    final len = bc.buffer.getUint32(vecOffset, Endian.little);
+    final dataStart = vecOffset + 4;
+    if (len < 0 || len > (bufLen - dataStart) ~/ 8) {
+      throw FormatException(
+        'FlatBuffer int64 vector length ($len) exceeds buffer ($bufLen)',
+      );
+    }
+    final byteOffset = bc.buffer.offsetInBytes + dataStart;
+    if ((byteOffset & 7) == 0 && Endian.host == Endian.little) {
+      return bc.buffer.buffer.asInt64List(byteOffset, len);
+    }
+    final out = Int64List(len);
+    for (int i = 0; i < len; i++) {
+      out[i] = bc.buffer.getInt64(dataStart + i * 8, Endian.little);
+    }
+    return out;
   }
 
   static List<T> readTableVector<T>(

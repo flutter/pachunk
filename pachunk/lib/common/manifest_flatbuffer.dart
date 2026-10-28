@@ -12,6 +12,9 @@ import 'schema.dart';
 class ManifestFlatBuffer {
   static const String fileIdentifier = 'FPM2';
 
+  /// Magic identifier 'FPS1' for 5-tuple sharded multi-frame manifest shard slices.
+  static const String shardFileIdentifier = 'FPS1';
+
   static int? _writeNonEmptyString(fb.Builder builder, String? value) =>
       (value != null && value.isNotEmpty) ? builder.writeString(value) : null;
 
@@ -21,7 +24,10 @@ class ManifestFlatBuffer {
       : null;
 
   static ({List<ManifestChunk> pool, Map<String, int> indexMap})
-  _buildChunkPool(List<ManifestArtifact> artifacts) {
+  _buildChunkPool(
+    List<ManifestArtifact> artifacts, {
+    bool sortByPackOffset = true,
+  }) {
     final uniqueChunks = <String, ManifestChunk>{};
     final chunkIndicesMap = <String, int>{};
     final chunkPoolList = <ManifestChunk>[];
@@ -43,7 +49,85 @@ class ManifestFlatBuffer {
       artifact.chunks?.forEach(addChunk);
       artifact.normalization?.refsChunks?.forEach(addChunk);
     }
+
+    if (sortByPackOffset && chunkPoolList.length > 1) {
+      chunkPoolList.sort(_compareChunksByOffset);
+      for (int i = 0; i < chunkPoolList.length; i++) {
+        chunkIndicesMap[cleanHashPrefix(chunkPoolList[i].hash)] = i;
+      }
+    }
     return (pool: chunkPoolList, indexMap: chunkIndicesMap);
+  }
+
+  static int _compareChunksByOffset(ManifestChunk a, ManifestChunk b) {
+    final offsetCmp = a.packOffset.compareTo(b.packOffset);
+    if (offsetCmp != 0) return offsetCmp;
+    return cleanHashPrefix(a.hash).compareTo(cleanHashPrefix(b.hash));
+  }
+
+  static bool _canEncodeColumnarChunkPool(List<ManifestChunk> chunkPoolList) {
+    for (final c in chunkPoolList) {
+      if (hashStringToBlob(c.hash).length != 16) return false;
+    }
+    return true;
+  }
+
+  static int? _writeChunkPoolColumns(
+    fb.Builder builder,
+    List<ManifestChunk> chunkPoolList,
+  ) {
+    if (chunkPoolList.isEmpty) return null;
+    final n = chunkPoolList.length;
+    final hashes = Uint8List(n * 16);
+    final sizes = Uint32List(n);
+    final packLengths = Uint32List(n);
+    var hasNonZeroPackLength = false;
+    final baseOffset = _checkNonNegative(
+      chunkPoolList[0].packOffset,
+      'chunk.packOffset',
+    );
+    final excIndices = <int>[];
+    final excGaps = <int>[];
+
+    for (int i = 0; i < n; i++) {
+      final c = chunkPoolList[i];
+      FlatBufferTableReader.checkUint32(c.size, 'chunk.size');
+      FlatBufferTableReader.checkUint32(c.packLength, 'chunk.packLength');
+      final offset = _checkNonNegative(c.packOffset, 'chunk.packOffset');
+      hashes.setRange(i * 16, i * 16 + 16, hashStringToBlob(c.hash));
+      sizes[i] = c.size;
+      packLengths[i] = c.packLength;
+      if (c.packLength != 0) hasNonZeroPackLength = true;
+      if (i > 0) {
+        final prev = chunkPoolList[i - 1];
+        final gap = offset - (prev.packOffset + prev.packLength);
+        if (gap != 0) {
+          excIndices.add(i);
+          excGaps.add(gap);
+        }
+      }
+    }
+
+    final hashesOffset = builder.writeListUint8(hashes);
+    final sizesOffset = builder.writeListUint32(sizes);
+    final packLengthsOffset = hasNonZeroPackLength
+        ? builder.writeListUint32(packLengths)
+        : null;
+    final excIndexOffset = excIndices.isNotEmpty
+        ? builder.writeListUint32(excIndices)
+        : null;
+    final excGapOffset = excGaps.isNotEmpty
+        ? builder.writeListInt64(excGaps)
+        : null;
+
+    builder.startTable(6);
+    builder.addOffset(0, hashesOffset);
+    builder.addOffset(1, sizesOffset);
+    if (packLengthsOffset != null) builder.addOffset(2, packLengthsOffset);
+    if (baseOffset != 0) builder.addUint64(3, baseOffset);
+    if (excIndexOffset != null) builder.addOffset(4, excIndexOffset);
+    if (excGapOffset != null) builder.addOffset(5, excGapOffset);
+    return builder.endTable();
   }
 
   static int? _writeChunkPoolVector(
@@ -240,7 +324,15 @@ class ManifestFlatBuffer {
   }
 
   /// Serializes a [ReleaseManifest] into FlatBuffer binary format bytes (.fb).
-  static Uint8List serialize(ReleaseManifest manifest) {
+  ///
+  /// When [useColumnarChunkPool] is `true` (the default) and every chunk hash
+  /// is a 16-byte digest, the chunk pool is sorted by `packOffset` and encoded
+  /// into `ChunkPoolColumnsFb` (field 13) with sparse gap exceptions.
+  static Uint8List serialize(
+    ReleaseManifest manifest, {
+    bool useColumnarChunkPool = true,
+    String fileIdentifier = fileIdentifier,
+  }) {
     if (manifest.dictSize != null) {
       FlatBufferTableReader.checkUint32(
         manifest.dictSize!,
@@ -255,8 +347,18 @@ class ManifestFlatBuffer {
     }
 
     final builder = fb.Builder(initialSize: 4096);
-    final (:pool, :indexMap) = _buildChunkPool(manifest.artifacts);
-    final chunkPoolVectorOffset = _writeChunkPoolVector(builder, pool);
+    final (:pool, :indexMap) = _buildChunkPool(
+      manifest.artifacts,
+      sortByPackOffset: useColumnarChunkPool,
+    );
+    final encodeColumns =
+        useColumnarChunkPool && _canEncodeColumnarChunkPool(pool);
+    final chunkPoolVectorOffset = encodeColumns
+        ? null
+        : _writeChunkPoolVector(builder, pool);
+    final chunkPoolColumnsOffset = encodeColumns
+        ? _writeChunkPoolColumns(builder, pool)
+        : null;
     final artifactOffsets = <int>[
       for (final artifact in manifest.artifacts)
         _writeArtifactTable(builder, artifact, indexMap),
@@ -289,6 +391,7 @@ class ManifestFlatBuffer {
       versionOffset: versionOffset,
       releaseIdOffset: releaseIdOffset,
       chunkPoolVectorOffset: chunkPoolVectorOffset,
+      chunkPoolColumnsOffset: chunkPoolColumnsOffset,
       artifactsVectorOffset: artifactsVectorOffset,
       dictHashOffset: dictHashOffset,
       packUrlOffset: packUrlOffset,
@@ -306,6 +409,7 @@ class ManifestFlatBuffer {
     required int versionOffset,
     required int releaseIdOffset,
     required int? chunkPoolVectorOffset,
+    required int? chunkPoolColumnsOffset,
     required int artifactsVectorOffset,
     required int? dictHashOffset,
     required int? packUrlOffset,
@@ -313,7 +417,7 @@ class ManifestFlatBuffer {
     required int? upstreamVectorOffset,
     required int? buildMetadataOffset,
   }) {
-    builder.startTable(13);
+    builder.startTable(14);
     builder.addOffset(0, versionOffset);
     builder.addOffset(1, releaseIdOffset);
     builder.addUint64(2, manifest.totalUncompressedSize);
@@ -331,11 +435,17 @@ class ManifestFlatBuffer {
       builder.addOffset(11, upstreamVectorOffset);
     }
     if (buildMetadataOffset != null) builder.addOffset(12, buildMetadataOffset);
+    if (chunkPoolColumnsOffset != null) {
+      builder.addOffset(13, chunkPoolColumnsOffset);
+    }
     return builder.endTable();
   }
 
   /// Deserializes FlatBuffer binary format bytes (.fb) back into a [ReleaseManifest].
-  static ReleaseManifest deserialize(Uint8List bytes) {
+  static ReleaseManifest deserialize(
+    Uint8List bytes, {
+    String fileIdentifier = fileIdentifier,
+  }) {
     final buffer = FlatBufferTableReader.createBoundedContext(
       bytes,
       fileIdentifier,
@@ -358,12 +468,7 @@ class ManifestFlatBuffer {
       FlatBufferTableReader.readUint64(buffer, rootOffset, 2, 0),
       'totalUncompressedSize',
     );
-    final chunkPool = FlatBufferTableReader.readTableVector<ManifestChunk>(
-      buffer,
-      rootOffset,
-      3,
-      _readChunkDef,
-    );
+    final chunkPool = _readManifestChunkPool(buffer, rootOffset);
     final artifactsList =
         FlatBufferTableReader.readTableVector<ManifestArtifact>(
           buffer,
@@ -564,6 +669,121 @@ class ManifestFlatBuffer {
         16,
       ),
     );
+  }
+
+  static List<ManifestChunk> _readManifestChunkPool(
+    fb.BufferContext bc,
+    int rootOffset,
+  ) {
+    final colsOffset = FlatBufferTableReader.getTableOffset(bc, rootOffset, 13);
+    if (colsOffset != null) {
+      return _readChunkPoolColumns(bc, colsOffset);
+    }
+    return FlatBufferTableReader.readTableVector<ManifestChunk>(
+      bc,
+      rootOffset,
+      3,
+      _readChunkDef,
+    );
+  }
+
+  static List<ManifestChunk> _readChunkPoolColumns(
+    fb.BufferContext bc,
+    int colsOffset,
+  ) {
+    final hashes =
+        FlatBufferTableReader.readUint8Vector(bc, colsOffset, 0) ??
+        Uint8List(0);
+    final sizes = FlatBufferTableReader.readUint32Vector(bc, colsOffset, 1);
+    final n = sizes.length;
+    if (hashes.length != n * 16) {
+      throw FormatException(
+        'ChunkPoolColumnsFb.hashes length (${hashes.length}) does not match '
+        'sizes.length * 16 (${n * 16})',
+      );
+    }
+    final packLengths = FlatBufferTableReader.readUint32Vector(
+      bc,
+      colsOffset,
+      2,
+    );
+    if (packLengths.isNotEmpty && packLengths.length != n) {
+      throw FormatException(
+        'ChunkPoolColumnsFb.pack_lengths length (${packLengths.length}) '
+        'does not match sizes.length ($n)',
+      );
+    }
+    final baseOffset = _checkNonNegative(
+      FlatBufferTableReader.readUint64(bc, colsOffset, 3, 0),
+      'ChunkPoolColumnsFb.base_offset',
+    );
+    final excIndices = FlatBufferTableReader.readUint32Vector(
+      bc,
+      colsOffset,
+      4,
+    );
+    final excGaps = FlatBufferTableReader.readInt64Vector(bc, colsOffset, 5);
+    final packOffsets = _reconstructPackOffsets(
+      count: n,
+      baseOffset: baseOffset,
+      packLengths: packLengths,
+      excIndices: excIndices,
+      excGaps: excGaps,
+    );
+
+    final hasPackLengths = packLengths.isNotEmpty;
+    return List<ManifestChunk>.generate(n, (i) {
+      final hashSlice = Uint8List.sublistView(hashes, i * 16, i * 16 + 16);
+      return ManifestChunk(
+        hash: 'xxh128:${bytesToHex(hashSlice)}',
+        size: sizes[i],
+        packOffset: packOffsets[i],
+        packLength: hasPackLengths ? packLengths[i] : 0,
+      );
+    }, growable: false);
+  }
+
+  static Int64List _reconstructPackOffsets({
+    required int count,
+    required int baseOffset,
+    required List<int> packLengths,
+    required List<int> excIndices,
+    required List<int> excGaps,
+  }) {
+    if (excIndices.length != excGaps.length) {
+      throw FormatException(
+        'ChunkPoolColumnsFb.exc_index length (${excIndices.length}) '
+        'does not match exc_gap length (${excGaps.length})',
+      );
+    }
+    final packOffsets = Int64List(count);
+    if (count == 0) return packOffsets;
+    packOffsets[0] = baseOffset;
+
+    var prevIdx = 0;
+    for (int k = 0; k < excIndices.length; k++) {
+      final idx = excIndices[k];
+      if (idx <= prevIdx || idx >= count) {
+        throw FormatException(
+          'ChunkPoolColumnsFb.exc_index[$k] ($idx) out of strictly increasing bounds 1..${count - 1}',
+        );
+      }
+      packOffsets[idx] = excGaps[k];
+      prevIdx = idx;
+    }
+
+    final hasPackLengths = packLengths.isNotEmpty;
+    for (int i = 1; i < count; i++) {
+      final prevLen = hasPackLengths ? packLengths[i - 1] : 0;
+      final nextOffset = packOffsets[i - 1] + prevLen + packOffsets[i];
+      if (nextOffset < 0) {
+        throw FormatException(
+          'ChunkPoolColumnsFb reconstructed negative packOffset ($nextOffset) at index $i',
+        );
+      }
+      packOffsets[i] = nextOffset;
+    }
+    return packOffsets;
   }
 
   static ManifestChunk _readChunkDef(fb.BufferContext bc, int offset) {

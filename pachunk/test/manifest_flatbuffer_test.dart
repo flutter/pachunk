@@ -9,11 +9,13 @@ import 'package:pachunk/src/cli/pack_cli_runner.dart';
 
 import 'package:pachunk/cas_storage.dart';
 import 'package:pachunk/ci/ci_manifest_builder.dart';
+import 'package:pachunk/common/flatbuffer_reader.dart';
 import 'package:pachunk/common/manifest_converter.dart';
 import 'package:pachunk/common/manifest_flatbuffer.dart';
 import 'package:pachunk/common/sample_release_generator.dart';
 import 'package:pachunk/common/schema.dart';
 import 'package:pachunk/manifest_model.dart';
+import 'package:pachunk/tri_path_dispatcher.dart';
 
 import 'helpers/client_reconstructor.dart';
 
@@ -544,6 +546,125 @@ void main() {
         () => ManifestFlatBuffer.deserialize(validBytes),
         throwsFormatException,
       );
+    });
+
+    test('9. ChunkPoolColumnsFb (S_col_gap_exc) sorts pool by packOffset, encodes sparse gaps, shrinks .fb/.fb.zst, and keeps legacy compatibility', () {
+      const cA = ManifestChunk(
+        hash: 'xxh128:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1',
+        size: 8192,
+        packOffset: 50000,
+        packLength: 3000,
+      );
+      const cB = ManifestChunk(
+        hash: 'xxh128:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2',
+        size: 16384,
+        packOffset: 1000,
+        packLength: 4000,
+      );
+      const cC = ManifestChunk(
+        hash: 'xxh128:ccccccccccccccccccccccccccccccc3',
+        size: 16384,
+        packOffset: 5000, // contiguous after cB (1000 + 4000 == 5000, gap == 0)
+        packLength: 6000,
+      );
+      const cD = ManifestChunk(
+        hash: 'xxh128:ddddddddddddddddddddddddddddddd4',
+        size: 4096,
+        packOffset:
+            11000, // contiguous after cC (5000 + 6000 == 11000, gap == 0)
+        packLength: 2500,
+      );
+
+      final manifest = ReleaseManifest(
+        releaseId: '3.50.0-col-gap-exc',
+        totalUncompressedSize: 45056,
+        artifacts: [
+          ManifestArtifact(
+            path: 'bin/a.bin',
+            routingType: 'cdc',
+            finalSize: 40960,
+            finalHash: 'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+            // Intentionally out-of-order relative to packOffset
+            chunks: const [cA, cB, cC],
+          ),
+          ManifestArtifact(
+            path: 'bin/b.so',
+            routingType: 'normalized_cdc',
+            finalSize: 4096,
+            finalHash: 'sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210',
+            chunks: const [cD],
+            normalization: NormalizationMetadata(
+              engine: 'zucchini-elf-x64',
+              skeletonSize: 4096,
+              skeletonHash: 'sha256:1111111111111111111111111111111111111111111111111111111111111111',
+              refsSize: 24576,
+              refsHash: 'xxh128:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeee5',
+              refsUrl: 'https://cdn.example/refs',
+              refsChunks: const [cA, cC],
+            ),
+          ),
+        ],
+      );
+
+      final colBytes = ManifestFlatBuffer.serialize(manifest);
+      final legBytes = ManifestFlatBuffer.serialize(
+        manifest,
+        useColumnarChunkPool: false,
+      );
+
+      // Verify field 13 (chunk_pool_columns) is populated and field 3 is absent in colBytes,
+      // with base_offset == 1000 and exactly 1 sparse gap exception at index 3 (50000 - (11000 + 2500) = 36500).
+      final bc = FlatBufferTableReader.createBoundedContext(
+        colBytes,
+        ManifestFlatBuffer.fileIdentifier,
+      );
+      final rootOff = bc.derefObject(0);
+      expect(FlatBufferTableReader.getTableOffset(bc, rootOff, 3), isNull);
+      final colsOff = FlatBufferTableReader.getTableOffset(bc, rootOff, 13);
+      expect(colsOff, isNotNull);
+      expect(FlatBufferTableReader.readUint64(bc, colsOff!, 3), equals(1000));
+      expect(
+        FlatBufferTableReader.readUint32Vector(bc, colsOff, 4),
+        equals([3]),
+      );
+      expect(
+        FlatBufferTableReader.readInt64Vector(bc, colsOff, 5),
+        equals([36500]),
+      );
+
+      // Both columnar and legacy encodings deserialize to identical manifests.
+      final fromCol = ManifestFlatBuffer.deserialize(colBytes);
+      final fromLeg = ManifestFlatBuffer.deserialize(legBytes);
+      for (final decoded in [fromCol, fromLeg]) {
+        final aChunks = decoded.artifacts[0].chunks!;
+        expect(aChunks.map((c) => c.hash).toList(), [
+          cA.hash,
+          cB.hash,
+          cC.hash,
+        ]);
+        expect(aChunks.map((c) => c.packOffset).toList(), [50000, 1000, 5000]);
+        expect(aChunks.map((c) => c.packLength).toList(), [3000, 4000, 6000]);
+
+        final bChunks = decoded.artifacts[1].chunks!;
+        expect(bChunks.single.hash, equals(cD.hash));
+        expect(bChunks.single.packOffset, equals(11000));
+        expect(bChunks.single.packLength, equals(2500));
+
+        final refs = decoded.artifacts[1].normalization!.refsChunks!;
+        expect(refs.map((c) => c.hash).toList(), [cA.hash, cC.hash]);
+        expect(refs.map((c) => c.packOffset).toList(), [50000, 5000]);
+      }
+
+      // Verify size reduction on the synthetic multi-file release manifest.
+      final builtColFb = ManifestFlatBuffer.serialize(builtManifest);
+      final builtLegFb = ManifestFlatBuffer.serialize(
+        builtManifest,
+        useColumnarChunkPool: false,
+      );
+      expect(builtColFb.length, lessThan(builtLegFb.length));
+      final builtColZst = TriPathDispatcher.compressZstd(builtColFb, level: 19);
+      final builtLegZst = TriPathDispatcher.compressZstd(builtLegFb, level: 19);
+      expect(builtColZst.length, lessThan(builtLegZst.length));
     });
   });
 }

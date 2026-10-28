@@ -107,6 +107,19 @@ table BuildMetadataFb {
   entries:[InfoEntry];
 }
 
+/// Packed columnar chunk pool sorted by pack_offset (with hash tie-breaker).
+/// Contiguous chunks in .pack satisfy:
+///   pack_offset[i] == pack_offset[i - 1] + pack_length[i - 1]
+/// Sparse gap exceptions (where gap != 0) are stored in (exc_index, exc_gap).
+table ChunkPoolColumnsFb {
+  hashes:[uint8];        // Concatenated 16-byte binary XXH3-128 digests (N * 16 bytes)
+  sizes:[uint32];        // Uncompressed chunk sizes in bytes (length N)
+  pack_lengths:[uint32]; // Compressed chunk byte lengths in .pack (length N; omitted if all 0)
+  base_offset:uint64;    // Starting byte offset of chunk 0 in .pack
+  exc_index:[uint32];    // Sorted indices i (1 <= i < N) where gap != 0
+  exc_gap:[int64];       // Signed byte gap at each corresponding exc_index entry
+}
+
 table ReleaseManifestFb {
   manifest_version:string;
   release_id:string;
@@ -121,6 +134,7 @@ table ReleaseManifestFb {
   engine_revision:string;
   upstream_artifacts:[UpstreamDownloadArtifact];
   build_metadata:BuildMetadataFb;
+  chunk_pool_columns:ChunkPoolColumnsFb;
 }
 
 root_type ReleaseManifestFb;
