@@ -27,6 +27,7 @@ import 'package:pachunk/common/schema.dart'
 import 'package:pachunk/common/tracing.dart';
 import 'package:pachunk/server/pack_server.dart';
 import 'package:pachunk/src/cli/exit_code.dart';
+import 'package:pachunk/src/cli/inspect_command.dart';
 import 'package:pachunk/tri_path_dispatcher.dart';
 
 export 'package:pachunk/ci/manifest_differ.dart';
@@ -1600,6 +1601,9 @@ class SchemaCommand extends Command<void> {
 
 /// Registers all packing & server commands onto [runner].
 void addPackCommands(CommandRunner<dynamic> runner) {
+  if (!runner.commands.containsKey('inspect')) {
+    runner.addCommand(InspectCommand());
+  }
   runner
     ..addCommand(SampleCommand())
     ..addCommand(BuildCommand())

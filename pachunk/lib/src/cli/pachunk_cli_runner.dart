@@ -24,6 +24,7 @@ const Set<String> _kPackSubcommands = {
   'server',
   'manifest',
   'diff',
+  'inspect',
   'sample',
   'generate-sample',
   'generate-samples',

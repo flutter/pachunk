@@ -24,6 +24,7 @@ import 'package:pachunk/common/tracing.dart';
 import 'package:pachunk/common/upstream_artifact_sizer.dart';
 import 'package:pachunk/manifest_model.dart';
 import 'package:pachunk/src/cli/exit_code.dart';
+import 'package:pachunk/src/cli/inspect_command.dart';
 
 export 'package:pachunk/src/cli/exit_code.dart';
 
@@ -63,7 +64,7 @@ const List<String> _kExplicitAbiFlagNames = [
   'android-abi',
 ];
 
-void _addComponentFilterOptions(ArgParser parser) {
+void addComponentFilterOptions(ArgParser parser) {
   parser
     ..addOption(
       'profile',
@@ -94,6 +95,9 @@ void _addComponentFilterOptions(ArgParser parser) {
     parser.addFlag(entry.key, help: entry.value, defaultsTo: false);
   }
 }
+
+void _addComponentFilterOptions(ArgParser parser) =>
+    addComponentFilterOptions(parser);
 
 void _addArchiveMismatchAndTraceFlags(
   ArgParser parser, {
@@ -146,6 +150,8 @@ void _addCoalesceGapOption(ArgParser parser) {
     );
 }
 
+void addCoalesceGapOption(ArgParser parser) => _addCoalesceGapOption(parser);
+
 /// Parses `--coalesce-gap`, defaulting to
 /// [PackDownloader.kDefaultCoalesceGapThreshold] when the command does not
 /// define or receive the option.
@@ -164,6 +170,8 @@ int _parseCoalesceGap(ArgResults? args) {
   }
   return parsed;
 }
+
+int parseCoalesceGap(ArgResults? args) => _parseCoalesceGap(args);
 
 /// Parses `--max-concurrent-requests`, defaulting to
 /// [PackDownloader.kDefaultMaxConcurrentRequests] when the command does not
@@ -382,6 +390,11 @@ ComponentFilter? _parseComponentFilter(
     pathFilter: pathFilter,
   );
 }
+
+ComponentFilter? parseComponentFilter(
+  ArgResults? args, {
+  Directory? targetDir,
+}) => _parseComponentFilter(args, targetDir: targetDir);
 
 ProjectProfile _resolveProjectProfile(
   ArgResults? args, {
@@ -1469,6 +1482,9 @@ class PrecacheSizeCommand extends Command<void> {
 
 /// Registers all client patching & CAS commands onto [runner].
 void addPatchCommands(CommandRunner<dynamic> runner) {
+  if (!runner.commands.containsKey('inspect')) {
+    runner.addCommand(InspectCommand());
+  }
   runner
     ..addCommand(DownloadCommand())
     ..addCommand(UpgradeCommand())
