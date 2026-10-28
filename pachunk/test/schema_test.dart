@@ -291,6 +291,86 @@ void main() {
         equals(FastCDC.defaultShift),
       );
     });
+
+    test('FastCdcConfig.namedProfiles exposes c4k, c8k, c12k, c16k, c24k, c32k and round-trips min/avg/max/masks', () {
+      const expectedKeys = [
+        't0',
+        'c32k',
+        'c24k',
+        'c16k',
+        'c12k',
+        'c8k',
+        'c4k',
+        'c2k',
+      ];
+      expect(FastCdcConfig.namedProfiles.keys, containsAll(expectedKeys));
+      expect(FastCdcConfig.c24k, equals(FastCdcConfig.t0));
+      expect(
+        FastCdcConfig.c12k,
+        equals(
+          const FastCdcConfig(
+            minSize: 3072,
+            avgSize: 10106,
+            maxSize: 49152,
+            maskS: 0xFFFF,
+            maskL: 0x0FFF,
+          ),
+        ),
+      );
+
+      for (final entry in FastCdcConfig.namedProfiles.entries) {
+        final cfg = entry.value;
+        expect(cfg.validationError, isNull, reason: entry.key);
+        final info = BuildInfoBlock.createDefault(fastCdcConfig: cfg);
+        expect(
+          FastCdcConfig.fromInfoBlock(info),
+          equals(cfg),
+          reason: '${entry.key} info_block round-trip',
+        );
+        final fbBytes = ManifestFlatBuffer.serialize(
+          ReleaseManifest(
+            manifestVersion: '2.0',
+            releaseId: '3.50.0-${entry.key}',
+            totalUncompressedSize: 0,
+            infoBlock: info,
+            artifacts: const [],
+          ),
+        );
+        final restored = ManifestFlatBuffer.deserialize(fbBytes);
+        expect(
+          FastCdcConfig.fromInfoBlock(restored.infoBlock),
+          equals(cfg),
+          reason: '${entry.key} FlatBuffer round-trip',
+        );
+      }
+    });
+
+    test('FastCdcConfig.fromInfoBlock with custom fallback handles unrecorded blocks and canonicalizes legacy t0 blocks', () {
+      const c8k = FastCdcConfig.c8k;
+
+      // 1. Returns fallback when infoBlock is null, empty, or lacks any fastcdc.* keys
+      expect(FastCdcConfig.fromInfoBlock(null, fallback: c8k), equals(c8k));
+      expect(FastCdcConfig.fromInfoBlock(const {}, fallback: c8k), equals(c8k));
+      expect(
+        FastCdcConfig.fromInfoBlock(const {'version': '1.0.0'}, fallback: c8k),
+        equals(c8k),
+      );
+
+      // 2. Legacy unstamped t0 block canonicalizes 0x7ff8/0x3ff8 to 0x7fff/0x0fff
+      // even when fallback is a non-t0 config (e.g. c8k)
+      final legacyT0 = FastCdcConfig.fromInfoBlock(const {
+        'fastcdc.min_size': '4096',
+        'fastcdc.avg_size': '32768',
+        'fastcdc.max_size': '262144',
+        'fastcdc.mask_s': '0x7ff8',
+        'fastcdc.mask_l': '0x3ff8',
+      }, fallback: c8k);
+      expect(legacyT0.maskS, equals(0x7fff));
+      expect(legacyT0.maskL, equals(0x0fff));
+      expect(legacyT0.minSize, equals(4096));
+      expect(legacyT0.avgSize, equals(32768));
+      expect(legacyT0.maxSize, equals(262144));
+    });
   });
 
   group('Path Double-Encoding', () {

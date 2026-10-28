@@ -17,6 +17,7 @@ import 'package:pachunk/client/zero_cas_engine.dart';
 import 'package:pachunk/common/archive_util.dart';
 import 'package:pachunk/common/component_filter.dart';
 import 'package:pachunk/common/project_profile.dart';
+import 'package:pachunk/common/schema.dart';
 import 'package:pachunk/manifest_model.dart';
 
 /// Constructs a synthetic valid 64-bit x86_64 ELF binary with `.text` relative
@@ -1018,6 +1019,82 @@ routing:
               as String;
       expect(genArtifactsDesc, contains('PACHUNK_TARGET_DIR'));
       expect(genArtifactsDesc, contains('PACHUNK_OUTPUT_PATH'));
+    });
+
+    test('YamlProfileSpec and YamlProjectProfile parse, resolve, and validate cdc_profile', () {
+      // 1. Valid cdc_profile resolves correctly to FastCdcConfig
+      for (final profileName in [
+        't0',
+        'c32k',
+        'c24k',
+        'c16k',
+        'c12k',
+        'c8k',
+        'c4k',
+        'c2k',
+      ]) {
+        final profile = YamlProjectProfile.fromYamlString('''
+id: test_$profileName
+name: Test $profileName
+cdc_profile: $profileName
+''');
+        final expected = FastCdcConfig.namedProfiles[profileName]!;
+        expect(profile.spec.cdcProfile, equals(profileName));
+        expect(profile.spec.fastCdcConfig, equals(expected));
+        expect(profile.defaultFastCdcConfig, equals(expected));
+      }
+
+      // 2. Omitted cdc_profile yields null
+      final defaultProfile = YamlProjectProfile.fromYamlString('''
+id: test_default
+name: Test Default
+''');
+      expect(defaultProfile.spec.cdcProfile, isNull);
+      expect(defaultProfile.spec.fastCdcConfig, isNull);
+      expect(defaultProfile.defaultFastCdcConfig, isNull);
+
+      // 3. ProjectProfile.flutter has cdc_profile: t0 in flutter_profile.yaml
+      expect(
+        ProjectProfile.flutter.defaultFastCdcConfig,
+        equals(FastCdcConfig.t0),
+      );
+
+      // 4. Invalid, empty, or non-string cdc_profile throws ParsedYamlException in fromYamlString
+      for (final bad in [
+        (
+          'invalid_profile_name',
+          'Unknown FastCDC profile "invalid_profile_name"',
+        ),
+        ('""', 'Unknown FastCDC profile ""'),
+        ('123', 'Unsupported value for "cdc_profile"'),
+      ]) {
+        expect(
+          () => YamlProjectProfile.fromYamlString('''
+id: bad_cdc
+name: Bad CDC Profile
+cdc_profile: ${bad.$1}
+''', sourcePath: '/tmp/bad_cdc.yaml'),
+          throwsA(
+            isA<ParsedYamlException>().having(
+              (e) => e.formattedMessage,
+              'formattedMessage',
+              allOf(contains(bad.$2), contains('line 3')),
+            ),
+          ),
+        );
+      }
+
+      // 5. Direct YamlProfileSpec throws ArgumentError on invalid profile
+      expect(
+        () => YamlProfileSpec(id: 'bad', cdcProfile: 'invalid_direct'),
+        throwsA(
+          isA<ArgumentError>().having(
+            (e) => e.name,
+            'name',
+            equals('cdcProfile'),
+          ),
+        ),
+      );
     });
 
     test('PachunkHome installs global schema, configures VS Code settings.json, and resolves ~/.pachunk/profiles/<name>.yaml', () {

@@ -14,6 +14,10 @@
       "type": "string",
       "description": "Optional upstream telemetry provider (`flutter_gcs_precache` or `null`)."
     },
+    "cdc_profile": {
+      "type": "string",
+      "description": "Optional default FastCDC chunking profile name (`t0`, `c32k`, `c24k`, `c16k`, `c12k`, `c8k`, `c4k`, `c2k`)."
+    },
     "detection": {
       "$ref": "#/$defs/YamlDetectionSection",
       "description": "Directory and manifest auto-detection markers."

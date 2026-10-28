@@ -310,7 +310,10 @@ class ManifestUpdater {
       existingManifest: existingManifest,
       oldHeader: oldHeader,
     );
-    final existingFastCdc = FastCdcConfig.fromInfoBlock(existingInfoBlock);
+    final existingFastCdc = FastCdcConfig.fromInfoBlock(
+      existingInfoBlock,
+      fallback: effectiveProfile.defaultFastCdcConfig ?? FastCdcConfig.t0,
+    );
     final resolvedFastCdc = fastCdcConfig ?? existingFastCdc;
     final fastCdcError = resolvedFastCdc.validationError;
     if (fastCdcError != null) {
@@ -374,6 +377,12 @@ class ManifestUpdater {
         effectiveCompression: effectiveCompression,
         zdict: dictInfo.zdict,
         fastCdcConfig: resolvedFastCdc,
+        projectProfile: effectiveProfile.id,
+        gitRevision:
+            existingManifest.engineRevision != null &&
+                existingManifest.engineRevision!.isNotEmpty
+            ? existingManifest.engineRevision
+            : null,
       );
 
       final targetPackPath = outputPackPath ?? packFile.path;
@@ -917,6 +926,8 @@ class ManifestUpdater {
     required CompressionLevel effectiveCompression,
     required Uint8List zdict,
     FastCdcConfig? fastCdcConfig,
+    String? projectProfile,
+    String? gitRevision,
   }) {
     final existingInfo = resolveExistingInfoBlock(
       existingManifest: existingManifest,
@@ -929,6 +940,18 @@ class ManifestUpdater {
       zipCompressionLevel: BuildInfoBlock.kCanonicalArchiveDeflateLevel,
       zstdDictSize: zdict.isNotEmpty ? zdict.length : 112_640,
       fastCdcConfig: resolvedFastCdc,
+      cdcProfile: resolvedFastCdc.profileName,
+      compressionPreset: effectiveCompression.name,
+      channel: existingInfo[BuildInfoBlock.kBuildChannel],
+      projectProfile:
+          projectProfile ?? existingInfo[BuildInfoBlock.kBuildProjectProfile],
+      gitRevision:
+          gitRevision ??
+          existingInfo[BuildInfoBlock.kBuildGitRevision] ??
+          (existingManifest.engineRevision != null &&
+                  existingManifest.engineRevision!.isNotEmpty
+              ? existingManifest.engineRevision
+              : null),
     );
     final preservedZstdVersion = zdict.isNotEmpty
         ? (oldHeader.infoBlock[BuildInfoBlock.kZstdVersion] ??

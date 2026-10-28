@@ -205,7 +205,9 @@ void _addFastCdcOptions(ArgParser parser) {
       allowedHelp: const {
         't0': '4096 / 32768 / 262144, 0x7fff / 0x0fff (~24 KiB mean; production default)',
         'c32k': '8192 / 26949 / 131072, 0x1ffff / 0x1fff (~34.6 KiB mean)',
+        'c24k': '4096 / 32768 / 262144, 0x7fff / 0x0fff (~24 KiB mean; alias for t0)',
         'c16k': '4096 / 13474 / 65536, 0xffff / 0x0fff (~17.3 KiB mean)',
+        'c12k': '3072 / 10106 / 49152, 0xffff / 0x0fff (~13.8 KiB mean)',
         'c8k': '2048 / 6737 / 32768, 0x7fff / 0x07ff (~8.6 KiB mean)',
         'c4k': '1024 / 3369 / 16384, 0x3fff / 0x03ff (~4.2 KiB mean)',
         'c2k': '512 / 1684 / 8192, 0x1fff / 0x01ff (~2.1 KiB mean)',
@@ -243,6 +245,13 @@ void _addFastCdcOptions(ArgParser parser) {
     );
 }
 
+bool _hasAnyFastCdcOption(ArgResults? args) {
+  if (args == null) return false;
+  return _kFastCdcOptionNames.any(
+    (name) => args.options.contains(name) && args.wasParsed(name),
+  );
+}
+
 /// Returns the FastCDC config selected by `--cdc-profile` plus any explicit
 /// `--cdc-*` overrides, or `null` when no `--cdc-*` flag was given.
 ///
@@ -253,18 +262,16 @@ FastCdcConfig? _parseFastCdcOptions(
   String usage = '',
   FastCdcConfig? baseConfig,
 ]) {
-  if (args == null ||
-      !_kFastCdcOptionNames.any(
-        (name) => args.options.contains(name) && args.wasParsed(name),
-      )) {
+  if (!_hasAnyFastCdcOption(args)) {
     return null;
   }
-  final base = args.wasParsed('cdc-profile')
-      ? FastCdcConfig.namedProfiles[args['cdc-profile'] as String]!
+  final nonNullArgs = args!;
+  final base = nonNullArgs.wasParsed('cdc-profile')
+      ? FastCdcConfig.namedProfiles[nonNullArgs['cdc-profile'] as String]!
       : (baseConfig ?? FastCdcConfig.t0);
   int? parseValue(String name) {
-    if (!args.wasParsed(name)) return null;
-    final raw = (args[name] as String?)?.trim() ?? '';
+    if (!nonNullArgs.wasParsed(name)) return null;
+    final raw = (nonNullArgs[name] as String?)?.trim() ?? '';
     final value = parseFlexibleInt(raw);
     if (value == null || value < 0) {
       throw UsageException(
@@ -545,6 +552,30 @@ String _resolveUpdateVersion(
   return '1.0.0';
 }
 
+FastCdcConfig? _resolveUpdateFastCdcOptions(
+  ArgResults? args,
+  File manifestFile,
+  File packFile,
+  ProjectProfile profile, [
+  String usage = '',
+]) {
+  if (!_hasAnyFastCdcOption(args)) return null;
+  var baseFastCdc = profile.defaultFastCdcConfig ?? FastCdcConfig.t0;
+  if (!args!.wasParsed('cdc-profile')) {
+    final existingManifest = ManifestConverter.load(manifestFile.path);
+    final oldHeader = PackfileReader.readHeaderFromFileSync(packFile);
+    final existingInfo = ManifestUpdater.resolveExistingInfoBlock(
+      existingManifest: existingManifest,
+      oldHeader: oldHeader,
+    );
+    baseFastCdc = FastCdcConfig.fromInfoBlock(
+      existingInfo,
+      fallback: baseFastCdc,
+    );
+  }
+  return _parseFastCdcOptions(args, usage, baseFastCdc);
+}
+
 Future<void> _runIncrementalUpdate({
   required ArgResults? argResults,
   required List<String> rest,
@@ -570,29 +601,6 @@ Future<void> _runIncrementalUpdate({
     p.join(targetDir.path, '$version.pack'),
   ], 'Packfile');
 
-  FastCdcConfig? existingFastCdc;
-  if (argResults != null &&
-      _kFastCdcOptionNames.any(
-        (name) =>
-            argResults.options.contains(name) && argResults.wasParsed(name),
-      ) &&
-      !argResults.wasParsed('cdc-profile')) {
-    final existingManifest = ManifestConverter.load(manifestFile.path);
-    final oldHeader = PackfileReader.readHeaderFromFileSync(packFile);
-    final existingInfoBlock = ManifestUpdater.resolveExistingInfoBlock(
-      existingManifest: existingManifest,
-      oldHeader: oldHeader,
-    );
-    existingFastCdc = FastCdcConfig.fromInfoBlock(existingInfoBlock);
-  }
-  // Only an explicit --cdc-* flag overrides the release's recorded config;
-  // partial --cdc-* overrides inherit unspecified fields from existingFastCdc.
-  final fastCdcOverride = _parseFastCdcOptions(
-    argResults,
-    usage,
-    existingFastCdc,
-  );
-
   final (addDirectories, addFiles) = _collectUpdateAdditions(argResults, rest);
   final removeOptions = argResults?['remove'] as List<String>? ?? const [];
   final compact = argResults?['compact'] as bool? ?? false;
@@ -612,6 +620,14 @@ Future<void> _runIncrementalUpdate({
             ? ProjectProfile.detectForDirectory(firstAddDir)
             : ProjectProfile.flutter)
       : ProjectProfile.byId(profileOpt, sourceDir: firstAddDir);
+
+  final fastCdcOverride = _resolveUpdateFastCdcOptions(
+    argResults,
+    manifestFile,
+    packFile,
+    profile,
+    usage,
+  );
 
   await _withCasAndProgress(
     argResults: argResults,
@@ -691,13 +707,15 @@ class _BuildPipelineConfig {
 
   factory _BuildPipelineConfig.fromArgs(ArgResults? args, Directory sdkDir) {
     final trim = args?['trim'] as bool? ?? false;
-    final fastCdcConfig = _parseFastCdcOptions(args) ?? FastCdcConfig.t0;
     final profileOpt = args?['profile'] as String? ?? 'auto';
     final profile = profileOpt == 'auto'
         ? (trim
               ? ProjectProfile.flutter
               : ProjectProfile.detectForDirectory(sdkDir))
         : ProjectProfile.byId(profileOpt, sourceDir: sdkDir);
+    final defaultFastCdc = profile.defaultFastCdcConfig ?? FastCdcConfig.t0;
+    final fastCdcConfig =
+        _parseFastCdcOptions(args, '', defaultFastCdc) ?? defaultFastCdc;
     final channel = _parseChannelOption(args);
     final defaultCompression = (channel == 'stable' || channel == 'beta')
         ? 'balanced'

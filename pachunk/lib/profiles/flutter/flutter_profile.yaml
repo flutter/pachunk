@@ -15,6 +15,7 @@
 id: flutter
 name: Flutter SDK Profile
 upstream_telemetry: flutter_gcs_precache
+cdc_profile: t0
 
 detection:
   root_markers:

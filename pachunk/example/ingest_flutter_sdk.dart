@@ -145,7 +145,16 @@ ArgParser _buildArgParser() {
     ..addOption(
       'cdc-profile',
       valueHelp: 'PROFILE',
-      allowed: const ['t0', 'c32k', 'c16k', 'c8k', 'c4k', 'c2k'],
+      allowed: const [
+        't0',
+        'c32k',
+        'c24k',
+        'c16k',
+        'c12k',
+        'c8k',
+        'c4k',
+        'c2k',
+      ],
       help:
           'FastCDC chunking profile forwarded to pachunk_pack '
           '(default: t0, the production ~24 KiB mean).',

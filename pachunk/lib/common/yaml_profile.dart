@@ -935,6 +935,13 @@ class YamlProfileSpec {
   /// Optional upstream telemetry provider (`flutter_gcs_precache` or `null`).
   final String? upstreamTelemetry;
 
+  /// Optional default FastCDC chunking profile name (`t0`, `c32k`, `c24k`, `c16k`, `c12k`, `c8k`, `c4k`, `c2k`).
+  final String? cdcProfile;
+
+  /// Resolved [FastCdcConfig] for [cdcProfile], or `null` when [cdcProfile] is omitted.
+  @JsonKey(includeFromJson: false, includeToJson: false)
+  final FastCdcConfig? fastCdcConfig;
+
   /// Directory and manifest auto-detection markers.
   final YamlDetectionSection detection;
 
@@ -969,6 +976,7 @@ class YamlProfileSpec {
     required this.id,
     String? name,
     this.upstreamTelemetry,
+    this.cdcProfile,
     YamlDetectionSection? detection,
     YamlPathsSection? paths,
     YamlRoutingSection? routing,
@@ -980,12 +988,27 @@ class YamlProfileSpec {
     YamlTrimMutationsSection? trimMutations,
     this.generatedArtifacts = const [],
   }) : name = name ?? id,
+       fastCdcConfig = _resolveCdcProfile(cdcProfile),
        detection = detection ?? const YamlDetectionSection(),
        paths = paths ?? YamlPathsSection(),
        routing = routing ?? YamlRoutingSection(),
        filterOverrides = filterOverrides ?? YamlFilterOverridesSection(),
        filters = filters ?? YamlFiltersSection(),
        trimMutations = trimMutations ?? const YamlTrimMutationsSection();
+
+  static FastCdcConfig? _resolveCdcProfile(String? cdcProfile) {
+    if (cdcProfile == null) return null;
+    final config = FastCdcConfig.namedProfiles[cdcProfile];
+    if (config == null) {
+      throw ArgumentError.value(
+        cdcProfile,
+        'cdcProfile',
+        'Unknown FastCDC profile "$cdcProfile". Allowed profiles: '
+            '${FastCdcConfig.namedProfiles.keys.join(', ')}.',
+      );
+    }
+    return config;
+  }
 
   factory YamlProfileSpec.fromJson(Map<dynamic, dynamic> json) =>
       _$YamlProfileSpecFromJson(json);
@@ -2255,6 +2278,9 @@ class YamlProjectProfile extends ProjectProfile {
   final YamlProfileSpec? _spec;
 
   YamlProfileSpec get spec => _spec!;
+
+  @override
+  FastCdcConfig? get defaultFastCdcConfig => spec.fastCdcConfig;
 
   YamlProjectProfile._(
     YamlProfileSpec this._spec,

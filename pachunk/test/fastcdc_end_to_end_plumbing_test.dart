@@ -824,6 +824,7 @@ void main() {
               'manifest_9.9.9.fb.zst',
             ),
             zstdLevel: requested,
+            sharded: false,
           );
           final fb = File(written.fbPath).readAsBytesSync();
           final zst = File(written.fbZstPath).readAsBytesSync();
@@ -2043,6 +2044,472 @@ void main() {
       }
       expect(await dryRun(const []), isNot(contains('--cdc-')));
     });
+
+    group(
+      'Track 1: Top-Level YAML cdc_profile & FastCDC Precedence Plumbing',
+      () {
+        File writeYamlProfile(
+          Directory dir, {
+          required String id,
+          String? cdcProfile,
+        }) {
+          final file = File(p.join(dir.path, '$id.yaml'))
+            ..createSync(recursive: true);
+          file.writeAsStringSync('''
+id: $id
+name: Custom $id Profile
+${cdcProfile != null ? 'cdc_profile: $cdcProfile' : ''}
+''');
+          return file;
+        }
+
+        test('CiManifestBuilder with custom YAML profile cdc_profile: c8k uses c8k when fastCdcConfig is omitted', () async {
+          final dir = _tempDir('cdc_track1_ci_');
+          final profileFile = writeYamlProfile(
+            dir,
+            id: 'custom_c8k',
+            cdcProfile: 'c8k',
+          );
+          final profile = YamlProjectProfile.fromFile(profileFile);
+          expect(profile.defaultFastCdcConfig, equals(_c8k));
+
+          final sdk = Directory(p.join(dir.path, 'sdk'));
+          final data = _randomBytes(128 * 1024, 71);
+          _writeTree(sdk, {'lib/data.bin': data});
+
+          final builder = CiManifestBuilder(
+            casPool: CasPool(Directory(p.join(dir.path, 'cas'))),
+            profile: profile,
+          );
+          expect(builder.fastCdcConfig, equals(_c8k));
+
+          final built = await _build(
+            builder,
+            sdk,
+            '1.0.0',
+            Directory(p.join(dir.path, 'out')),
+          );
+
+          _expectFastCdcInfo(
+            built.manifest.infoBlock,
+            _c8kInfoBlock,
+            'manifest',
+          );
+          final header = PackfileReader.readHeaderFromFileSync(built.packFile);
+          _expectFastCdcInfo(header.infoBlock, _c8kInfoBlock, '.pack header');
+          expect(
+            _sizes(_artifact(built.manifest, 'lib/data.bin').chunks),
+            _cdcSizes(data, _c8k),
+          );
+
+          // Explicit fastCdcConfig parameter on CiManifestBuilder overrides the YAML profile
+          final c4kBuilder = CiManifestBuilder(
+            casPool: CasPool(Directory(p.join(dir.path, 'cas_c4k'))),
+            profile: profile,
+            fastCdcConfig: FastCdcConfig.c4k,
+          );
+          expect(c4kBuilder.fastCdcConfig, equals(FastCdcConfig.c4k));
+          final builtC4k = await _build(
+            c4kBuilder,
+            sdk,
+            '2.0.0',
+            Directory(p.join(dir.path, 'out_c4k')),
+          );
+          final c4kEntries = FastCdcConfig.c4k.toInfoBlockEntries();
+          _expectFastCdcInfo(
+            builtC4k.manifest.infoBlock,
+            c4kEntries,
+            'manifest c4k',
+          );
+          expect(
+            _sizes(_artifact(builtC4k.manifest, 'lib/data.bin').chunks),
+            _cdcSizes(data, FastCdcConfig.c4k),
+          );
+        });
+
+        test('CLI build with --profile <c8k_profile.yaml> and no --cdc-* flags uses FastCdcConfig.c8k', () async {
+          final dir = _tempDir('cdc_track1_build_c8k_');
+          final profileFile = writeYamlProfile(
+            dir,
+            id: 'c8k_prof',
+            cdcProfile: 'c8k',
+          );
+          final sdk = cliSdk(dir);
+          final manifestPath = p.join(dir.path, 'out', 'manifest_1.0.0.fb.zst');
+          final packPath = p.join(dir.path, 'out', '1.0.0.pack');
+          final runner = CommandRunner<void>('pachunk_pack', 'test')
+            ..addCommand(BuildCommand());
+          await runner.run([
+            'build',
+            '1.0.0',
+            sdk.path,
+            manifestPath,
+            '-p',
+            packPath,
+            '--profile',
+            profileFile.path,
+            '--cas-pool',
+            p.join(dir.path, 'cas'),
+          ]);
+
+          final m = ManifestConverter.load(manifestPath);
+          _expectFastCdcInfo(m.infoBlock, _c8kInfoBlock, 'manifest');
+          final header = PackfileReader.readHeaderFromFileSync(File(packPath));
+          _expectFastCdcInfo(header.infoBlock, _c8kInfoBlock, '.pack header');
+          expect(
+            _sizes(_artifact(m, 'lib/data.bin').chunks),
+            _cdcSizes(cliData(), _c8k),
+          );
+        });
+
+        test('CLI build with --profile <c8k_profile.yaml> --cdc-profile c4k overrides YAML profile with c4k', () async {
+          final dir = _tempDir('cdc_track1_build_override_');
+          final profileFile = writeYamlProfile(
+            dir,
+            id: 'c8k_prof',
+            cdcProfile: 'c8k',
+          );
+          final sdk = cliSdk(dir);
+          final manifestPath = p.join(dir.path, 'out', 'manifest_1.0.0.fb.zst');
+          final packPath = p.join(dir.path, 'out', '1.0.0.pack');
+          final runner = CommandRunner<void>('pachunk_pack', 'test')
+            ..addCommand(BuildCommand());
+          await runner.run([
+            'build',
+            '1.0.0',
+            sdk.path,
+            manifestPath,
+            '-p',
+            packPath,
+            '--profile',
+            profileFile.path,
+            '--cdc-profile',
+            'c4k',
+            '--cas-pool',
+            p.join(dir.path, 'cas'),
+          ]);
+
+          final m = ManifestConverter.load(manifestPath);
+          final c4k = FastCdcConfig.c4k;
+          final c4kEntries = c4k.toInfoBlockEntries();
+          _expectFastCdcInfo(m.infoBlock, c4kEntries, 'manifest');
+          final header = PackfileReader.readHeaderFromFileSync(File(packPath));
+          _expectFastCdcInfo(header.infoBlock, c4kEntries, '.pack header');
+          expect(
+            _sizes(_artifact(m, 'lib/data.bin').chunks),
+            _cdcSizes(cliData(), c4k),
+          );
+        });
+
+        test('CLI build with --profile <c8k_profile.yaml> --cdc-max 65536 inherits c8k and overrides only max', () async {
+          final dir = _tempDir('cdc_track1_build_partial_');
+          final profileFile = writeYamlProfile(
+            dir,
+            id: 'c8k_prof',
+            cdcProfile: 'c8k',
+          );
+          final sdk = cliSdk(dir);
+          final manifestPath = p.join(dir.path, 'out', 'manifest_1.0.0.fb.zst');
+          final packPath = p.join(dir.path, 'out', '1.0.0.pack');
+          final runner = CommandRunner<void>('pachunk_pack', 'test')
+            ..addCommand(BuildCommand());
+          await runner.run([
+            'build',
+            '1.0.0',
+            sdk.path,
+            manifestPath,
+            '-p',
+            packPath,
+            '--profile',
+            profileFile.path,
+            '--cdc-max',
+            '65536',
+            '--cas-pool',
+            p.join(dir.path, 'cas'),
+          ]);
+
+          final m = ManifestConverter.load(manifestPath);
+          expect(m.infoBlock['fastcdc.min_size'], '2048');
+          expect(m.infoBlock['fastcdc.avg_size'], '6737');
+          expect(m.infoBlock['fastcdc.max_size'], '65536');
+          expect(m.infoBlock['fastcdc.mask_s'], '0x7fff');
+          expect(m.infoBlock['fastcdc.mask_l'], '0x07ff');
+          expect(m.infoBlock['fastcdc.shift'], '16');
+
+          const expectedConfig = FastCdcConfig(
+            minSize: 2048,
+            avgSize: 6737,
+            maxSize: 65536,
+            maskS: 0x7fff,
+            maskL: 0x07ff,
+            shift: 16,
+          );
+          expect(
+            _sizes(_artifact(m, 'lib/data.bin').chunks),
+            _cdcSizes(cliData(), expectedConfig),
+          );
+        });
+
+        test('ManifestUpdater and CLI update precedence: existing release config preserved, unrecorded falls back to profile, CLI overrides both', () async {
+          final dir = _tempDir('cdc_track1_update_precedence_');
+          final c8kProfileFile = writeYamlProfile(
+            dir,
+            id: 'c8k_prof',
+            cdcProfile: 'c8k',
+          );
+
+          final sdk = Directory(p.join(dir.path, 'sdk'));
+          _writeTree(sdk, {'lib/base.bin': _randomBytes(128 * 1024, 88)});
+
+          // Build base release v1 with c16k
+          final v1 = await _build(
+            _builder(
+              CasPool(Directory(p.join(dir.path, 'cas_build'))),
+              fastCdcConfig: FastCdcConfig.c16k,
+            ),
+            sdk,
+            '1.0.0',
+            Directory(p.join(dir.path, 'out')),
+          );
+
+          final extra = Directory(p.join(dir.path, 'extra'));
+          final payload = _randomBytes(200 * 1024, 89);
+          _writeTree(extra, {'payload.bin': payload});
+
+          final runner = CommandRunner<void>('pachunk_pack', 'test')
+            ..addCommand(UpdateCommand());
+
+          // 1. Existing release with recorded info_block (c16k) updated with a c8k YAML profile
+          // and no --cdc-* flags PRESERVES the existing release's c16k config.
+          await runner.run([
+            'update',
+            '1.0.0',
+            '--manifest',
+            v1.manifestFile.path,
+            '--pack',
+            v1.packFile.path,
+            '--add-dir',
+            extra.path,
+            '--prefix',
+            'extra_c16k',
+            '--profile',
+            c8kProfileFile.path,
+            '--cas-pool',
+            p.join(dir.path, 'cas'),
+          ]);
+
+          final mPreserved = ManifestConverter.load(v1.manifestFile.path);
+          final c16kEntries = FastCdcConfig.c16k.toInfoBlockEntries();
+          _expectFastCdcInfo(
+            mPreserved.infoBlock,
+            c16kEntries,
+            'manifest after update',
+          );
+          final headerPreserved = PackfileReader.readHeaderFromFileSync(
+            v1.packFile,
+          );
+          _expectFastCdcInfo(
+            headerPreserved.infoBlock,
+            c16kEntries,
+            '.pack header after update',
+          );
+          expect(
+            _sizes(_artifact(mPreserved, 'extra_c16k/payload.bin').chunks),
+            _cdcSizes(payload, FastCdcConfig.c16k),
+          );
+
+          // 2. Existing release with UNRECORDED fastcdc.* keys updated with a c8k YAML profile
+          // and no --cdc-* flags falls back to profile's FastCdcConfig.c8k.
+          final sdkUnrec = Directory(p.join(dir.path, 'sdk_unrec'));
+          _writeTree(sdkUnrec, {'lib/base.bin': _randomBytes(128 * 1024, 77)});
+          final unrec = await _build(
+            _builder(CasPool(Directory(p.join(dir.path, 'cas_unrec')))),
+            sdkUnrec,
+            '2.0.0',
+            Directory(p.join(dir.path, 'out_unrec')),
+          );
+
+          final mUnrecBefore = ManifestConverter.load(unrec.manifestFile.path);
+          final unrecInfo = Map<String, String>.from(mUnrecBefore.infoBlock)
+            ..removeWhere((k, _) => k.startsWith('fastcdc.'));
+          ManifestPipelineCore.writeManifestAtomically(
+            manifest: ReleaseManifest(
+              manifestVersion: mUnrecBefore.manifestVersion,
+              releaseId: mUnrecBefore.releaseId,
+              totalUncompressedSize: mUnrecBefore.totalUncompressedSize,
+              artifacts: mUnrecBefore.artifacts,
+              dictHash: mUnrecBefore.dictHash,
+              dictSize: mUnrecBefore.dictSize,
+              packUrl: mUnrecBefore.packUrl,
+              dictOffset: mUnrecBefore.dictOffset,
+              dictLength: mUnrecBefore.dictLength,
+              engineRevision: mUnrecBefore.engineRevision,
+              upstreamArtifacts: mUnrecBefore.upstreamArtifacts,
+              sourcePackages: mUnrecBefore.sourcePackages,
+              infoBlock: unrecInfo,
+            ),
+            requestedPath: unrec.manifestFile.path,
+            zstdLevel: 3,
+          );
+
+          final oldHeaderUnrec = PackfileReader.readHeaderFromFileSync(
+            unrec.packFile,
+          );
+          final packWriterUnrec = PackfileWriter(infoBlock: unrecInfo);
+          final rafUnrec = unrec.packFile.openSync();
+          try {
+            for (final entry in oldHeaderUnrec.entries) {
+              rafUnrec.setPositionSync(entry.offset);
+              final comp = rafUnrec.readSync(entry.length);
+              packWriterUnrec.addChunk(
+                entry.hashBlob,
+                null,
+                compressedData: comp,
+              );
+            }
+          } finally {
+            rafUnrec.closeSync();
+          }
+          packWriterUnrec.writeToSync(unrec.packFile);
+
+          final extraUnrec = Directory(p.join(dir.path, 'extra_unrec'));
+          final payloadUnrec = _randomBytes(200 * 1024, 91);
+          _writeTree(extraUnrec, {'payload.bin': payloadUnrec});
+
+          await runner.run([
+            'update',
+            '2.0.0',
+            '--manifest',
+            unrec.manifestFile.path,
+            '--pack',
+            unrec.packFile.path,
+            '--add-dir',
+            extraUnrec.path,
+            '--prefix',
+            'extra_unrec',
+            '--profile',
+            c8kProfileFile.path,
+            '--cas-pool',
+            p.join(dir.path, 'cas_unrec_update'),
+          ]);
+
+          final mUnrecUpdated = ManifestConverter.load(unrec.manifestFile.path);
+          _expectFastCdcInfo(
+            mUnrecUpdated.infoBlock,
+            _c8kInfoBlock,
+            'manifest after unrecorded update with c8k profile',
+          );
+          final headerUnrecUpdated = PackfileReader.readHeaderFromFileSync(
+            unrec.packFile,
+          );
+          _expectFastCdcInfo(
+            headerUnrecUpdated.infoBlock,
+            _c8kInfoBlock,
+            '.pack header after unrecorded update with c8k profile',
+          );
+          expect(
+            _sizes(_artifact(mUnrecUpdated, 'extra_unrec/payload.bin').chunks),
+            _cdcSizes(payloadUnrec, FastCdcConfig.c8k),
+          );
+
+          // 2b. Partial --cdc-max override on c16k release inherits c16k base parameters
+          // (not c8k from profile), updating only maxSize.
+          final extraPartial = Directory(p.join(dir.path, 'extra_partial'));
+          final payloadPartial = _randomBytes(200 * 1024, 92);
+          _writeTree(extraPartial, {'payload.bin': payloadPartial});
+
+          await runner.run([
+            'update',
+            '1.0.0',
+            '--manifest',
+            v1.manifestFile.path,
+            '--pack',
+            v1.packFile.path,
+            '--add-dir',
+            extraPartial.path,
+            '--prefix',
+            'extra_partial',
+            '--profile',
+            c8kProfileFile.path,
+            '--cdc-max',
+            '131072',
+            '--cas-pool',
+            p.join(dir.path, 'cas_partial'),
+          ]);
+
+          final mPartial = ManifestConverter.load(v1.manifestFile.path);
+          const expectedPartial = FastCdcConfig(
+            minSize: 4096,
+            avgSize: 13474,
+            maxSize: 131072,
+            maskS: 0xffff,
+            maskL: 0x0fff,
+            shift: 16,
+          );
+          final expectedPartialEntries = expectedPartial.toInfoBlockEntries();
+          _expectFastCdcInfo(
+            mPartial.infoBlock,
+            expectedPartialEntries,
+            'manifest after partial update override',
+          );
+          final headerPartial = PackfileReader.readHeaderFromFileSync(
+            v1.packFile,
+          );
+          _expectFastCdcInfo(
+            headerPartial.infoBlock,
+            expectedPartialEntries,
+            '.pack header after partial update override',
+          );
+          expect(
+            _sizes(_artifact(mPartial, 'extra_partial/payload.bin').chunks),
+            _cdcSizes(payloadPartial, expectedPartial),
+          );
+
+          // 3. Explicit CLI --cdc-profile c4k on update overrides both recorded info_block and YAML profile.
+          final extraC4k = Directory(p.join(dir.path, 'extra_c4k'));
+          final payloadC4k = _randomBytes(200 * 1024, 93);
+          _writeTree(extraC4k, {'payload.bin': payloadC4k});
+
+          await runner.run([
+            'update',
+            '1.0.0',
+            '--manifest',
+            v1.manifestFile.path,
+            '--pack',
+            v1.packFile.path,
+            '--add-dir',
+            extraC4k.path,
+            '--prefix',
+            'extra_c4k',
+            '--profile',
+            c8kProfileFile.path,
+            '--cdc-profile',
+            'c4k',
+            '--cas-pool',
+            p.join(dir.path, 'cas_c4k'),
+          ]);
+
+          final mOverridden = ManifestConverter.load(v1.manifestFile.path);
+          final c4k = FastCdcConfig.c4k;
+          final c4kEntries = c4k.toInfoBlockEntries();
+          _expectFastCdcInfo(
+            mOverridden.infoBlock,
+            c4kEntries,
+            'manifest after explicit c4k update',
+          );
+          final headerC4k = PackfileReader.readHeaderFromFileSync(v1.packFile);
+          _expectFastCdcInfo(
+            headerC4k.infoBlock,
+            c4kEntries,
+            '.pack header after explicit c4k update',
+          );
+          expect(
+            _sizes(_artifact(mOverridden, 'extra_c4k/payload.bin').chunks),
+            _cdcSizes(payloadC4k, c4k),
+          );
+        });
+      },
+    );
   });
 
   group(

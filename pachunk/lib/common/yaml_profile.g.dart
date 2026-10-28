@@ -910,6 +910,7 @@ YamlProfileSpec _$YamlProfileSpecFromJson(Map json) => $checkedCreate(
         'id',
         'name',
         'upstream_telemetry',
+        'cdc_profile',
         'detection',
         'paths',
         'routing',
@@ -929,6 +930,7 @@ YamlProfileSpec _$YamlProfileSpecFromJson(Map json) => $checkedCreate(
         'upstream_telemetry',
         (v) => v as String?,
       ),
+      cdcProfile: $checkedConvert('cdc_profile', (v) => v as String?),
       detection: $checkedConvert(
         'detection',
         (v) => v == null ? null : YamlDetectionSection.fromJson(v as Map),
@@ -990,6 +992,7 @@ YamlProfileSpec _$YamlProfileSpecFromJson(Map json) => $checkedCreate(
   },
   fieldKeyMap: const {
     'upstreamTelemetry': 'upstream_telemetry',
+    'cdcProfile': 'cdc_profile',
     'stagingRewrites': 'staging_rewrites',
     'canonicalDedupRules': 'canonical_dedup_rules',
     'filterOverrides': 'filter_overrides',
@@ -1004,6 +1007,7 @@ Map<String, dynamic> _$YamlProfileSpecToJson(YamlProfileSpec instance) =>
       'id': instance.id,
       'name': instance.name,
       'upstream_telemetry': instance.upstreamTelemetry,
+      'cdc_profile': instance.cdcProfile,
       'detection': instance.detection,
       'paths': instance.paths,
       'routing': instance.routing,
@@ -1031,6 +1035,10 @@ const _$YamlProfileSpecJsonSchema = {
     'upstream_telemetry': {
       'type': 'string',
       'description': 'Optional upstream telemetry provider (`flutter_gcs_precache` or `null`).',
+    },
+    'cdc_profile': {
+      'type': 'string',
+      'description': 'Optional default FastCDC chunking profile name (`t0`, `c32k`, `c24k`, `c16k`, `c12k`, `c8k`, `c4k`, `c2k`).',
     },
     'detection': {
       r'$ref': r'#/$defs/YamlDetectionSection',

@@ -439,6 +439,11 @@ class ProjectProfile {
     required this.clientHooks,
   });
 
+  /// Optional default FastCDC chunking configuration declared by this profile.
+  ///
+  /// When `null`, callers fall back to [FastCdcConfig.t0].
+  FastCdcConfig? get defaultFastCdcConfig => null;
+
   /// Zero-config Pachunk profile suitable for any project or `<host>-<arch>` directory tree.
   static const ProjectProfile pachunk = PachunkProjectProfile();
 

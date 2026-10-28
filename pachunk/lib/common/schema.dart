@@ -857,6 +857,12 @@ class BuildInfoBlock {
   static const String kZstdDictSize = 'zstd.dict_size';
   static const String kHashChunk = 'hash.chunk';
   static const String kHashFile = 'hash.file';
+  static const String kBuildCdcProfile = 'build.cdc_profile';
+  static const String kBuildCompressionPreset = 'build.compression_preset';
+  static const String kBuildProjectProfile = 'build.project_profile';
+  static const String kBuildGitRevision = 'build.git_revision';
+  static const String kBuildCreatedAtUtc = 'build.created_at_utc';
+  static const String kBuildChannel = 'build.channel';
 
   /// libdeflate level that every unrolled `.jar` / `.zip` archive is
   /// canonically re-deflated at, whatever the build's compression profile.
@@ -867,6 +873,36 @@ class BuildInfoBlock {
   /// (for example between `fast` master and `balanced` stable builds), and
   /// deployed clients keep verifying.
   static const int kCanonicalArchiveDeflateLevel = 9;
+
+  /// Infers the compression preset name from [zstdChunkLevel].
+  static String inferCompressionPreset(int zstdChunkLevel) {
+    if (zstdChunkLevel <= 9) return 'fast';
+    if (zstdChunkLevel <= 18) return 'balanced';
+    return 'ultra';
+  }
+
+  static void _applyFastCdcOverrides(
+    Map<String, String> map, {
+    String? gearSeed,
+    int? minSize,
+    int? avgSize,
+    int? maxSize,
+    String? maskS,
+    String? maskL,
+    int? shift,
+    int? pdbPageSize,
+    Map<String, String>? overrides,
+  }) {
+    if (gearSeed != null) map[kFastCdcGearSeed] = gearSeed;
+    if (minSize != null) map[kFastCdcMinSize] = '$minSize';
+    if (avgSize != null) map[kFastCdcAvgSize] = '$avgSize';
+    if (maxSize != null) map[kFastCdcMaxSize] = '$maxSize';
+    if (maskS != null) map[kFastCdcMaskS] = maskS;
+    if (maskL != null) map[kFastCdcMaskL] = maskL;
+    if (shift != null) map[kFastCdcShift] = '$shift';
+    if (pdbPageSize != null) map[kFastCdcPdbPageSize] = '$pdbPageSize';
+    if (overrides != null && overrides.isNotEmpty) map.addAll(overrides);
+  }
 
   /// Constructs the canonical build info-block map for a CI build or packfile.
   ///
@@ -884,6 +920,12 @@ class BuildInfoBlock {
     int zipCompressionLevel = kCanonicalArchiveDeflateLevel,
     int zstdDictSize = 112640,
     FastCdcConfig? fastCdcConfig,
+    String? cdcProfile,
+    String? compressionPreset,
+    String? projectProfile,
+    String? gitRevision,
+    String? channel,
+    DateTime? createdAtUtc,
     int? fastCdcMinSize,
     int? fastCdcAvgSize,
     int? fastCdcMaxSize,
@@ -905,6 +947,15 @@ class BuildInfoBlock {
         );
     final map = <String, String>{
       ...fastCdc.toInfoBlockEntries(),
+      kBuildCompressionPreset:
+          compressionPreset ?? inferCompressionPreset(zstdChunkLevel),
+      if (projectProfile != null && projectProfile.isNotEmpty)
+        kBuildProjectProfile: projectProfile,
+      if (gitRevision != null && gitRevision.isNotEmpty)
+        kBuildGitRevision: gitRevision,
+      if (channel != null && channel.isNotEmpty) kBuildChannel: channel,
+      if (createdAtUtc != null)
+        kBuildCreatedAtUtc: createdAtUtc.toUtc().toIso8601String(),
       kLibdeflateVersion: libdeflateVersion ?? LibdeflateFfi.version,
       kZipCompressionLevel: '$zipCompressionLevel',
       kZipCanonicalSpec: 'v1',
@@ -919,19 +970,22 @@ class BuildInfoBlock {
       kHashChunk: 'xxh3-128',
       kHashFile: 'sha256',
     };
-    if (fastCdcGearSeed != null) map[kFastCdcGearSeed] = fastCdcGearSeed;
-    if (fastCdcMinSize != null) map[kFastCdcMinSize] = '$fastCdcMinSize';
-    if (fastCdcAvgSize != null) map[kFastCdcAvgSize] = '$fastCdcAvgSize';
-    if (fastCdcMaxSize != null) map[kFastCdcMaxSize] = '$fastCdcMaxSize';
-    if (fastCdcMaskS != null) map[kFastCdcMaskS] = fastCdcMaskS;
-    if (fastCdcMaskL != null) map[kFastCdcMaskL] = fastCdcMaskL;
-    if (fastCdcShift != null) map[kFastCdcShift] = '$fastCdcShift';
-    if (fastCdcPdbPageSize != null) {
-      map[kFastCdcPdbPageSize] = '$fastCdcPdbPageSize';
-    }
-    if (overrides != null && overrides.isNotEmpty) {
-      map.addAll(overrides);
-    }
+    _applyFastCdcOverrides(
+      map,
+      gearSeed: fastCdcGearSeed,
+      minSize: fastCdcMinSize,
+      avgSize: fastCdcAvgSize,
+      maxSize: fastCdcMaxSize,
+      maskS: fastCdcMaskS,
+      maskL: fastCdcMaskL,
+      shift: fastCdcShift,
+      pdbPageSize: fastCdcPdbPageSize,
+      overrides: overrides,
+    );
+    map[kBuildCdcProfile] =
+        cdcProfile ??
+        map[kBuildCdcProfile] ??
+        FastCdcConfig.fromInfoBlock(map).profileName;
     return map;
   }
 }
@@ -954,6 +1008,9 @@ class FastCdcConfig {
   /// 16): an empirical ~24 KiB mean chunk size.
   static const FastCdcConfig t0 = FastCdcConfig();
 
+  /// Alias for [t0] named by its ~24 KiB empirical mean chunk size.
+  static const FastCdcConfig c24k = t0;
+
   /// NC-2 sweep profile around a 32 KiB target (~34.6 KiB empirical mean).
   static const FastCdcConfig c32k = FastCdcConfig(
     minSize: 8192,
@@ -968,6 +1025,15 @@ class FastCdcConfig {
     minSize: 4096,
     avgSize: 13474,
     maxSize: 65536,
+    maskS: 0xFFFF,
+    maskL: 0x0FFF,
+  );
+
+  /// NC-2 sweep profile around a 12 KiB target (~13.8 KiB empirical mean).
+  static const FastCdcConfig c12k = FastCdcConfig(
+    minSize: 3072,
+    avgSize: 10106,
+    maxSize: 49152,
     maskS: 0xFFFF,
     maskL: 0x0FFF,
   );
@@ -1003,11 +1069,22 @@ class FastCdcConfig {
   static const Map<String, FastCdcConfig> namedProfiles = {
     't0': t0,
     'c32k': c32k,
+    'c24k': c24k,
     'c16k': c16k,
+    'c12k': c12k,
     'c8k': c8k,
     'c4k': c4k,
     'c2k': c2k,
   };
+
+  /// The canonical profile name (e.g. `'t0'`, `'c8k'`, `'c16k'`), or `'custom'`.
+  String get profileName {
+    if (this == FastCdcConfig.t0) return 't0';
+    for (final entry in namedProfiles.entries) {
+      if (entry.value == this) return entry.key;
+    }
+    return 'custom';
+  }
 
   final int minSize;
   final int avgSize;
@@ -1166,17 +1243,27 @@ class FastCdcConfig {
     return null;
   }
 
-  /// Parses FastCDC parameters from [infoBlock], falling back to canonical defaults
-  /// when keys are absent or out of bounds.
+  static bool _hasAnyFastCdcKey(Map<String, String> infoBlock) {
+    for (final key in infoBlock.keys) {
+      if (key.startsWith('fastcdc.')) return true;
+    }
+    return false;
+  }
+
+  /// Parses FastCDC parameters from [infoBlock], falling back to [fallback]
+  /// when no `fastcdc.*` keys are recorded or when [infoBlock] is empty.
   ///
   /// Explicit `mask_s` / `mask_l` values are kept verbatim (legacy `0x7ff8` /
   /// `0x3ff8` masks of default-sized blocks map to the canonical masks). When a
   /// block carries non-default sizes without masks, the masks are derived from
   /// the average size with [deriveMasks] instead of reusing the 32 KiB
   /// production masks.
-  factory FastCdcConfig.fromInfoBlock(Map<String, String>? infoBlock) {
-    if (infoBlock == null || infoBlock.isEmpty) {
-      return const FastCdcConfig();
+  factory FastCdcConfig.fromInfoBlock(
+    Map<String, String>? infoBlock, {
+    FastCdcConfig fallback = FastCdcConfig.t0,
+  }) {
+    if (infoBlock == null || !_hasAnyFastCdcKey(infoBlock)) {
+      return fallback;
     }
     final rawMin =
         parseFlexibleInt(infoBlock[BuildInfoBlock.kFastCdcMinSize]) ??

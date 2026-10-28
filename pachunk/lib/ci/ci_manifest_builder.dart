@@ -166,7 +166,13 @@ class CiManifestBuilder {
   /// FastCDC parameters used for every chunking route (raw CDC, partitioned
   /// large binaries, unrolled archive members, Zucchini skeletons and
   /// pointer tables) and recorded in the manifest and `.pack` info blocks.
-  final FastCdcConfig fastCdcConfig;
+  final FastCdcConfig? _fastCdcConfig;
+
+  /// Active FastCDC chunking configuration.
+  ///
+  /// Defaults to `profile.defaultFastCdcConfig ?? FastCdcConfig.t0` when omitted.
+  FastCdcConfig get fastCdcConfig =>
+      _fastCdcConfig ?? profile.defaultFastCdcConfig ?? FastCdcConfig.t0;
 
   ProjectProfile get profile => _profile ?? ProjectProfile.flutter;
 
@@ -184,10 +190,14 @@ class CiManifestBuilder {
     this.trim = false,
     this.stripCache = false,
     this.channel,
-    this._profile,
+    ProjectProfile? profile,
     this.pathFilter,
-    this.fastCdcConfig = const FastCdcConfig(),
-  }) {
+    FastCdcConfig? fastCdcConfig,
+  }) : //
+       // ignore: prefer_initializing_formals
+       _profile = profile,
+       // ignore: prefer_initializing_formals
+       _fastCdcConfig = fastCdcConfig {
     if (blobDir != null && !blobDir!.existsSync()) {
       blobDir!.createSync(recursive: true);
     }
@@ -676,15 +686,6 @@ class CiManifestBuilder {
     void Function(String step, dynamic details)? onStatus,
   }) async {
     final effectiveCompression = compression ?? this.compression;
-    final effectiveFastCdc = fastCdcConfig ?? this.fastCdcConfig;
-    final fastCdcError = effectiveFastCdc.validationError;
-    if (fastCdcError != null) {
-      throw ArgumentError.value(
-        effectiveFastCdc,
-        'fastCdcConfig',
-        fastCdcError,
-      );
-    }
     final effectiveStrategy = strategy ?? this.strategy;
     final effectiveTrim = trim ?? this.trim;
     final effectiveStripCache = stripCache ?? this.stripCache;
@@ -695,6 +696,19 @@ class CiManifestBuilder {
       effectiveTrim: effectiveTrim,
       override: profile,
     );
+    final effectiveFastCdc =
+        fastCdcConfig ??
+        _fastCdcConfig ??
+        effectiveProfile.defaultFastCdcConfig ??
+        FastCdcConfig.t0;
+    final fastCdcError = effectiveFastCdc.validationError;
+    if (fastCdcError != null) {
+      throw ArgumentError.value(
+        effectiveFastCdc,
+        'fastCdcConfig',
+        fastCdcError,
+      );
+    }
     final vm = progress ?? this.progress;
     final stopwatch = clock.stopwatch()..start();
     final trace = tracer ?? TraceRecorder.instance;
@@ -783,6 +797,7 @@ class CiManifestBuilder {
         effectiveCompression: effectiveCompression,
         effectiveProfile: effectiveProfile,
         effectiveFastCdc: effectiveFastCdc,
+        channel: effectiveChannel,
         aliases: aliases,
         createEngineAlias: createEngineAlias,
         packWriter: packWriter,
@@ -1288,6 +1303,7 @@ class CiManifestBuilder {
     required CompressionLevel effectiveCompression,
     required ProjectProfile effectiveProfile,
     required FastCdcConfig effectiveFastCdc,
+    String? channel,
     required List<String>? aliases,
     required bool createEngineAlias,
     required PackfileWriter packWriter,
@@ -1325,6 +1341,15 @@ class CiManifestBuilder {
       zipCompressionLevel: BuildInfoBlock.kCanonicalArchiveDeflateLevel,
       zstdDictSize: zdict.isNotEmpty ? zdict.length : 112_640,
       fastCdcConfig: effectiveFastCdc,
+      cdcProfile: effectiveFastCdc.profileName,
+      compressionPreset: effectiveCompression.name,
+      projectProfile: effectiveProfile.id,
+      channel: channel,
+      gitRevision:
+          upstreamMeta.engineRevision != null &&
+              upstreamMeta.engineRevision!.isNotEmpty
+          ? upstreamMeta.engineRevision
+          : null,
     );
     packWriter.setInfoBlock(buildInfoBlock);
 
