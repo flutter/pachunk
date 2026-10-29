@@ -157,7 +157,7 @@ ArgParser _buildArgParser() {
       ],
       help:
           'FastCDC chunking profile forwarded to pachunk_pack '
-          '(default: t0, the production ~24 KiB mean).',
+          '(default: profile default, c8k for Flutter).',
     )
     ..addOption(
       'cdc-min',

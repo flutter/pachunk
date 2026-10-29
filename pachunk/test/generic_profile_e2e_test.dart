@@ -1053,10 +1053,10 @@ name: Test Default
       expect(defaultProfile.spec.fastCdcConfig, isNull);
       expect(defaultProfile.defaultFastCdcConfig, isNull);
 
-      // 3. ProjectProfile.flutter has cdc_profile: t0 in flutter_profile.yaml
+      // 3. ProjectProfile.flutter has cdc_profile: c8k in flutter_profile.yaml
       expect(
         ProjectProfile.flutter.defaultFastCdcConfig,
-        equals(FastCdcConfig.t0),
+        equals(FastCdcConfig.c8k),
       );
 
       // 4. Invalid, empty, or non-string cdc_profile throws ParsedYamlException in fromYamlString

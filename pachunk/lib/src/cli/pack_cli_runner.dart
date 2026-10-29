@@ -199,9 +199,10 @@ void _addFastCdcOptions(ArgParser parser) {
     ..addOption(
       'cdc-profile',
       help:
-          'FastCDC chunking profile (default: t0). Builds record it in the '
-          'manifest and .pack info blocks; updates keep the release config '
-          'unless a --cdc-* flag is given.',
+          'FastCDC chunking profile (default: profile cdc_profile, or c8k for '
+          'Flutter / t0 fallback). Builds record it in the manifest and .pack '
+          'info blocks; updates keep the release config unless a --cdc-* flag '
+          'is given.',
       allowed: FastCdcConfig.namedProfiles.keys,
       allowedHelp: const {
         't0': '4096 / 32768 / 262144, 0x7fff / 0x0fff (~24 KiB mean; production default)',

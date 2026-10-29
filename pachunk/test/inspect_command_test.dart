@@ -1355,5 +1355,73 @@ void main() {
       expect(jsonMap['target_release'], equals('3.47.7'));
       expect(jsonMap['active_target_files'], equals(1));
     });
+
+    test('Default Flutter build (no --cdc-profile flag) uses c8k and inspect shows c8k in both .pack and .fb.zst', () async {
+      final sdkDir = Directory(p.join(tempDir.path, 'flutter_sdk'))
+        ..createSync(recursive: true);
+      File(p.join(sdkDir.path, 'bin', 'flutter'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('#!/usr/bin/env bash\necho flutter\n');
+      File(p.join(sdkDir.path, 'flutter.version.json'))
+          .writeAsStringSync('{"flutterVersion":"3.47.7"}\n');
+      File(p.join(sdkDir.path, 'bin', 'cache', 'engine.stamp'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('deadbeef1234567890\n');
+      File(p.join(sdkDir.path, 'packages', 'flutter', 'lib', 'material.dart'))
+        ..createSync(recursive: true)
+        ..writeAsBytesSync(
+          Uint8List.fromList(List<int>.generate(65536, (i) => (i * 31) & 0xFF)),
+        );
+
+      final outDir = Directory(p.join(tempDir.path, 'served'))
+        ..createSync(recursive: true);
+      final manifestPath = p.join(outDir.path, 'manifest_3.47.7.fb.zst');
+      final packPath = p.join(outDir.path, '3.47.7.pack');
+
+      final buildRunner = CommandRunner<void>('pachunk_pack', 'Build Test')
+        ..addCommand(BuildCommand());
+      await buildRunner.run([
+        'build',
+        '3.47.7',
+        sdkDir.path,
+        manifestPath,
+        '-p',
+        packPath,
+        '--profile',
+        'flutter',
+        '--cas-pool',
+        p.join(tempDir.path, 'cas'),
+      ]);
+
+      final packDiag = ArtifactInspector.inspectDiagnostic(File(packPath));
+      expect(packDiag.targetKind, equals('packfile'));
+      expect(packDiag.chunking.profileName, equals('c8k'));
+      expect(packDiag.chunking.minSize, equals(2048));
+      expect(packDiag.chunking.avgSize, equals(6737));
+      expect(packDiag.chunking.maxSize, equals(32768));
+      expect(packDiag.chunking.maskS, equals(0x7fff));
+      expect(packDiag.chunking.maskL, equals(0x07ff));
+      expect(packDiag.chunking.shift, equals(16));
+      expect(
+        packDiag.reproduction.pachunkPackCommand,
+        contains('--cdc-profile c8k'),
+      );
+
+      final manifestDiag = ArtifactInspector.inspectDiagnostic(
+        File(manifestPath),
+      );
+      expect(manifestDiag.targetKind, equals('manifest'));
+      expect(manifestDiag.chunking.profileName, equals('c8k'));
+      expect(manifestDiag.chunking.minSize, equals(2048));
+      expect(manifestDiag.chunking.avgSize, equals(6737));
+      expect(manifestDiag.chunking.maxSize, equals(32768));
+      expect(manifestDiag.chunking.maskS, equals(0x7fff));
+      expect(manifestDiag.chunking.maskL, equals(0x07ff));
+      expect(manifestDiag.chunking.shift, equals(16));
+      expect(
+        manifestDiag.reproduction.pachunkPackCommand,
+        contains('--cdc-profile c8k'),
+      );
+    });
   });
 }
