@@ -415,6 +415,7 @@ final class ComponentSliceEstimate {
   final int files;
   final int logicalBytes;
   final int wireBytes;
+  final int? deltaWireBytes;
   final bool included;
 
   const ComponentSliceEstimate({
@@ -422,6 +423,7 @@ final class ComponentSliceEstimate {
     required this.files,
     required this.logicalBytes,
     required this.wireBytes,
+    this.deltaWireBytes,
     required this.included,
   });
 
@@ -430,6 +432,7 @@ final class ComponentSliceEstimate {
     'files': files,
     'logical_bytes': logicalBytes,
     'wire_bytes': wireBytes,
+    if (deltaWireBytes != null) 'delta_wire_bytes': deltaWireBytes,
     'included': included,
   };
 }
@@ -572,6 +575,8 @@ final class _MissingWorkloadTracker {
   int debugCount = 0;
   int debugUncompressed = 0;
   int debugWire = 0;
+
+  int get totalMissingWire => deltaWire + pointerWire + debugWire;
 
   void processArtifact(ManifestArtifact art, Set<String> fromChunkHashes) {
     if (art.isDebugSymbol) {
@@ -1815,15 +1820,29 @@ final class ArtifactInspector {
       activeLogicalBytes: activeLogicalBytes,
     );
 
+    final allManifestComponents = <String>{
+      ...ComponentFilter.all().components,
+      for (final a in targetManifest.artifacts)
+        if (a.component.isNotEmpty) a.component,
+    };
+    final matrixFilter = effectiveFilter.copyWith(
+      components: allManifestComponents,
+    );
+    final hostScopedTarget = effectiveProfile.clientHooks
+        .normalizeManifestForFilter(targetManifest, matrixFilter);
+
     final componentMatrix = _computeComponentMatrix(
-      targetManifest: targetManifest,
+      hostScopedTarget: hostScopedTarget,
+      filteredFrom: filteredFrom,
       filter: effectiveFilter,
     );
 
     final whatIfDeltas = _computeWhatIfDeltas(
       targetManifest: targetManifest,
       filteredTarget: filteredTarget,
+      filteredFrom: filteredFrom,
       filter: effectiveFilter,
+      profile: effectiveProfile,
       downloadBreakdown: downloadBreakdown,
     );
 
@@ -2349,90 +2368,336 @@ final class ArtifactInspector {
     );
   }
 
-  static List<ComponentSliceEstimate> _computeComponentMatrix({
-    required ReleaseManifest targetManifest,
-    ComponentFilter? filter,
-  }) {
-    final map =
-        <String, ({int files, int logical, int wire, Set<String> seen})>{};
-    for (final art in targetManifest.artifacts) {
-      final comp = art.component.isNotEmpty ? art.component : 'universal';
-      final prev =
-          map[comp] ?? (files: 0, logical: 0, wire: 0, seen: <String>{});
-      final payload = _accumulateSingleArtifactPayload(art, prev.seen);
-      final isTopLevel = !isArchivePath(art.path);
-      map[comp] = (
-        files: prev.files + (isTopLevel ? 1 : 0),
-        logical: prev.logical + (isTopLevel ? art.finalSize : 0),
-        wire: prev.wire + payload.wire,
-        seen: prev.seen,
-      );
-    }
+  static const List<String> _kStandardAndroidAbis = [
+    'arm64',
+    'arm',
+    'x64',
+    'x86',
+  ];
 
-    final activeComps = filter?.components ?? const {'universal'};
+  static bool _isComponentIncluded(String comp, Set<String> activeComps) =>
+      comp == 'universal' || activeComps.contains(comp);
+
+  static List<ComponentSliceEstimate> _computeComponentMatrix({
+    required ReleaseManifest hostScopedTarget,
+    ReleaseManifest? filteredFrom,
+    required ComponentFilter filter,
+  }) {
+    final groups = _groupHostScopedComponents(hostScopedTarget);
+    final activeComps = filter.components;
+    final deltaByComp = filteredFrom != null
+        ? _computeComponentDeltaWires(
+            groups: groups,
+            hostScopedTarget: hostScopedTarget,
+            filteredFrom: filteredFrom,
+            activeComps: activeComps,
+          )
+        : null;
+
     return [
-      for (final entry in map.entries)
+      for (final entry in groups.entries)
         ComponentSliceEstimate(
           component: entry.key,
           files: entry.value.files,
           logicalBytes: entry.value.logical,
           wireBytes: entry.value.wire,
-          included: entry.key == 'universal' || activeComps.contains(entry.key),
+          deltaWireBytes: deltaByComp?[entry.key],
+          included: _isComponentIncluded(entry.key, activeComps),
         ),
     ];
+  }
+
+  static Map<
+    String,
+    ({int files, int logical, int wire, List<ManifestArtifact> artifacts})
+  >
+  _groupHostScopedComponents(ReleaseManifest hostScopedTarget) {
+    final map =
+        <
+          String,
+          ({
+            int files,
+            int logical,
+            int wire,
+            Set<String> seen,
+            List<ManifestArtifact> artifacts,
+          })
+        >{};
+    for (final art in hostScopedTarget.artifacts) {
+      final comp = art.component.isNotEmpty ? art.component : 'universal';
+      final prev =
+          map[comp] ??
+          (
+            files: 0,
+            logical: 0,
+            wire: 0,
+            seen: <String>{},
+            artifacts: <ManifestArtifact>[],
+          );
+      final payload = _accumulateSingleArtifactPayload(art, prev.seen);
+      final isTopLevel = !isArchivePath(art.path);
+      prev.artifacts.add(art);
+      map[comp] = (
+        files: prev.files + (isTopLevel ? 1 : 0),
+        logical: prev.logical + (isTopLevel ? art.finalSize : 0),
+        wire: prev.wire + payload.wire,
+        seen: prev.seen,
+        artifacts: prev.artifacts,
+      );
+    }
+    return {
+      for (final e in map.entries)
+        e.key: (
+          files: e.value.files,
+          logical: e.value.logical,
+          wire: e.value.wire,
+          artifacts: e.value.artifacts,
+        ),
+    };
+  }
+
+  static Map<String, int> _computeComponentDeltaWires({
+    required Map<
+      String,
+      ({int files, int logical, int wire, List<ManifestArtifact> artifacts})
+    >
+    groups,
+    required ReleaseManifest hostScopedTarget,
+    required ReleaseManifest filteredFrom,
+    required Set<String> activeComps,
+  }) {
+    final fromFilesByPath = <String, ManifestArtifact>{
+      for (final a in filteredFrom.artifacts) a.path: a,
+    };
+    final fromChunkHashes = _extractChunkHashes(filteredFrom);
+    _populateUnchangedTargetHashes(
+      target: hostScopedTarget,
+      fromFilesByPath: fromFilesByPath,
+      fromChunkHashes: fromChunkHashes,
+    );
+    final targetFilesByPath = <String, ManifestArtifact>{
+      for (final a in hostScopedTarget.artifacts) a.path: a,
+    };
+
+    final result = <String, int>{};
+    final includedTracker = _MissingWorkloadTracker();
+    for (final entry in groups.entries) {
+      if (!_isComponentIncluded(entry.key, activeComps)) continue;
+      result[entry.key] = _accumulateChangedComponentDelta(
+        artifacts: entry.value.artifacts,
+        tracker: includedTracker,
+        fromChunkHashes: fromChunkHashes,
+        fromFilesByPath: fromFilesByPath,
+        targetFilesByPath: targetFilesByPath,
+      );
+    }
+    for (final entry in groups.entries) {
+      if (_isComponentIncluded(entry.key, activeComps)) continue;
+      final excludedTracker = _MissingWorkloadTracker()
+        ..seenHashes.addAll(includedTracker.seenHashes);
+      result[entry.key] = _accumulateChangedComponentDelta(
+        artifacts: entry.value.artifacts,
+        tracker: excludedTracker,
+        fromChunkHashes: fromChunkHashes,
+        fromFilesByPath: fromFilesByPath,
+        targetFilesByPath: targetFilesByPath,
+      );
+    }
+    return result;
+  }
+
+  static int _accumulateChangedComponentDelta({
+    required List<ManifestArtifact> artifacts,
+    required _MissingWorkloadTracker tracker,
+    required Set<String> fromChunkHashes,
+    required Map<String, ManifestArtifact> fromFilesByPath,
+    required Map<String, ManifestArtifact> targetFilesByPath,
+  }) {
+    final before = tracker.totalMissingWire;
+    for (final art in artifacts) {
+      if (!_isArtifactOrOuterUnchanged(
+        art,
+        fromFilesByPath,
+        targetFilesByPath,
+      )) {
+        tracker.processArtifact(art, fromChunkHashes);
+      }
+    }
+    return tracker.totalMissingWire - before;
   }
 
   static List<WhatIfDelta> _computeWhatIfDeltas({
     required ReleaseManifest targetManifest,
     required ReleaseManifest filteredTarget,
-    ComponentFilter? filter,
+    ReleaseManifest? filteredFrom,
+    required ComponentFilter filter,
+    required ProjectProfile profile,
     required NetworkDownloadBreakdown downloadBreakdown,
   }) {
     final deltas = <WhatIfDelta>[];
-    final debugDelta = _computeDebugDelta(targetManifest, filter);
+    final debugDelta = _computeDebugDelta(
+      targetManifest: targetManifest,
+      filteredTarget: filteredTarget,
+      filteredFrom: filteredFrom,
+      filter: filter,
+      profile: profile,
+    );
     if (debugDelta != null) deltas.add(debugDelta);
+
+    final abiDelta = _computeAndroidAllAbisDelta(
+      targetManifest: targetManifest,
+      filteredTarget: filteredTarget,
+      filteredFrom: filteredFrom,
+      filter: filter,
+      profile: profile,
+    );
+    if (abiDelta != null) deltas.add(abiDelta);
 
     final comparisonDelta = _computeUpstreamOrCacheDelta(
       targetManifest: targetManifest,
       filteredTarget: filteredTarget,
+      filteredFrom: filteredFrom,
+      profile: profile,
       downloadBreakdown: downloadBreakdown,
     );
     if (comparisonDelta != null) deltas.add(comparisonDelta);
     return deltas;
   }
 
-  static WhatIfDelta? _computeDebugDelta(
-    ReleaseManifest targetManifest,
-    ComponentFilter? filter,
-  ) {
-    if (filter?.includeWindowsPdbs == true) return null;
-    final info = _calculateDebugWireAndNames(targetManifest);
-    if (info.wire <= 0) return null;
-    return WhatIfDelta(
-      description: 'Add --include-windows-pdbs (.pdb)',
-      deltaWireBytes: info.wire,
-      extraInfo: info.names.join(', '),
+  static WhatIfDelta? _computeDebugDelta({
+    required ReleaseManifest targetManifest,
+    required ReleaseManifest filteredTarget,
+    ReleaseManifest? filteredFrom,
+    required ComponentFilter filter,
+    required ProjectProfile profile,
+  }) {
+    if (filter.includeDebugSymbols) return null;
+    final withDebugFilter = filter.copyWith(
+      includeDebugSymbols: true,
+      includeWindowsPdbs: true,
+      includeMacosDsym: true,
+    );
+    final withDebugTarget = profile.clientHooks.normalizeManifestForFilter(
+      targetManifest,
+      withDebugFilter,
+    );
+    return _buildMarginalArtifactDelta(
+      expandedTarget: withDebugTarget,
+      filteredTarget: filteredTarget,
+      filteredFrom: filteredFrom,
+      predicate: (art) => art.isDebugSymbol,
+      describe: _describeDebugDelta,
     );
   }
 
-  static ({int wire, List<String> names}) _calculateDebugWireAndNames(
-    ReleaseManifest targetManifest,
+  static WhatIfDelta _describeDebugDelta(
+    List<ManifestArtifact> added,
+    int wire,
   ) {
-    final names = <String>[];
-    final seen = <String>{};
-    var wire = 0;
-    for (final art in targetManifest.artifacts) {
-      if (lowerEndsWith(art.path, '.pdb')) {
-        names.add(p.basename(art.path));
-        wire += _accumulateSingleArtifactPayload(art, seen).wire;
+    final topPaths = [
+      for (final a in added)
+        if (!isArchivePath(a.path)) a.path,
+    ];
+    final allPdbs =
+        topPaths.isNotEmpty &&
+        topPaths.every((path) => lowerEndsWith(path, '.pdb'));
+    final names = <String>{for (final path in topPaths) p.basename(path)};
+    return WhatIfDelta(
+      description: allPdbs
+          ? 'Add --include-windows-pdbs (.pdb)'
+          : 'Add --include-debug-symbols',
+      deltaWireBytes: wire,
+      extraInfo: names.join(', '),
+    );
+  }
+
+  static WhatIfDelta? _computeAndroidAllAbisDelta({
+    required ReleaseManifest targetManifest,
+    required ReleaseManifest filteredTarget,
+    ReleaseManifest? filteredFrom,
+    required ComponentFilter filter,
+    required ProjectProfile profile,
+  }) {
+    if (!filter.components.contains('android')) return null;
+    final addedAbis = [
+      for (final abi in _kStandardAndroidAbis)
+        if (!filter.targetAbis.contains(abi)) abi,
+    ];
+    if (addedAbis.isEmpty) return null;
+
+    final allAbisFilter = filter.copyWith(
+      targetAbis: {..._kStandardAndroidAbis, 'any'},
+    );
+    final allAbisTarget = profile.clientHooks.normalizeManifestForFilter(
+      targetManifest,
+      allAbisFilter,
+    );
+    return _buildMarginalArtifactDelta(
+      expandedTarget: allAbisTarget,
+      filteredTarget: filteredTarget,
+      filteredFrom: filteredFrom,
+      predicate: (art) => art.component == 'android',
+      describe: (_, wire) => WhatIfDelta(
+        description: 'Add --android-all-abis',
+        deltaWireBytes: wire,
+        extraInfo: 'adds ${addedAbis.join(', ')}',
+      ),
+    );
+  }
+
+  static WhatIfDelta? _buildMarginalArtifactDelta({
+    required ReleaseManifest expandedTarget,
+    required ReleaseManifest filteredTarget,
+    ReleaseManifest? filteredFrom,
+    required bool Function(ManifestArtifact) predicate,
+    required WhatIfDelta Function(List<ManifestArtifact> added, int wire)
+    describe,
+  }) {
+    final existingPaths = <String>{
+      for (final a in filteredTarget.artifacts) a.path,
+    };
+    final added = [
+      for (final art in expandedTarget.artifacts)
+        if (!existingPaths.contains(art.path) && predicate(art)) art,
+    ];
+    if (added.isEmpty) return null;
+
+    final fromFilesByPath = <String, ManifestArtifact>{
+      if (filteredFrom != null)
+        for (final a in filteredFrom.artifacts) a.path: a,
+    };
+    final knownHashes = _extractChunkHashes(filteredTarget);
+    if (filteredFrom != null) {
+      knownHashes.addAll(_extractChunkHashes(filteredFrom));
+      _populateUnchangedTargetHashes(
+        target: expandedTarget,
+        fromFilesByPath: fromFilesByPath,
+        fromChunkHashes: knownHashes,
+      );
+    }
+    final expandedFilesByPath = <String, ManifestArtifact>{
+      for (final a in expandedTarget.artifacts) a.path: a,
+    };
+
+    final tracker = _MissingWorkloadTracker();
+    for (final art in added) {
+      if (!_isArtifactOrOuterUnchanged(
+        art,
+        fromFilesByPath,
+        expandedFilesByPath,
+      )) {
+        tracker.processArtifact(art, knownHashes);
       }
     }
-    return (wire: wire, names: names);
+    if (tracker.totalMissingWire <= 0) return null;
+    return describe(added, tracker.totalMissingWire);
   }
 
   static WhatIfDelta? _computeUpstreamOrCacheDelta({
     required ReleaseManifest targetManifest,
     required ReleaseManifest filteredTarget,
+    ReleaseManifest? filteredFrom,
+    required ProjectProfile profile,
     required NetworkDownloadBreakdown downloadBreakdown,
   }) {
     var upstreamWireBytes = 0;
@@ -2454,7 +2719,11 @@ final class ArtifactInspector {
       );
     }
 
-    final nonCacheWire = _calculateNonCacheWire(filteredTarget);
+    final nonCacheWire = _calculateNonCacheMarginalWire(
+      filteredTarget: filteredTarget,
+      filteredFrom: filteredFrom,
+      profile: profile,
+    );
     if (nonCacheWire > 0) {
       return WhatIfDelta(
         description: '--cache-only (skip non-cache files)',
@@ -2465,21 +2734,44 @@ final class ArtifactInspector {
     return null;
   }
 
-  static int _calculateNonCacheWire(ReleaseManifest filteredTarget) {
-    var nonCacheWire = 0;
+  static int _calculateNonCacheMarginalWire({
+    required ReleaseManifest filteredTarget,
+    ReleaseManifest? filteredFrom,
+    required ProjectProfile profile,
+  }) {
+    final fromFilesByPath = <String, ManifestArtifact>{
+      if (filteredFrom != null)
+        for (final a in filteredFrom.artifacts) a.path: a,
+    };
+    final fromHashes = filteredFrom != null
+        ? _extractChunkHashes(filteredFrom)
+        : <String>{};
+    if (filteredFrom != null) {
+      _populateUnchangedTargetHashes(
+        target: filteredTarget,
+        fromFilesByPath: fromFilesByPath,
+        fromChunkHashes: fromHashes,
+      );
+    }
+    final targetFilesByPath = <String, ManifestArtifact>{
+      for (final a in filteredTarget.artifacts) a.path: a,
+    };
+    final fullTracker = _MissingWorkloadTracker();
+    final cacheTracker = _MissingWorkloadTracker();
     for (final art in filteredTarget.artifacts) {
-      if (!art.path.startsWith('bin/cache/')) {
-        final blob = art.blob;
-        if (blob != null && blob.blobPackLength > 0) {
-          nonCacheWire += blob.blobPackLength;
-        } else if (art.chunks != null) {
-          for (final c in art.chunks!) {
-            nonCacheWire += c.packLength;
-          }
-        }
+      if (_isArtifactOrOuterUnchanged(
+        art,
+        fromFilesByPath,
+        targetFilesByPath,
+      )) {
+        continue;
+      }
+      fullTracker.processArtifact(art, fromHashes);
+      if (profile.classifier.isCachePath(art.path)) {
+        cacheTracker.processArtifact(art, fromHashes);
       }
     }
-    return nonCacheWire;
+    return fullTracker.totalMissingWire - cacheTracker.totalMissingWire;
   }
 
   // ===========================================================================
@@ -2697,23 +2989,7 @@ final class ArtifactInspector {
     );
     buf.writeln();
 
-    buf.writeln('3. COMPONENT BREAKDOWN');
-    buf.writeln('-' * 80);
-    buf.writeln(
-      '  Component               Status       Files         Logical Size            Wire Size',
-    );
-    buf.writeln(
-      '  ----------------------  --------     -----         ------------            ---------',
-    );
-    for (final comp in report.componentMatrix) {
-      final name = ('  ${comp.component}').padRight(24);
-      final status = (comp.included ? 'included' : 'excluded').padRight(12);
-      final files = formatIntWithCommas(comp.files).padLeft(6);
-      final logStr = formatByteSize(comp.logicalBytes).padLeft(18);
-      final wireStr = formatByteSize(comp.wireBytes).padLeft(18);
-      buf.writeln('$name$status $files   $logStr   $wireStr');
-    }
-    buf.writeln();
+    _writeComponentBreakdownSection(buf, report.componentMatrix);
 
     buf.writeln(
       '4. OPTIONAL COMPONENT WHAT-IF DELTAS & UPSTREAM ZIP COMPARISON',
@@ -2730,5 +3006,48 @@ final class ArtifactInspector {
     }
 
     return buf.toString();
+  }
+
+  static void _writeComponentBreakdownSection(
+    StringBuffer buf,
+    List<ComponentSliceEstimate> matrix,
+  ) {
+    buf.writeln('3. COMPONENT BREAKDOWN');
+    buf.writeln('-' * 80);
+    final hasDelta = matrix.any((c) => c.deltaWireBytes != null);
+    if (hasDelta) {
+      buf.writeln(
+        '  Component         Status      Files   Logical Size     Pack Wire    Delta Wire',
+      );
+      buf.writeln(
+        '  ----------------  --------  -------  -------------  ------------  ------------',
+      );
+      for (final comp in matrix) {
+        final name = ('  ${comp.component}').padRight(18);
+        final status = (comp.included ? 'included' : 'excluded').padRight(8);
+        final files = formatIntWithCommas(comp.files).padLeft(7);
+        final logStr = formatByteSize(comp.logicalBytes).padLeft(13);
+        final packStr = formatByteSize(comp.wireBytes).padLeft(12);
+        final deltaStr = formatByteSize(comp.deltaWireBytes ?? comp.wireBytes)
+            .padLeft(12);
+        buf.writeln('$name  $status  $files  $logStr  $packStr  $deltaStr');
+      }
+    } else {
+      buf.writeln(
+        '  Component               Status       Files         Logical Size            Wire Size',
+      );
+      buf.writeln(
+        '  ----------------------  --------     -----         ------------            ---------',
+      );
+      for (final comp in matrix) {
+        final name = ('  ${comp.component}').padRight(24);
+        final status = (comp.included ? 'included' : 'excluded').padRight(12);
+        final files = formatIntWithCommas(comp.files).padLeft(6);
+        final logStr = formatByteSize(comp.logicalBytes).padLeft(18);
+        final wireStr = formatByteSize(comp.wireBytes).padLeft(18);
+        buf.writeln('$name$status $files   $logStr   $wireStr');
+      }
+    }
+    buf.writeln();
   }
 }

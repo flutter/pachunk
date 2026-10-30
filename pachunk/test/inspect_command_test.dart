@@ -1494,5 +1494,263 @@ void main() {
         contains('--cdc-profile c8k'),
       );
     });
+
+    test('Component matrix and what-if deltas are scoped to active host/ABI and report Delta Wire on upgrade', () {
+      final fromManifest = ReleaseManifest(
+        manifestVersion: '2.0',
+        releaseId: '3.47.7',
+        engineRevision: 'engine-from',
+        totalUncompressedSize: 2000,
+        artifacts: [
+          ManifestArtifact(
+            path: 'bin/cache/dart-sdk/bin/dart',
+            routingType: 'cdc',
+            finalSize: 1000,
+            finalHash: 'dart-linux-v1',
+            component: 'universal',
+            hostOs: 'linux',
+            hostArch: 'x64',
+            chunks: const [
+              ManifestChunk(
+                hash: 'c-dart-shared',
+                size: 600,
+                packOffset: 0,
+                packLength: 200,
+              ),
+              ManifestChunk(
+                hash: 'c-dart-old',
+                size: 400,
+                packOffset: 200,
+                packLength: 150,
+              ),
+            ],
+          ),
+          ManifestArtifact(
+            path: 'bin/cache/artifacts/engine/android-arm64/flutter.jar',
+            routingType: 'cdc',
+            finalSize: 1000,
+            finalHash: 'jar-arm64-same',
+            component: 'android',
+            hostOs: 'any',
+            hostArch: 'any',
+            targetAbi: 'arm64',
+            isRequired: false,
+            chunks: const [
+              ManifestChunk(
+                hash: 'c-jar-arm64',
+                size: 1000,
+                packOffset: 350,
+                packLength: 400,
+              ),
+            ],
+          ),
+        ],
+        infoBlock: BuildInfoBlock.createDefault(
+          fastCdcConfig: FastCdcConfig.c8k,
+          projectProfile: 'flutter',
+        ),
+      );
+
+      final targetManifest = ReleaseManifest(
+        manifestVersion: '2.0',
+        releaseId: '3.47.9',
+        engineRevision: 'engine-to',
+        totalUncompressedSize: 9000,
+        artifacts: [
+          // Linux x64 universal (1 shared chunk + 1 changed chunk)
+          ManifestArtifact(
+            path: 'bin/cache/dart-sdk/bin/dart',
+            routingType: 'cdc',
+            finalSize: 1000,
+            finalHash: 'dart-linux-v2',
+            component: 'universal',
+            hostOs: 'linux',
+            hostArch: 'x64',
+            chunks: const [
+              ManifestChunk(
+                hash: 'c-dart-shared',
+                size: 600,
+                packOffset: 0,
+                packLength: 200,
+              ),
+              ManifestChunk(
+                hash: 'c-dart-new',
+                size: 400,
+                packOffset: 200,
+                packLength: 160,
+              ),
+            ],
+          ),
+          // Foreign Windows x64 universal (must be excluded on linux/x64)
+          ManifestArtifact(
+            path: 'bin/cache/dart-sdk/bin/dart.exe',
+            routingType: 'cdc',
+            finalSize: 2000,
+            finalHash: 'dart-win',
+            component: 'universal',
+            hostOs: 'windows',
+            hostArch: 'x64',
+            chunks: const [
+              ManifestChunk(
+                hash: 'c-dart-win',
+                size: 2000,
+                packOffset: 360,
+                packLength: 800,
+              ),
+            ],
+          ),
+          // Included Android arm64 (unchanged -> 0 delta wire)
+          ManifestArtifact(
+            path: 'bin/cache/artifacts/engine/android-arm64/flutter.jar',
+            routingType: 'cdc',
+            finalSize: 1000,
+            finalHash: 'jar-arm64-same',
+            component: 'android',
+            hostOs: 'any',
+            hostArch: 'any',
+            targetAbi: 'arm64',
+            isRequired: false,
+            chunks: const [
+              ManifestChunk(
+                hash: 'c-jar-arm64',
+                size: 1000,
+                packOffset: 1160,
+                packLength: 400,
+              ),
+            ],
+          ),
+          // Unselected Android x64 ABI (excluded from Section 3, surfaced in Section 4)
+          ManifestArtifact(
+            path: 'bin/cache/artifacts/engine/android-x64/flutter.jar',
+            routingType: 'cdc',
+            finalSize: 1200,
+            finalHash: 'jar-x64',
+            component: 'android',
+            hostOs: 'any',
+            hostArch: 'any',
+            targetAbi: 'x64',
+            isRequired: false,
+            chunks: const [
+              ManifestChunk(
+                hash: 'c-jar-x64',
+                size: 1200,
+                packOffset: 1560,
+                packLength: 450,
+              ),
+            ],
+          ),
+          // Excluded host-compatible component (web)
+          ManifestArtifact(
+            path: 'bin/cache/flutter_web_sdk/kernel/flutter_ddc.dill',
+            routingType: 'cdc',
+            finalSize: 1500,
+            finalHash: 'web-dill',
+            component: 'web',
+            hostOs: 'any',
+            hostArch: 'any',
+            isRequired: false,
+            chunks: const [
+              ManifestChunk(
+                hash: 'c-web',
+                size: 1500,
+                packOffset: 2010,
+                packLength: 500,
+              ),
+            ],
+          ),
+          // Foreign Windows .pdb (must NOT appear on linux/x64 in Section 3 or Section 4)
+          ManifestArtifact(
+            path: 'bin/cache/artifacts/engine/windows-x64/flutter_windows.dll.pdb',
+            routingType: 'blob',
+            finalSize: 3000,
+            finalHash: 'win-pdb',
+            component: 'windows',
+            hostOs: 'windows',
+            hostArch: 'x64',
+            isRequired: false,
+            isDebugSymbol: true,
+            blob: const BlobMetadata(
+              compressedSize: 900,
+              compressionAlgorithm: 'zstd',
+              blobHash: 'bh-pdb',
+              blobUrl: '',
+              blobPackOffset: 2510,
+              blobPackLength: 900,
+            ),
+          ),
+        ],
+        infoBlock: BuildInfoBlock.createDefault(
+          fastCdcConfig: FastCdcConfig.c8k,
+          projectProfile: 'flutter',
+        ),
+      );
+
+      const linuxFilter = ComponentFilter(
+        components: {'universal', 'android'},
+        targetAbis: {'arm64', 'any'},
+        hostOs: 'linux',
+        hostArch: 'x64',
+      );
+
+      final report = ArtifactInspector.estimateClientCost(
+        targetManifest: targetManifest,
+        fromManifest: fromManifest,
+        filter: linuxFilter,
+      );
+
+      // Included rows in componentMatrix sum exact-to-the-byte to Active Target Scope.
+      final includedRows = [
+        for (final c in report.componentMatrix)
+          if (c.included) c,
+      ];
+      final sumFiles = includedRows.fold<int>(0, (acc, c) => acc + c.files);
+      final sumLogical = includedRows.fold<int>(
+        0,
+        (acc, c) => acc + c.logicalBytes,
+      );
+      expect(sumFiles, equals(report.activeTargetFiles));
+      expect(sumLogical, equals(report.activeTargetLogicalBytes));
+      expect(report.activeTargetFiles, equals(2));
+
+      // Foreign Windows component is omitted on linux/x64; excluded web is shown.
+      expect([
+        for (final c in report.componentMatrix) c.component,
+      ], equals(['universal', 'android', 'web']));
+
+      final univRow = report.componentMatrix.firstWhere(
+        (c) => c.component == 'universal',
+      );
+      expect(univRow.wireBytes, equals(360)); // 200 + 160 pack wire
+      expect(univRow.deltaWireBytes, equals(160)); // only c-dart-new downloaded
+
+      final androidRow = report.componentMatrix.firstWhere(
+        (c) => c.component == 'android',
+      );
+      expect(androidRow.wireBytes, equals(400));
+      expect(androidRow.deltaWireBytes, equals(0)); // unchanged jar
+
+      final webRow = report.componentMatrix.firstWhere(
+        (c) => c.component == 'web',
+      );
+      expect(webRow.included, isFalse);
+      expect(webRow.wireBytes, equals(500));
+      expect(webRow.deltaWireBytes, equals(500));
+
+      // Section 4: no Windows .pdb what-if on Linux; Android all-ABIs what-if present.
+      expect([
+        for (final d in report.whatIfDeltas) d.description,
+      ], isNot(contains('Add --include-windows-pdbs (.pdb)')));
+      expect([
+        for (final d in report.whatIfDeltas) d.description,
+      ], contains('Add --android-all-abis'));
+      final abiDelta = report.whatIfDeltas.firstWhere(
+        (d) => d.description == 'Add --android-all-abis',
+      );
+      expect(abiDelta.deltaWireBytes, equals(450));
+
+      final formatted = ArtifactInspector.formatClientCostReport(report);
+      expect(formatted, contains('Pack Wire'));
+      expect(formatted, contains('Delta Wire'));
+    });
   });
 }
