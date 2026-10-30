@@ -35,6 +35,10 @@ final class InspectCommand extends Command<void> {
   final String description =
       'Inspect packfile/manifest internals, verify contiguity and streams, or estimate client cost.';
 
+  @override
+  String get invocation =>
+      '${runner?.executableName ?? 'pachunk'} $name <target> [sdk_dir] [arguments]';
+
   final void Function(String) _writeln;
 
   InspectCommand([void Function(String)? writeln])
@@ -121,12 +125,33 @@ final class InspectCommand extends Command<void> {
     return null;
   }
 
+  String? _validateAndResolveSdkDirOpt(List<String> rest, String? fromOpt) {
+    final positionalSdkDir = rest.length > 1 ? rest[1] : null;
+    final explicitSdkDirOpt = argResults?['sdk-dir'] as String?;
+    if (positionalSdkDir != null && explicitSdkDirOpt != null) {
+      usageException('Cannot specify both positional <sdk_dir> and --sdk-dir.');
+    }
+    final sdkDirOpt = explicitSdkDirOpt ?? positionalSdkDir;
+    if (sdkDirOpt != null) {
+      if (fromOpt != null) {
+        usageException('Cannot specify both <sdk_dir>/--sdk-dir and --from.');
+      }
+      if (!Directory(sdkDirOpt).existsSync()) {
+        usageException('SDK directory not found: $sdkDirOpt');
+      }
+    }
+    return sdkDirOpt;
+  }
+
   @override
   Future<void> run() async {
     final rest = argResults?.rest ?? const <String>[];
     if (rest.isEmpty) {
+      usageException('Missing target packfile, manifest, or version.');
+    }
+    if (rest.length > 2) {
       usageException(
-        'Missing target packfile, manifest, or version.\n\n$usage',
+        'Unexpected extra positional arguments: ${rest.skip(2).join(' ')}',
       );
     }
 
@@ -135,7 +160,7 @@ final class InspectCommand extends Command<void> {
     final isCold = argResults?['cold'] as bool? ?? false;
     final isClient = argResults?['client'] as bool? ?? false;
     final fromOpt = argResults?['from'] as String?;
-    final sdkDirOpt = argResults?['sdk-dir'] as String?;
+    final sdkDirOpt = _validateAndResolveSdkDirOpt(rest, fromOpt);
     final serverOpt = argResults?['server'] as String?;
     final manifestOpt = argResults?['manifest'] as String?;
     final coalesceGap = parseCoalesceGap(argResults);

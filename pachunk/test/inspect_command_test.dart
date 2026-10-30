@@ -1354,6 +1354,77 @@ void main() {
       expect(jsonMap['from_release'], equals('3.47.6'));
       expect(jsonMap['target_release'], equals('3.47.7'));
       expect(jsonMap['active_target_files'], equals(1));
+
+      // Also verify positional <sdk_dir> works identically to --sdk-dir.
+      lines.clear();
+      await runner.run(['inspect', targetPath, sdkDir.path, '--json']);
+
+      final positionalJsonMap =
+          jsonDecode(lines.join('\n')) as Map<String, dynamic>;
+      expect(positionalJsonMap['transition_type'], equals('UPGRADE'));
+      expect(positionalJsonMap['from_release'], equals('3.47.6'));
+      expect(positionalJsonMap['target_release'], equals('3.47.7'));
+      expect(positionalJsonMap['active_target_files'], equals(1));
+
+      // Also verify positional <sdk_dir> works with a version target.
+      final versionManifestPath = p.join(
+        tempDir.path,
+        'manifests',
+        'manifest_3.47.7.fb.zst',
+      );
+      File(versionManifestPath).parent.createSync(recursive: true);
+      ManifestConverter.save(targetManifest, versionManifestPath);
+
+      lines.clear();
+      await runner.run([
+        'inspect',
+        '3.47.7',
+        sdkDir.path,
+        '--server',
+        tempDir.path,
+        '--json',
+      ]);
+
+      final versionPositionalJsonMap =
+          jsonDecode(lines.join('\n')) as Map<String, dynamic>;
+      expect(versionPositionalJsonMap['transition_type'], equals('UPGRADE'));
+      expect(versionPositionalJsonMap['from_release'], equals('3.47.6'));
+      expect(versionPositionalJsonMap['target_release'], equals('3.47.7'));
+      expect(versionPositionalJsonMap['active_target_files'], equals(1));
+
+      expect(
+        () => runner.run([
+          'inspect',
+          targetPath,
+          sdkDir.path,
+          '--sdk-dir',
+          sdkDir.path,
+        ]),
+        throwsA(isA<UsageException>()),
+      );
+      expect(
+        () => runner.run([
+          'inspect',
+          targetPath,
+          sdkDir.path,
+          '--from',
+          sdkDir.path,
+        ]),
+        throwsA(isA<UsageException>()),
+      );
+      expect(
+        () => runner.run([
+          'inspect',
+          targetPath,
+          p.join(tempDir.path, 'does_not_exist'),
+          '--cold',
+        ]),
+        throwsA(isA<UsageException>()),
+      );
+      expect(
+        () => runner.run(['inspect', targetPath, sdkDir.path, 'extra_arg']),
+        throwsA(isA<UsageException>()),
+      );
     });
 
     test('Default Flutter build (no --cdc-profile flag) uses c8k and inspect shows c8k in both .pack and .fb.zst', () async {

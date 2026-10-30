@@ -524,5 +524,167 @@ void main() {
       );
       expect(deserialized.releaseId, equals(manifest.releaseId));
     });
+
+    test('multi-host artifacts sharing identical path are partitioned into distinct host shards', () {
+      const archivePath = 'bin/cache/dart-sdk/lib/internal/libraries.zip';
+      final innerPath = encodeArchivePath(archivePath, 'libraries.json');
+      final manifest = ReleaseManifest(
+        manifestVersion: '2.0',
+        releaseId: '3.47.9',
+        totalUncompressedSize: 700,
+        artifacts: [
+          ManifestArtifact(
+            path: 'bin/flutter',
+            routingType: RoutingType.cdc.value,
+            finalSize: 100,
+            finalHash: '1111111111111111111111111111111111111111111111111111111111111111',
+            component: 'universal',
+            hostOs: 'any',
+            hostArch: 'any',
+            chunks: const [
+              ManifestChunk(
+                hash: '00000000000000000000000000000001',
+                size: 100,
+                packOffset: 0,
+                packLength: 50,
+              ),
+            ],
+          ),
+          ManifestArtifact(
+            path: 'bin/cache/dart-sdk/LICENSE',
+            routingType: RoutingType.cdc.value,
+            finalSize: 100,
+            finalHash: '2222222222222222222222222222222222222222222222222222222222222222',
+            component: 'universal',
+            hostOs: 'linux',
+            hostArch: 'x64',
+            chunks: const [
+              ManifestChunk(
+                hash: '00000000000000000000000000000002',
+                size: 100,
+                packOffset: 50,
+                packLength: 50,
+              ),
+            ],
+          ),
+          ManifestArtifact(
+            path: 'bin/cache/dart-sdk/LICENSE',
+            routingType: RoutingType.cdc.value,
+            finalSize: 100,
+            finalHash: '3333333333333333333333333333333333333333333333333333333333333333',
+            component: 'universal',
+            hostOs: 'windows',
+            hostArch: 'x64',
+            chunks: const [
+              ManifestChunk(
+                hash: '00000000000000000000000000000003',
+                size: 100,
+                packOffset: 100,
+                packLength: 50,
+              ),
+            ],
+          ),
+          ManifestArtifact(
+            path: archivePath,
+            routingType: RoutingType.archive.value,
+            finalSize: 100,
+            finalHash: '4444444444444444444444444444444444444444444444444444444444444444',
+            component: 'universal',
+            hostOs: 'linux',
+            hostArch: 'x64',
+            chunks: const [],
+          ),
+          ManifestArtifact(
+            path: innerPath,
+            routingType: RoutingType.cdc.value,
+            finalSize: 100,
+            finalHash: '5555555555555555555555555555555555555555555555555555555555555555',
+            component: 'universal',
+            hostOs: 'linux',
+            hostArch: 'x64',
+            chunks: const [
+              ManifestChunk(
+                hash: '00000000000000000000000000000005',
+                size: 100,
+                packOffset: 150,
+                packLength: 50,
+              ),
+            ],
+          ),
+          ManifestArtifact(
+            path: archivePath,
+            routingType: RoutingType.archive.value,
+            finalSize: 100,
+            finalHash: '6666666666666666666666666666666666666666666666666666666666666666',
+            component: 'universal',
+            hostOs: 'windows',
+            hostArch: 'x64',
+            chunks: const [],
+          ),
+          ManifestArtifact(
+            path: innerPath,
+            routingType: RoutingType.cdc.value,
+            finalSize: 100,
+            finalHash: '7777777777777777777777777777777777777777777777777777777777777777',
+            component: 'universal',
+            hostOs: 'windows',
+            hostArch: 'x64',
+            chunks: const [
+              ManifestChunk(
+                hash: '00000000000000000000000000000007',
+                size: 100,
+                packOffset: 200,
+                packLength: 50,
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final encoded = ShardedManifestCodec.encode(manifest);
+      final dir = ShardedManifestCodec.parseDirectory(encoded);
+      const linuxFilter = ComponentFilter(
+        components: {'universal'},
+        hostOs: 'linux',
+        hostArch: 'x64',
+      );
+      final selected = dir.selectShards(linuxFilter);
+      expect([
+        for (final s in selected) (s.key.hostOs, s.key.hostArch),
+      ], contains(('linux', 'x64')));
+      expect([
+        for (final s in selected) s.key.hostOs,
+      ], isNot(contains('windows')));
+
+      final decodedLinux = ShardedManifestCodec.decode(
+        encoded,
+        filter: linuxFilter,
+      );
+      final lic = [
+        for (final a in decodedLinux.artifacts)
+          if (a.path == 'bin/cache/dart-sdk/LICENSE') a,
+      ];
+      expect(lic, hasLength(1));
+      expect(
+        lic.single.finalHash,
+        equals(
+          'sha256:2222222222222222222222222222222222222222222222222222222222222222',
+        ),
+      );
+      expect(lic.single.hostOs, equals('linux'));
+
+      final inner = [
+        for (final a in decodedLinux.artifacts)
+          if (a.path == innerPath) a,
+      ];
+      expect(inner, hasLength(1));
+      expect(
+        inner.single.finalHash,
+        equals(
+          'sha256:5555555555555555555555555555555555555555555555555555555555555555',
+        ),
+      );
+      expect(inner.single.hostOs, equals('linux'));
+    });
   });
 }

@@ -489,17 +489,6 @@ final class ShardedManifestCodec {
   })
   _partitionManifest(ReleaseManifest manifest, ProjectProfile? profile) {
     final alwaysIncludeCache = <String, bool>{};
-    final parentKeyByPath = <String, ManifestShardKey>{};
-    for (final art in manifest.artifacts) {
-      if (!isArchivePath(art.path)) {
-        parentKeyByPath[art.path] = _classifyArtifactKey(
-          art,
-          profile,
-          alwaysIncludeCache: alwaysIncludeCache,
-        );
-      }
-    }
-
     final artifactsByKey = <ManifestShardKey, List<ManifestArtifact>>{
       headerShardKey: <ManifestArtifact>[],
     };
@@ -508,9 +497,8 @@ final class ShardedManifestCodec {
     };
 
     for (final art in manifest.artifacts) {
-      final key = _resolveShardKeyForArtifact(
+      final key = _classifyArtifactKey(
         art,
-        parentKeyByPath,
         profile,
         alwaysIncludeCache: alwaysIncludeCache,
       );
@@ -586,46 +574,6 @@ final class ShardedManifestCodec {
       return _classifyWithProfile(art.path, profile);
     }
     return headerShardKey;
-  }
-
-  static ManifestShardKey _resolveShardKeyForArtifact(
-    ManifestArtifact art,
-    Map<String, ManifestShardKey> parentKeyByPath,
-    ProjectProfile? profile, {
-    Map<String, bool>? alwaysIncludeCache,
-  }) {
-    if (!isArchivePath(art.path)) {
-      return parentKeyByPath[art.path] ??
-          _classifyArtifactKey(
-            art,
-            profile,
-            alwaysIncludeCache: alwaysIncludeCache,
-          );
-    }
-    final outerPath = decodeArchivePath(art.path).archivePath;
-    final parentKey = parentKeyByPath[outerPath];
-    if (parentKey != null) return parentKey;
-
-    final synth = ManifestArtifact(
-      path: outerPath,
-      routingType: RoutingType.archive.value,
-      finalSize: 0,
-      finalHash: '',
-      mode: art.mode,
-      hostOs: art.hostOs,
-      hostArch: art.hostArch,
-      targetAbi: art.targetAbi,
-      component: art.component,
-      subComponent: art.subComponent,
-      buildMode: art.buildMode,
-      isRequired: art.isRequired,
-      isDebugSymbol: art.isDebugSymbol,
-    );
-    return parentKeyByPath[outerPath] = _classifyArtifactKey(
-      synth,
-      profile,
-      alwaysIncludeCache: alwaysIncludeCache,
-    );
   }
 
   static bool _isAlwaysIncludePath(String path, ProjectProfile? profile) {
